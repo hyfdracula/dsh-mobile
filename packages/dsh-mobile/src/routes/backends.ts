@@ -14,7 +14,10 @@ import type {
   BackendStreamEvent,
 } from '../backends/types.ts'
 import { readJson, send } from '../http-util.ts'
+import type { ContextUsage, SessionStats } from '../projections.ts'
+import { contextUsageFingerprint } from '../context-usage.ts'
 import { record } from '../state.ts'
+import { taskStepsFingerprint, type TaskStep } from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
 
 export interface BackendRoutesDeps {
@@ -102,36 +105,111 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
 
     let baseMessages: ChatMessage[] = []
     let liveAssistant: ChatMessage | null = null
+    let tasks: TaskStep[] = []
+    let context: ContextUsage | null = null
+    let stats: SessionStats | null = null
     let running = driver.isRunning(rawId)
     let lastErr: { code: string; text: string; time: number } | null = null
+    let lastPushedFp = ''
+    let pollBusy = false
+
+    const buildSnapshotFingerprint = (merged: readonly ChatMessage[], isRunning: boolean): string => {
+      const tail = merged.length > 0 ? merged[merged.length - 1] : undefined
+      const toolsSig = tail?.tools
+        ? tail.tools.map((t) => `${t.id}:${t.name}:${t.status}:${String(t.summary.length)}`).join(',')
+        : ''
+      const turnSig = tail?.turn ? `${tail.turn.status}:${String(tail.turn.tokensOut)}` : ''
+      const ask = driver.getAsk(rawId).pending
+      return [
+        String(merged.length),
+        isRunning ? '1' : '0',
+        String(tail?.seq ?? 0),
+        tail?.role ?? '',
+        String(tail?.text.length ?? 0),
+        tail?.text.slice(-48) ?? '',
+        String(tail?.thinking?.length ?? 0),
+        tail?.thinking?.slice(-48) ?? '',
+        toolsSig,
+        turnSig,
+        ask?.askId ?? '',
+        lastErr?.text ?? '',
+        taskStepsFingerprint(tasks),
+        contextUsageFingerprint(context),
+        stats ? `${String(stats.turns)}:${String(stats.steps)}:${String(stats.tokens.outputTokens)}` : '',
+      ].join('|')
+    }
 
     const loadBase = async (): Promise<void> => {
       try {
         const resMsg = await driver.getMessages(rawId, { limit })
         baseMessages = resMsg.messages.map((m, idx) => ({ ...m, seq: m.seq || idx + 1 }))
         running = resMsg.running
+        if (Array.isArray(resMsg.tasks)) {
+          tasks = resMsg.tasks
+        }
+        if (resMsg.context !== undefined) {
+          context = resMsg.context ?? null
+        }
+        if (resMsg.stats !== undefined) {
+          stats = resMsg.stats ?? null
+        }
       } catch {
         // keep current base
       }
     }
 
-    const pushSnapshot = (): void => {
-      const merged: ChatMessage[] = liveAssistant ? [...baseMessages, liveAssistant] : [...baseMessages]
-      const total = merged.length
-      const firstSeq = total > 0 ? (merged[0]?.seq ?? 1) : 1
+    const pushSnapshot = (force = false): void => {
+      let merged: ChatMessage[]
+      if (liveAssistant) {
+        const lastBase = baseMessages.length > 0 ? baseMessages[baseMessages.length - 1] : undefined
+        // 若磁盘快照（如 Antigravity transcript.jsonl）已经落盘了当前轮次的助手气泡，原地合流避免出现两个重复助手气泡
+        if (
+          lastBase
+          && lastBase.role === 'assistant'
+          && liveAssistant.seq <= lastBase.seq + 1
+          && (
+            (lastBase.text !== '' && (liveAssistant.text.startsWith(lastBase.text) || lastBase.text.startsWith(liveAssistant.text)))
+            || (lastBase.text === '' && (lastBase.thinking || (lastBase.tools && lastBase.tools.length > 0)))
+          )
+        ) {
+          const combined: ChatMessage = {
+            ...lastBase,
+            text: liveAssistant.text.length >= lastBase.text.length ? liveAssistant.text : lastBase.text,
+            thinking: (liveAssistant.thinking?.length ?? 0) >= (lastBase.thinking?.length ?? 0)
+              ? liveAssistant.thinking
+              : lastBase.thinking,
+            tools: (liveAssistant.tools?.length ?? 0) >= (lastBase.tools?.length ?? 0)
+              ? liveAssistant.tools
+              : lastBase.tools,
+          }
+          merged = [...baseMessages.slice(0, -1), combined]
+        } else {
+          merged = [...baseMessages, liveAssistant]
+        }
+      } else {
+        merged = [...baseMessages]
+      }
+      const fp = buildSnapshotFingerprint(merged, running)
+      if (!force && fp === lastPushedFp) return
+      lastPushedFp = fp
+      const total = merged.length > 0 ? Math.max(merged.length, merged[merged.length - 1]?.seq ?? merged.length) : 0
+      const windowMsgs = merged.slice(-40)
+      const firstSeq = windowMsgs.length > 0 ? (windowMsgs[0]?.seq ?? 1) : 1
       const payload = {
         ok: true,
         sessionId,
         total,
         firstSeq,
-        messages: merged.slice(-40),
+        messages: windowMsgs,
         lastTurn: null,
         lastErr,
         running,
-        context: null,
+        context,
+        stats,
         plan: { active: false, pending: false },
         queue: [],
         questions: buildAskPayload(driver, rawId),
+        tasks,
       }
       writeSse(`event: update\ndata: ${JSON.stringify(payload)}\n\n`)
     }
@@ -202,7 +280,12 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         } else {
           a.tools.push({ id: tid, name: ev.toolName || 'tool', summary, status: st })
         }
-        scheduleFlush()
+        pushSnapshot()
+        return
+      }
+      if (ev.type === 'tasks' && Array.isArray(ev.tasks)) {
+        tasks = ev.tasks
+        pushSnapshot()
         return
       }
       if (ev.type === 'ask') {
@@ -233,6 +316,19 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     }
 
     const unsubscribe = driver.subscribe(rawId, onEvent)
+    // 仅对支持桌面端磁盘并发写入的引擎开启定期轻量同步（Antigravity 650ms / Claude 2500ms），避免向 Codex/OpenCode 发起无谓 RPC 轮询
+    const pollIntervalMs = driver.id === 'antigravity' ? 650 : driver.id === 'claude' ? 2500 : 0
+    const pollTimer = pollIntervalMs > 0
+      ? setInterval(() => {
+          if (closed || pollBusy || liveAssistant !== null) return
+          pollBusy = true
+          void loadBase()
+            .then(() => pushSnapshot(false))
+            .finally(() => {
+              pollBusy = false
+            })
+        }, pollIntervalMs)
+      : null
     const pingTimer = setInterval(() => {
       writeSse(': ping\n\n')
     }, 15_000)
@@ -244,6 +340,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         clearTimeout(flushTimer)
         flushTimer = null
       }
+      if (pollTimer) clearInterval(pollTimer)
       clearInterval(pingTimer)
       unsubscribe()
       activeStreamClosers.delete(cleanup)
@@ -259,7 +356,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     res.on('error', cleanup)
 
     await loadBase()
-    pushSnapshot()
+    pushSnapshot(true)
   }
 
   const tryHandle = async (
@@ -386,16 +483,28 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     }
 
     if (sub === 'messages' && method === 'GET') {
-      const limit = Number(url.searchParams.get('limit') ?? '50')
+      const limitRaw = Number(url.searchParams.get('limit') ?? '50')
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 50
       const sinceRaw = url.searchParams.get('since')
       const since = sinceRaw !== null && sinceRaw !== '' ? Number(sinceRaw) : NaN
+      const beforeRaw = url.searchParams.get('before')
+      const before = beforeRaw !== null && beforeRaw !== '' ? Number(beforeRaw) : NaN
       const compact = url.searchParams.get('compact') === '1'
-      const data = await driver.getMessages(rawId, { limit: Number.isFinite(limit) && limit > 0 ? limit : 50, compact })
+      const needAll = Number.isFinite(before) && before > 0
+      const data = await driver.getMessages(rawId, { limit: needAll ? 0 : limit, compact })
       const allMsgs = data.messages.map((m, idx) => ({ ...m, seq: m.seq || idx + 1 }))
-      const msgs = Number.isFinite(since) && since >= 0
-        ? allMsgs.filter((m) => m.seq > since)
-        : allMsgs
-      const firstSeq = allMsgs.length > 0 ? (allMsgs[0]?.seq ?? 1) : 1
+      let msgs: ChatMessage[]
+      let hasMore = data.hasMore
+      if (Number.isFinite(since) && since >= 0) {
+        msgs = allMsgs.filter((m) => m.seq > since)
+      } else if (needAll) {
+        const older = allMsgs.filter((m) => m.seq < before)
+        msgs = older.slice(-limit)
+        hasMore = older.length > msgs.length
+      } else {
+        msgs = allMsgs
+      }
+      const firstSeq = msgs.length > 0 ? (msgs[0]?.seq ?? 1) : (allMsgs.length > 0 ? (allMsgs[0]?.seq ?? 1) : 1)
       send(res, 200, {
         ok: true,
         sessionId,
@@ -403,15 +512,17 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         capabilities: driver.capabilities,
         total: data.total,
         firstSeq,
-        hasMore: data.hasMore,
+        hasMore,
         messages: msgs,
         running: data.running,
         model: data.model ? { provider: resolved.backend, model: data.model } : null,
         cwd: data.cwd ?? '',
-        context: null,
+        context: data.context ?? null,
+        stats: data.stats ?? null,
         plan: { active: false, pending: false },
         queue: [],
         questions: buildAskPayload(driver, rawId),
+        tasks: data.tasks ?? [],
         lastTurn: null,
         lastErr: null,
       })
@@ -419,6 +530,10 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     }
 
     if ((sub === 'messages' || sub === 'send' || sub === 'outbox') && method === 'POST') {
+      if (driver.isRunning(rawId)) {
+        send(res, 409, { error: `${driver.label} 正在回复中，请等待本轮完成或先点击停止` })
+        return true
+      }
       const body = await readJson(req)
       const text = typeof body.text === 'string' ? body.text : typeof body.content === 'string' ? body.content : ''
       const images = parseImagesFromBody(body)
@@ -532,6 +647,10 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
 
     if (sub === 'stats' && method === 'GET') {
       const data = await driver.getMessages(rawId, { limit: 200 }).catch(() => null)
+      if (data?.stats) {
+        send(res, 200, { ok: true, stats: data.stats, context: data.context ?? null })
+        return true
+      }
       const msgs = data?.messages ?? []
       let userMsgs = 0
       let assistantMsgs = 0
@@ -545,8 +664,10 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
       }
       send(res, 200, {
         ok: true,
+        context: data?.context ?? null,
         stats: {
           turns: assistantMsgs,
+          steps: assistantMsgs,
           userMsgs,
           assistantMsgs,
           toolCalls,
@@ -564,6 +685,15 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     if (sub === 'goal' && method === 'GET') {
       send(res, 200, { ok: true, goal: null })
       return true
+    }
+
+    // 工作区文件、Git 变更与远程终端统一交由 workspace-fs / git / terminal 路由处理（按外部会话 cwd 解析目录）
+    if (
+      sub === 'fs' || sub.startsWith('fs/')
+      || sub === 'git' || sub.startsWith('git/')
+      || sub === 'terminal' || sub.startsWith('terminal/')
+    ) {
+      return false
     }
 
     send(res, 400, { error: `${driver.label} 暂不支持该操作 (${sub || method})` })

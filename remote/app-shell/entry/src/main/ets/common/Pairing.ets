@@ -48,9 +48,46 @@ export interface PairLink {
   alts: string[];
 }
 
+export interface RemotePairStartResp {
+  ok: boolean;
+  requestId: string;
+  secret: string;
+  verifyCode: string;
+  host: string;
+  hostId?: string;
+  e2eePub?: string;
+  expiresAt: number;
+  error?: string;
+}
+
+export interface RemotePairPollResp {
+  ok: boolean;
+  status: string;
+  expiresAt?: number;
+  token?: string;
+  base?: string;
+  host?: string;
+  hostId?: string;
+  e2eePub?: string;
+  e2ee?: boolean;
+  version?: string;
+  port?: number;
+  lan?: string[];
+  error?: string;
+}
+
 interface RawResp {
   status: number;
   body: string;
+}
+
+interface RemoteReqBody {
+  deviceName: string;
+}
+
+interface RemotePollBody {
+  requestId: string;
+  secret: string;
 }
 
 /**
@@ -86,11 +123,17 @@ export class Pairing {
     return b;
   }
 
-  /** 解析 dshmobile://pair?b=<地址>&c=<码>。 */
+  /** 解析 dshmobile://pair?b=<地址>&c=<码>（支持从分享口令文本中自动提取）。 */
   static parseLink(text: string): PairLink | null {
-    const s = text.trim();
-    if (s.indexOf('dshmobile://pair') !== 0) {
+    const raw = text.trim();
+    const start = raw.indexOf('dshmobile://pair?');
+    if (start < 0) {
       return null;
+    }
+    let s = raw.substring(start);
+    const spaceIdx = s.search(/\s/);
+    if (spaceIdx > 0) {
+      s = s.substring(0, spaceIdx);
     }
     const q = s.indexOf('?');
     if (q < 0) {
@@ -121,7 +164,7 @@ export class Pairing {
         alts.push(Pairing.normalizeBase(v));
       }
     }
-    if (base === '' || code === '') {
+    if (base === '' || !/^\d{6}$/.test(code)) {
       return null;
     }
     return { base: Pairing.normalizeBase(base), code: code, alts: alts };
@@ -130,11 +173,12 @@ export class Pairing {
   private static async req(base: string, path: string, method: string, payload: string): Promise<RawResp> {
     const client = http.createHttp();
     const t0: number = Date.now();
+    const isHttps: boolean = base.toLowerCase().startsWith('https://');
     try {
       const opts: http.HttpRequestOptions = {
         method: method === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET,
         header: { 'Content-Type': 'application/json' },
-        connectTimeout: 3000,
+        connectTimeout: isHttps ? 4000 : 2200,
         readTimeout: 6000,
         expectDataType: http.HttpDataType.STRING
       };
@@ -190,12 +234,12 @@ export class Pairing {
       }
       tried.push(one);
       if (onStage !== undefined) {
-        onStage(0, '正在尝试 ' + one + ' (' + String(tried.length) + '/' + String(bases.length) + ')');
+        onStage(0, '正在尝试第 ' + String(tried.length) + ' / ' + String(bases.length) + ' 条通道…');
       }
       try {
         const res: PairClaim = await Pairing.claim(one, code);
         if (onStage !== undefined) {
-          onStage(1, '已验证配对码 · ' + one);
+          onStage(1, '通道已连通，正在校验安全身份…');
         }
         return res;
       } catch (e) {
@@ -210,13 +254,12 @@ export class Pairing {
       }
     }
     throw new Error(
-      '连不上这台电脑（试了 ' + tried.length + ' 个地址，最后一个：' + last + '）。' +
-        '检查：①手机和电脑连的是同一个 Wi-Fi；②电脑防火墙放行 DSH（端口 8901）；' +
-        '③或者让电脑打开公网访问，重新扫一次。'
+      '暂时连不上电脑（已自动尝试 ' + tried.length + ' 条通道）。' +
+        '请确认电脑上的 DSH 正在运行，网络畅通后点击下方「重新连接」即可。'
     );
   }
 
-  /** 用 6 位码换令牌。码错会带着剩余次数回来，方便直接显示。 */
+  /** 用 6 位码换令牌。仅在网关明确返回 JSON 业务拒答（401/403/429）时抛 PairError 终止回退；530/5xx/非 JSON 均抛普通 Error 以便继续尝试其余候选地址。 */
   static async claim(base: string, code: string): Promise<PairClaim> {
     const body: CodeBody = { code: code.trim() };
     const r = await Pairing.req(Pairing.normalizeBase(base), '/api/pair/claim', 'POST', JSON.stringify(body));
@@ -224,7 +267,10 @@ export class Pairing {
     try {
       o = JSON.parse(r.body) as PairClaim;
     } catch (e) {
-      throw new PairError(r.status, '无法解析电脑返回（HTTP ' + r.status + '），隧道或端口可能未就绪');
+      if (r.status === 530 || r.status === 502 || r.status === 503 || r.status === 504) {
+        throw new Error('公网隧道暂时离线（HTTP ' + String(r.status) + '），请确认电脑端隧道运行中或稍后重试');
+      }
+      throw new Error('无法解析该入口返回（HTTP ' + String(r.status) + '），隧道或端口可能未就绪');
     }
     if (r.status >= 200 && r.status < 300 && o.ok === true) {
       o.usedBase = Pairing.normalizeBase(base);
@@ -240,6 +286,55 @@ export class Pairing {
     if (r.status === 429) {
       throw new PairError(r.status, '试错太多次，等 5 分钟再试');
     }
+    if (r.status >= 500 || r.status === 404) {
+      throw new Error('该入口暂时不可用（HTTP ' + String(r.status) + '）');
+    }
     throw new PairError(r.status, '配对失败（HTTP ' + r.status + '）');
+  }
+
+  /** 向电脑端发起远程配对申请：返回 4 位人工核对码及轮询凭据。 */
+  static async requestRemotePair(base: string, deviceName: string): Promise<RemotePairStartResp> {
+    const norm: string = Pairing.normalizeBase(base);
+    const body: RemoteReqBody = { deviceName: deviceName };
+    const r: RawResp = await Pairing.req(norm, '/api/pair/remote/request', 'POST', JSON.stringify(body));
+    let o: RemotePairStartResp;
+    try {
+      o = JSON.parse(r.body) as RemotePairStartResp;
+    } catch (e) {
+      if (r.status === 530 || r.status === 502 || r.status === 503 || r.status === 504) {
+        throw new PairError(r.status, '公网隧道暂时离线（HTTP ' + String(r.status) + '），请确认电脑端 Cloudflare 隧道正在运行并稍后重试');
+      }
+      throw new PairError(r.status, '无法解析电脑返回（HTTP ' + String(r.status) + '），请确认地址正确且电脑网关已更新');
+    }
+    if (r.status >= 200 && r.status < 300 && o.ok === true && o.requestId !== '' && o.secret !== '') {
+      return o;
+    }
+    if (r.status === 404) {
+      throw new PairError(r.status, '电脑端网关版本较旧，暂不支持远程申请审批，请更新电脑端插件或使用配对口令/6 位码');
+    }
+    const errMsg: string = o.error !== undefined && o.error !== ''
+      ? o.error
+      : ('远程配对申请被拒绝（HTTP ' + String(r.status) + '）');
+    throw new PairError(r.status, errMsg);
+  }
+
+  /** 轮询远程配对审批结果；批准后单次返回令牌与端到端加密公钥。 */
+  static async pollRemotePair(base: string, requestId: string, secret: string): Promise<RemotePairPollResp> {
+    const norm: string = Pairing.normalizeBase(base);
+    const body: RemotePollBody = { requestId: requestId, secret: secret };
+    const r: RawResp = await Pairing.req(norm, '/api/pair/remote/poll', 'POST', JSON.stringify(body));
+    let o: RemotePairPollResp;
+    try {
+      o = JSON.parse(r.body) as RemotePairPollResp;
+    } catch (e) {
+      throw new Error('响应格式异常（HTTP ' + String(r.status) + '）');
+    }
+    if (r.status === 404 || o.status === 'expired') {
+      throw new PairError(404, o.error !== undefined && o.error !== '' ? o.error : '远程配对申请已过期，请重新发起');
+    }
+    if (o.status === 'rejected') {
+      throw new PairError(403, o.error !== undefined && o.error !== '' ? o.error : '对方拒绝了本次远程配对申请');
+    }
+    return o;
   }
 }

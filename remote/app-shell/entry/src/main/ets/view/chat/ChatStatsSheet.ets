@@ -1,4 +1,4 @@
-import { Message, SessionStats, TokenUsage, TurnInfo } from '../../common/Api';
+import { ContextBreakdownItem, Message, SessionStats, TokenUsage, TurnInfo } from '../../common/Api';
 import { num } from '../../common/Format';
 import { Haptics } from '../../common/Haptics';
 import { Mat } from '../../common/Mat';
@@ -54,6 +54,7 @@ export struct ChatStatsSheet {
   @Prop hasCtx: boolean = false;
   @Prop ctxUsed: number = 0;
   @Prop ctxWindow: number = 0;
+  @Prop ctxBreakdown: ContextBreakdownItem[] = [];
   @Prop hasStats: boolean = false;
   @Prop stats: SessionStats = EMPTY_STATS;
   @Prop msgs: Message[] = [];
@@ -81,7 +82,52 @@ export struct ChatStatsSheet {
       return '--';
     }
     const p: number = this.ctxPercent();
-    return (p >= 10 ? String(Math.round(p)) : p.toFixed(1)) + '%';
+    return p.toFixed(1) + '%';
+  }
+
+  private breakdownColor(key: string): string {
+    if (key === 'tool_result') {
+      return this.themeDark ? '#22C58B' : '#0F9D63';
+    }
+    if (key === 'assistant') {
+      return this.themeDark ? '#6C8CFF' : '#3B6EF6';
+    }
+    if (key === 'tool_call') {
+      return this.themeDark ? '#FB923C' : '#EA7317';
+    }
+    if (key === 'skill') {
+      return this.themeDark ? '#34D399' : '#16A34A';
+    }
+    if (key === 'compaction') {
+      return this.themeDark ? '#FACC15' : '#CA8A04';
+    }
+    if (key === 'subagent') {
+      return this.themeDark ? '#C084FC' : '#9333EA';
+    }
+    if (key === 'user') {
+      return this.themeDark ? '#F472B6' : '#DB2777';
+    }
+    return this.themeDark ? '#94A3B8' : '#64748B';
+  }
+
+  private windowWeight(tokens: number): number {
+    if (tokens <= 0 || this.ctxWindow <= 0) {
+      return 0;
+    }
+    const w: number = Math.round((tokens * 1000) / this.ctxWindow);
+    return w < 8 ? 8 : w;
+  }
+
+  private breakdownRows(): ContextBreakdownItem[][] {
+    const rows: ContextBreakdownItem[][] = [];
+    for (let i = 0; i < this.ctxBreakdown.length; i += 2) {
+      if (i + 1 < this.ctxBreakdown.length) {
+        rows.push([this.ctxBreakdown[i], this.ctxBreakdown[i + 1]]);
+      } else {
+        rows.push([this.ctxBreakdown[i]]);
+      }
+    }
+    return rows;
   }
 
   private ctxAccentColor(): string {
@@ -211,6 +257,27 @@ export struct ChatStatsSheet {
   }
 
   @Builder
+  private breakdownCell(item: ContextBreakdownItem) {
+    Row({ space: 6 }) {
+      Circle().width(7).height(7).fill(this.breakdownColor(item.key))
+      Text(item.label)
+        .fontSize(Tokens.fsFoot)
+        .fontColor(Tokens.dim)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Text(num(item.tokens))
+        .fontSize(Tokens.fsFoot)
+        .fontWeight(FontWeight.Medium)
+        .fontFamily('monospace')
+        .fontColor(Tokens.fg)
+        .maxLines(1)
+    }
+    .layoutWeight(1)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
   private metricCell(label: string, value: string) {
     Column({ space: 4 }) {
       Text(value)
@@ -286,12 +353,12 @@ export struct ChatStatsSheet {
 
       Scroll() {
         Column({ space: 12 }) {
-          // 卡片一：上下文占用主卡
+          // 卡片一：上下文窗口与构成明细
           Column() {
             Row() {
               HintLabel({
-                title: '上下文占用',
-                tipText: '按当前模型窗口与宿主下一次请求 prompt 估算计算；接近上限时会自动压缩较早历史，也可在 + 号菜单中手动压缩。',
+                title: '上下文窗口',
+                tipText: '按当前模型窗口容量与最新请求实际 prompt token 计算；下方多色比例条展示当前活跃窗口内各类内容的构成占比。',
                 dim: true
               })
               Blank()
@@ -331,23 +398,63 @@ export struct ChatStatsSheet {
             .alignItems(VerticalAlign.Center)
             .margin({ top: 10, bottom: 12 })
 
-            Stack({ alignContent: Alignment.Start }) {
-              Row()
-                .width('100%')
-                .height(8)
-                .borderRadius(Tokens.rPill)
-                .backgroundColor(Tokens.surface3)
-              if (this.ctxPercent() > 0) {
+            if (this.hasCtx && this.ctxBreakdown.length > 0 && this.ctxWindow > 0) {
+              Row({ space: 2 }) {
+                ForEach(this.ctxBreakdown, (item: ContextBreakdownItem) => {
+                  Row()
+                    .layoutWeight(this.windowWeight(item.tokens))
+                    .height(9)
+                    .borderRadius(2)
+                    .backgroundColor(this.breakdownColor(item.key))
+                }, (item: ContextBreakdownItem) => item.key + '_' + String(item.tokens))
+                if (this.ctxWindow > this.ctxUsed) {
+                  Row()
+                    .layoutWeight(this.windowWeight(this.ctxWindow - this.ctxUsed))
+                    .height(9)
+                    .backgroundColor(Color.Transparent)
+                }
+              }
+              .width('100%')
+              .height(9)
+              .borderRadius(Tokens.rPill)
+              .backgroundColor(Tokens.surface3)
+              .clip(true)
+
+              Column({ space: 8 }) {
+                ForEach(this.breakdownRows(), (pair: ContextBreakdownItem[], rIdx: number) => {
+                  Row({ space: 14 }) {
+                    this.breakdownCell(pair[0])
+                    if (pair.length > 1) {
+                      this.breakdownCell(pair[1])
+                    } else {
+                      Row().layoutWeight(1)
+                    }
+                  }
+                  .width('100%')
+                }, (pair: ContextBreakdownItem[], rIdx: number) =>
+                  String(rIdx) + '_' + pair[0].key + '_' + String(pair[0].tokens) + (pair.length > 1 ? ('_' + String(pair[1].tokens)) : ''))
+              }
+              .width('100%')
+              .margin({ top: 13 })
+            } else {
+              Stack({ alignContent: Alignment.Start }) {
                 Row()
-                  .width(String(this.ctxPercent()) + '%')
+                  .width('100%')
                   .height(8)
                   .borderRadius(Tokens.rPill)
-                  .backgroundColor(this.ctxAccentColor())
+                  .backgroundColor(Tokens.surface3)
+                if (this.ctxPercent() > 0) {
+                  Row()
+                    .width(String(this.ctxPercent()) + '%')
+                    .height(8)
+                    .borderRadius(Tokens.rPill)
+                    .backgroundColor(this.ctxAccentColor())
+                }
               }
+              .width('100%')
+              .height(8)
+              .clip(true)
             }
-            .width('100%')
-            .height(8)
-            .clip(true)
           }
           .width('100%')
           .padding(16)

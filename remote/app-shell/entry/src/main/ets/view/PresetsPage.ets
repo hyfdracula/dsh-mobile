@@ -3,14 +3,17 @@ import { Api, PermRow, PresetRow } from '../common/Api';
 import { PageHeader, TopFade, buildTransparentHdsTitle } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
+import { Mat } from '../common/Mat';
 import { Motion } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
 import { ChatParam } from '../common/Types';
 import { EmptyState } from '../common/Widgets';
 
 /**
- * 会话级 Agent 预设与权限策略页：
- * 支持安全区适配、加载态与空态区分，以及配置损坏预设（broken）的醒目告警与原因复制。
+ * Agent 预设与权限策略页：
+ * - 支持会话级与设置页全局默认两种入口，独立拉取预设与权限避免单项失败互相遮蔽；
+ * - 对网关返回的 current 缺失自动回退至 defaultPreset / isDefault 项，确保当前选中态稳定可读；
+ * - 完整保留配置损坏预设（broken）的告警与原因复制。
  */
 @Component
 export struct PresetsPage {
@@ -22,6 +25,7 @@ export struct PresetsPage {
   @StorageLink('bottomInset') bottomInset: number = 20;
   @StorageLink('themeBg') themeBg: string = Tokens.bg;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('hdsOn') hdsOn: boolean = true;
 
   @State private presets: PresetRow[] = [];
   @State private currentPreset: string = '';
@@ -31,6 +35,7 @@ export struct PresetsPage {
   @State private saving: boolean = false;
   @State private err: string = '';
   @State private note: string = '';
+  private loadSeq: number = 0;
 
   aboutToAppear(): void {
     void this.load();
@@ -40,30 +45,90 @@ export struct PresetsPage {
     return p.broken !== undefined && p.broken !== '' && p.broken !== 'false';
   }
 
+  private isGlobalScope(): boolean {
+    return this.param.id.trim() === '';
+  }
+
+  private resolveCurrentPreset(rows: PresetRow[], serverCurrent: string): string {
+    const clean: string = serverCurrent.trim();
+    if (clean !== '') {
+      return clean;
+    }
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].isDefault) {
+        return rows[i].id;
+      }
+    }
+    return '';
+  }
+
+  private resolveCurrentPerm(rows: PermRow[], serverCurrent: string, defaultPreset: string): string {
+    const clean: string = serverCurrent.trim();
+    if (clean !== '') {
+      return clean;
+    }
+    const def: string = defaultPreset.trim();
+    if (def !== '') {
+      return def;
+    }
+    if (rows.length === 1) {
+      return rows[0].value;
+    }
+    return '';
+  }
+
   private async load(): Promise<void> {
+    const seq: number = ++this.loadSeq;
     this.loading = true;
     this.err = '';
+    const errors: string[] = [];
+    let pUnavailable: boolean = false;
+    let qUnavailable: boolean = false;
+
     try {
-      const p = await this.api.presets();
-      this.presets = p.presets;
-      this.currentPreset = p.current;
-      const q = await this.api.permissions(this.param.id);
-      this.permPresets = q.presets;
-      this.currentPerm = q.current;
-      if (p.unavailable && q.unavailable) {
-        this.note = '当前宿主未暴露预设与权限服务';
-      } else if (p.unavailable) {
-        this.note = 'Agent 预设目录不可用，权限仍可切换';
-      } else if (q.unavailable) {
-        this.note = '权限预设目录不可用，Agent 预设仍可切换';
-      } else {
-        this.note = '';
+      const p = await this.api.presets(this.param.id);
+      if (seq !== this.loadSeq) {
+        return;
       }
+      this.presets = p.presets;
+      this.currentPreset = this.resolveCurrentPreset(p.presets, p.current !== undefined ? p.current : '');
+      pUnavailable = p.unavailable === true;
     } catch (e) {
-      this.err = (e as Error).message;
-    } finally {
-      this.loading = false;
+      errors.push('预设读取失败：' + (e as Error).message);
     }
+
+    try {
+      const q = await this.api.permissions(this.param.id);
+      if (seq !== this.loadSeq) {
+        return;
+      }
+      this.permPresets = q.presets;
+      this.currentPerm = this.resolveCurrentPerm(
+        q.presets,
+        q.current !== undefined ? q.current : '',
+        q.defaultPreset !== undefined ? q.defaultPreset : ''
+      );
+      qUnavailable = q.unavailable === true;
+    } catch (e) {
+      errors.push('权限读取失败：' + (e as Error).message);
+    }
+
+    if (seq !== this.loadSeq) {
+      return;
+    }
+    if (errors.length > 0) {
+      this.err = errors.join('\n');
+    }
+    if (pUnavailable && qUnavailable) {
+      this.note = '当前宿主未暴露预设与权限服务';
+    } else if (pUnavailable) {
+      this.note = 'Agent 预设目录不可用，权限仍可切换';
+    } else if (qUnavailable) {
+      this.note = '权限预设目录不可用，Agent 预设仍可切换';
+    } else {
+      this.note = '';
+    }
+    this.loading = false;
   }
 
   private async choosePreset(p: PresetRow): Promise<void> {
@@ -76,9 +141,13 @@ export struct PresetsPage {
     try {
       const scope: string = await this.api.selectPreset(this.param.id, p.id);
       this.currentPreset = p.id;
-      this.note = scope === 'global'
-        ? ('当前会话已开始对话，已将「' + p.name + '」设为后续新会话默认预设')
-        : ('已切换至预设「' + p.name + '」');
+      if (this.isGlobalScope()) {
+        this.note = '已将「' + p.name + '」设为后续新会话默认预设';
+      } else {
+        this.note = scope === 'global'
+          ? ('当前会话已开始对话，已将「' + p.name + '」设为后续新会话默认预设')
+          : ('已切换至预设「' + p.name + '」');
+      }
     } catch (e) {
       this.err = (e as Error).message;
     } finally {
@@ -95,8 +164,10 @@ export struct PresetsPage {
     this.err = '';
     try {
       const now: string = await this.api.setPermission(this.param.id, p.value);
-      this.currentPerm = now;
-      this.note = '权限策略已切换为「' + p.name + '」';
+      this.currentPerm = now !== '' ? now : p.value;
+      this.note = this.isGlobalScope()
+        ? ('全局默认权限策略已切换为「' + p.name + '」')
+        : ('权限策略已切换为「' + p.name + '」');
     } catch (e) {
       this.err = (e as Error).message;
     } finally {
@@ -112,10 +183,10 @@ export struct PresetsPage {
           .width(20)
           .height(20)
           .fill(Tokens.ok)
-        Text('√')
-          .fontSize(Tokens.fsFoot)
+        SymbolGlyph($r('sys.symbol.checkmark'))
+          .fontSize(12)
           .fontWeight(FontWeight.Bold)
-          .fontColor(Tokens.accentInk)
+          .fontColor([Tokens.accentInk])
       } else {
         Circle()
           .width(20)
@@ -146,7 +217,7 @@ export struct PresetsPage {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
 
-            if (p.isDefault) {
+            if (p.isDefault && p.id !== this.currentPreset) {
               Text('默认')
                 .fontSize(Tokens.fsCaption)
                 .fontColor(Tokens.dim)
@@ -230,13 +301,13 @@ export struct PresetsPage {
     }
     .width('100%')
     .padding(14)
-    .borderRadius(Tokens.rMd)
-    .backgroundColor(p.id === this.currentPreset ? Tokens.accentSoft : Tokens.surface)
-    .border({
-      width: p.id === this.currentPreset ? 1.5 : 1,
-      color: this.isBroken(p) ? Tokens.err : (p.id === this.currentPreset ? Tokens.accent : Tokens.lineSoft)
-    })
-    .margin({ bottom: 8 })
+    .borderRadius(Tokens.rRow)
+    .backgroundColor(p.id === this.currentPreset ? Tokens.accentSoft : Mat.cardBg(this.hdsOn))
+    .border(this.isBroken(p)
+      ? { width: 1, color: Tokens.err }
+      : (p.id === this.currentPreset ? { width: 1.5, color: Tokens.accent } : Mat.cardBorder(this.hdsOn)))
+    .shadow(Mat.rowShadow(this.hdsOn))
+    .margin({ bottom: 9 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       void this.choosePreset(p);
@@ -279,13 +350,11 @@ export struct PresetsPage {
     }
     .width('100%')
     .padding(14)
-    .borderRadius(Tokens.rMd)
-    .backgroundColor(p.value === this.currentPerm ? Tokens.accentSoft : Tokens.surface)
-    .border({
-      width: p.value === this.currentPerm ? 1.5 : 1,
-      color: p.value === this.currentPerm ? Tokens.accent : Tokens.lineSoft
-    })
-    .margin({ bottom: 8 })
+    .borderRadius(Tokens.rRow)
+    .backgroundColor(p.value === this.currentPerm ? Tokens.accentSoft : Mat.cardBg(this.hdsOn))
+    .border(p.value === this.currentPerm ? { width: 1.5, color: Tokens.accent } : Mat.cardBorder(this.hdsOn))
+    .shadow(Mat.rowShadow(this.hdsOn))
+    .margin({ bottom: 9 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       void this.choosePerm(p);
@@ -297,7 +366,9 @@ export struct PresetsPage {
     Column() {
       PageHeader({
         title: '预设与权限',
-        subtitle: this.param.title !== '' ? this.param.title : '当前会话',
+        subtitle: this.isGlobalScope()
+          ? '全局默认配置'
+          : (this.param.title !== '' ? this.param.title : '当前会话'),
         padTop: true,
         immersive: true,
         subPageDepth: 2,
@@ -357,8 +428,12 @@ export struct PresetsPage {
               }
 
               if (this.note !== '') {
-                Row() {
-                  Text('√ ' + this.note)
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.checkmark'))
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor([Tokens.ok])
+                  Text(this.note)
                     .fontSize(Tokens.fsFoot)
                     .fontColor(Tokens.ok)
                     .lineHeight(18)
@@ -369,6 +444,7 @@ export struct PresetsPage {
                 .margin({ bottom: 12 })
                 .backgroundColor(Tokens.doneBg)
                 .borderRadius(Tokens.rMd)
+                .alignItems(VerticalAlign.Center)
                 .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
               }
 
@@ -463,5 +539,10 @@ export struct PresetsPage {
     .titleBar(this.hdsTitle())
     .hideBackButton(true)
     .backgroundColor(this.themeBg)
+    .onShown(() => {
+      if (!this.loading) {
+        void this.load();
+      }
+    })
   }
 }

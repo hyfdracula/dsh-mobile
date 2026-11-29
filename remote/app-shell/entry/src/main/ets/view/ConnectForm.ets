@@ -1,6 +1,7 @@
+import { CardIcon } from '../common/CardIcon';
 import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
-import { Motion } from '../common/Motion';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Pairing } from '../common/Pairing';
 import { Tokens } from '../common/Tokens';
 import { ConnectionStageCard } from '../common/Widgets';
@@ -202,5 +203,135 @@ export struct ConnectForm {
     .shadow(Mat.cardShadow(this.hdsOn))
     .borderRadius(Tokens.rGroup)
     .clip(true)
+  }
+}
+
+/**
+ * 「连接地址与外网」二级菜单页面：
+ * 将手动地址与访问令牌输入框从「连接与设备」主页收纳至此二级页，配合逐卡绽放与图标旋转飞入入场。
+ */
+@Component
+export struct ConnectAddressPanel {
+  @Link base: string;
+  @Link token: string;
+  @Prop saved: string = '';
+  @Prop errMsg: string = '';
+  @Prop saving: boolean = false;
+  @Prop stageIdx: number = 0;
+  @Prop stageDetail: string = '';
+  @Prop elapsedSec: number = 0;
+  onSave: () => void = () => {};
+  onRePair?: () => void;
+
+  @State private entered: boolean = true;
+  @StorageLink('hdsOn') hdsOn: boolean = true;
+  @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  private enterTimer: number = -1;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
+
+  aboutToAppear(): void {
+    if (Motion.isFlagship(this.motionMode)) {
+      this.entered = false;
+      this.enterTimer = setTimeout(() => {
+        this.enterTimer = -1;
+        this.entered = true;
+      }, 24);
+    } else {
+      this.entered = true;
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = -1;
+    }
+  }
+
+  build() {
+    Column({ space: 12 }) {
+      Row({ space: 12 }) {
+        CardIcon({
+          symbol: $r('sys.symbol.link'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('addr:tip', 0)
+        })
+        Column({ space: 2 }) {
+          Text('手动修改电脑地址与访问令牌')
+            .fontSize(Tokens.fsBody)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.fg)
+          Text('仅需在更换公网域名、端口或手动维护长期令牌时修改，日常建议直接扫码或粘贴连接令牌。')
+            .fontSize(Tokens.fsFoot)
+            .fontColor(Tokens.dim2)
+            .lineHeight(18)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .backgroundColor(Mat.cardBg(this.hdsOn))
+      .border(Mat.cardBorder(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
+      .borderRadius(Tokens.rRow)
+      .clip(true)
+      .alignItems(VerticalAlign.Center)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('addr:tip', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('addr:tip', 0), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('addr:tip', 0), this.motionMode)
+        : null)
+
+      Column() {
+        ConnectForm({
+          base: $base,
+          token: $token,
+          saved: this.saved,
+          errMsg: this.errMsg,
+          saving: this.saving,
+          stageIdx: this.stageIdx,
+          stageDetail: this.stageDetail,
+          elapsedSec: this.elapsedSec,
+          onSave: (): void => {
+            this.onSave();
+          },
+          onRePair: this.onRePair
+        })
+      }
+      .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('addr:form', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('addr:form', 120), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('addr:form', 120), this.motionMode)
+        : null)
+    }
+    .width('100%')
+    .margin({ top: 6 })
   }
 }

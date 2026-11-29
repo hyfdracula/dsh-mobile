@@ -23,6 +23,8 @@ import {
   SessionStats,
   SlashCommandRow,
   StreamUpdate,
+  TaskStep,
+  ToolStep,
   TurnErr,
   backendIdOfSession,
   backendLabelOf,
@@ -108,6 +110,7 @@ import { GoalSheet } from './chat/GoalSheet';
 import { MessageSelectSheet } from './chat/MessageSelectSheet';
 import { ModelPickerSheet } from './chat/ModelPickerSheet';
 import { PermPickerSheet } from './chat/PermPickerSheet';
+import { TaskStepsCard } from './chat/TaskStepsCard';
 
 @Component
 export struct ChatPage {
@@ -147,8 +150,10 @@ export struct ChatPage {
   private kbScrollTimer: number = -1;
   private kbDismissTimer: number = -1;
   private kbSettleTimer: number = -1;
-  private kbScrollPendingDelta: number = 0;
   private kbScrolling: boolean = false;
+  private kbAnchorY: number = -1;
+  private kbAnchorBasePad: number = 0;
+  private kbLatestVp: number = -1;
 
   @State private msgs: Message[] = [];
   @State private total: number = 0;
@@ -230,6 +235,7 @@ export struct ChatPage {
   @State private msgMenuOn: boolean = false;
   @State private menuMsg: Message | null = null;
   @State private asks: PendingAsk[] = [];
+  @State private tasks: TaskStep[] = [];
   @State private extrasMode: string = '';
   @State private webConsoleOn: boolean = false;
   @State private composerPressed: boolean = false;
@@ -270,6 +276,9 @@ export struct ChatPage {
     }
     this.initialMaxSeq = Number.MAX_SAFE_INTEGER;
     this.seenSeqs.clear();
+    this.tasks = [];
+    this.ctx = null;
+    this.stats = null;
     this.pinKeyboard();
     this.titleNow = this.param.title;
     Marks.clear(this.param.id);
@@ -365,6 +374,70 @@ export struct ChatPage {
     }
   }
 
+  private liveActivityLabel(): string {
+    if (this.msgs.length === 0) {
+      return '正在思考…';
+    }
+    const tail: Message = this.msgs[this.msgs.length - 1];
+    if (tail.role === 'user') {
+      return '正在思考…';
+    }
+    const tools: ToolStep[] | undefined = tail.tools;
+    if (tools !== undefined && tools.length > 0) {
+      for (let i = tools.length - 1; i >= 0; i--) {
+        if (tools[i].status === 'run') {
+          const name: string = tools[i].name !== '' ? tools[i].name : '工具';
+          const sum: string = tools[i].summary.trim();
+          if (sum !== '' && sum !== name) {
+            return '正在执行 ' + name + ' · ' + sum;
+          }
+          return '正在执行 ' + name + '…';
+        }
+      }
+    }
+    if (tail.text.trim() === '') {
+      return '正在思考…';
+    }
+    return '正在回复…';
+  }
+
+  private showDayHeader(i: number, m: Message): boolean {
+    if (i <= 0 || i >= this.msgs.length) {
+      return i === 0;
+    }
+    const prev: Message | undefined = this.msgs[i - 1];
+    if (prev === undefined) {
+      return true;
+    }
+    return !sameDay(prev.time, m.time);
+  }
+
+  private isTailStreaming(m: Message): boolean {
+    if (!this.running || this.msgs.length === 0) {
+      return false;
+    }
+    const tail: Message | undefined = this.msgs[this.msgs.length - 1];
+    return tail !== undefined && tail.seq === m.seq;
+  }
+
+  private tasksSignature(list: TaskStep[]): string {
+    let out: string = '';
+    for (let i = 0; i < list.length; i++) {
+      const t: TaskStep = list[i];
+      out += t.id + ':' + t.status + ':' + t.title + ':' + (t.detail ?? '') + '|';
+    }
+    return out;
+  }
+
+  private applyTasks(next: TaskStep[] | undefined): void {
+    if (next === undefined) {
+      return;
+    }
+    if (this.tasksSignature(this.tasks) !== this.tasksSignature(next)) {
+      this.tasks = next;
+    }
+  }
+
   private stopDotTimer(): void {
     if (this.dotTimer !== 0) {
       clearInterval(this.dotTimer);
@@ -417,8 +490,10 @@ export struct ChatPage {
       clearTimeout(this.kbSettleTimer);
       this.kbSettleTimer = -1;
     }
-    this.kbScrollPendingDelta = 0;
     this.kbScrolling = false;
+    this.kbAnchorY = -1;
+    this.kbAnchorBasePad = 0;
+    this.kbLatestVp = -1;
   }
 
   private refreshWinHeight(): void {
@@ -445,7 +520,12 @@ export struct ChatPage {
       this.refreshWinHeight();
       this.acquireKbPin();
       this.kwCb = (h: number) => {
-        this.kwRep = h > 0 ? AppCtx.px2vp(h) : 0;
+        const vp: number = h > 0 ? AppCtx.px2vp(h) : 0;
+        this.kwRep = vp;
+        if (vp === 0) {
+          this.kwAvoid = 0;
+        }
+        this.kbLatestVp = vp;
         this.refreshWinHeight();
         this.applyKb();
       };
@@ -454,8 +534,13 @@ export struct ChatPage {
         if (data.type !== window.AvoidAreaType.TYPE_KEYBOARD) return;
         const area: window.AvoidArea = data.area;
         const px: number = area === undefined || area.bottomRect === undefined ? 0 : area.bottomRect.height;
-        this.kwAvoid = px > 0 ? AppCtx.px2vp(px) : 0;
+        const vp: number = px > 0 ? AppCtx.px2vp(px) : 0;
+        this.kwAvoid = vp;
         this.kwAvoidSeen = true;
+        if (vp === 0) {
+          this.kwRep = 0;
+        }
+        this.kbLatestVp = vp;
         this.refreshWinHeight();
         this.applyKb();
       };
@@ -465,7 +550,9 @@ export struct ChatPage {
 
   private applyKb(): void {
     this.refreshWinHeight();
-    const rawNext: number = resolveKeyboardHeightVp(this.kwRep, this.kwAvoid, this.kwAvoidSeen, this.winH);
+    const rawNext: number = resolveKeyboardHeightVp(
+      this.kwRep, this.kwAvoid, this.kwAvoidSeen, this.winH, this.kbLatestVp
+    );
     const next: number = clampKeyboardByContainer(rawNext, this.winH, this.pageH, this.pageGlobalY);
     if (Math.abs(next - this.kbH) <= 0.5) {
       if (this.kbDismissTimer < 0 && Math.abs(this.listKbPad - next) > 0.5) {
@@ -475,18 +562,24 @@ export struct ChatPage {
     }
 
     const prevKb: number = this.kbH;
-    const prevPad: number = this.padForKb(prevKb);
-    const nextPad: number = this.padForKb(next);
-    const deltaPad: number = nextPad - prevPad;
     const rising: boolean = next > prevKb;
-    const wasBottom: boolean = this.atBottom || this.kbScrolling;
 
     if (this.kbDismissTimer >= 0) {
       clearTimeout(this.kbDismissTimer);
       this.kbDismissTimer = -1;
     }
+    if (this.kbScrollTimer >= 0) {
+      clearTimeout(this.kbScrollTimer);
+      this.kbScrollTimer = -1;
+    }
 
     if (rising) {
+      // 首次从 0 弹起且位于底部时，锁定一次绝对基准锚点（kbAnchorY / kbAnchorBasePad）；
+      // 连续反复点击输入法时始终复用同一绝对目标，杜绝相对累加漂移把页面越拉越低
+      if (prevKb <= 0.5 && this.kbAnchorY < 0 && this.atBottom) {
+        this.kbAnchorBasePad = this.padForKb(this.listKbPad);
+        this.kbAnchorY = Math.max(0, this.scroller.currentOffset()?.yOffset ?? 0);
+      }
       this.listKbPad = next;
       try {
         this.getUIContext().animateTo(Motion.kbComposerAnim(this.motionMode), () => {
@@ -496,25 +589,18 @@ export struct ChatPage {
         this.kbH = next;
       }
 
-      if (wasBottom) {
+      if (this.kbAnchorY >= 0) {
+        const targetY: number = Math.max(0, this.kbAnchorY + (this.padForKb(next) - this.kbAnchorBasePad));
         this.kbScrolling = true;
-        this.kbScrollPendingDelta += deltaPad;
-        if (this.kbScrollTimer >= 0) {
-          clearTimeout(this.kbScrollTimer);
-        }
         this.kbScrollTimer = setTimeout(() => {
           this.kbScrollTimer = -1;
-          if (!this.alive) return;
-          const d: number = this.kbScrollPendingDelta;
-          this.kbScrollPendingDelta = 0;
-          if (d === 0) return;
-          const curY: number = this.scroller.currentOffset()?.yOffset ?? 0;
+          if (!this.alive || this.kbAnchorY < 0) return;
           try {
             this.scroller.scrollTo({
               xOffset: 0,
-              yOffset: Math.max(0, curY + d + 2),
+              yOffset: targetY,
               animation: {
-                duration: 480,
+                duration: 580,
                 curve: Motion.kbListFollowCurve(this.motionMode),
                 canOverScroll: false
               }
@@ -530,7 +616,7 @@ export struct ChatPage {
         this.kbSettleTimer = setTimeout(() => {
           this.kbSettleTimer = -1;
           this.kbScrolling = false;
-        }, 560);
+        }, 640);
       }
     } else {
       try {
@@ -541,45 +627,49 @@ export struct ChatPage {
         this.kbH = next;
       }
 
-      this.kbScrolling = true;
-      this.kbScrollPendingDelta += deltaPad;
-      if (this.kbScrollTimer >= 0) {
-        clearTimeout(this.kbScrollTimer);
+      if (this.kbSettleTimer >= 0) {
+        clearTimeout(this.kbSettleTimer);
+        this.kbSettleTimer = -1;
       }
-      this.kbScrollTimer = setTimeout(() => {
-        this.kbScrollTimer = -1;
-        if (!this.alive) return;
-        const d: number = this.kbScrollPendingDelta;
-        this.kbScrollPendingDelta = 0;
-        const curY: number = this.scroller.currentOffset()?.yOffset ?? 0;
-        if (curY > 0 && d < 0) {
+
+      if (this.kbAnchorY >= 0) {
+        const targetY: number = next > 0
+          ? Math.max(0, this.kbAnchorY + (this.padForKb(next) - this.kbAnchorBasePad))
+          : Math.max(0, this.kbAnchorY);
+        this.kbScrolling = true;
+        this.kbScrollTimer = setTimeout(() => {
+          this.kbScrollTimer = -1;
+          if (!this.alive || this.kbAnchorY < 0) return;
           try {
             this.scroller.scrollTo({
               xOffset: 0,
-              yOffset: Math.max(0, curY + d),
+              yOffset: targetY,
               animation: {
-                duration: 440,
+                duration: 540,
                 curve: Motion.kbListFollowCurve(this.motionMode),
                 canOverScroll: false
               }
             });
           } catch (_e) {}
-        }
-      }, Motion.KB_LIST_LAG_DISMISS_MS);
+        }, Motion.KB_LIST_LAG_DISMISS_MS);
 
-      if (this.kbSettleTimer >= 0) {
-        clearTimeout(this.kbSettleTimer);
-        this.kbSettleTimer = -1;
-      }
-      this.kbDismissTimer = setTimeout(() => {
-        this.kbDismissTimer = -1;
-        if (!this.alive) return;
+        this.kbDismissTimer = setTimeout(() => {
+          this.kbDismissTimer = -1;
+          if (!this.alive) return;
+          this.listKbPad = next;
+          this.kbScrolling = false;
+          if (next <= 0.5) {
+            this.kbAnchorY = -1;
+            this.kbAnchorBasePad = 0;
+          }
+          try {
+            this.atBottom = this.scroller.isAtEnd();
+          } catch (_e) {}
+        }, 600);
+      } else {
         this.listKbPad = next;
         this.kbScrolling = false;
-        try {
-          this.atBottom = this.scroller.isAtEnd();
-        } catch (_e) {}
-      }, 460);
+      }
     }
   }
 
@@ -657,6 +747,7 @@ export struct ChatPage {
     if (u.questions !== undefined) {
       this.asks = u.questions.active === undefined ? [] : u.questions.active;
     }
+    this.applyTasks(u.tasks);
     if (u.messages !== undefined && u.messages.length > 0) {
       const merged: Message[] = mergeMessageList(this.msgs, u.messages);
       this.msgs = merged;
@@ -727,7 +818,8 @@ export struct ChatPage {
     }
     const g: number = this.gen;
     const lastSeq: number = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1].seq : 0;
-    const sinceSeq: number = this.running && lastSeq > 0 ? lastSeq - 1 : lastSeq;
+    const sinceSeq: number = lastSeq > 0 ? lastSeq - 1 : 0;
+    const prevTailKey: string = this.msgs.length > 0 ? buildMsgForEachKey(this.msgs[this.msgs.length - 1]) : '';
     try {
       const r: MessagesResult = await this.api.messagesSince(this.param.id, sinceSeq, this.compactHistory);
       if (!this.alive || g !== this.gen || this.sseActive) return;
@@ -736,29 +828,35 @@ export struct ChatPage {
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
+      this.applyTasks(r.tasks);
       if (r.context !== undefined && r.context !== null) this.ctx = r.context;
+      if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
       if (r.plan !== undefined) this.planActive = r.plan.active === true;
       if (this.err !== '') this.err = '';
       if (r.total !== this.total || r.messages.length > 0) {
         const merged: Message[] = mergeMessageList(this.msgs, r.messages);
-        await this.api.signAttachments(collectImageIds(r.messages));
-        if (!this.alive || g !== this.gen) return;
-        this.msgs = merged;
-        this.total = r.total > 0 ? r.total : merged.length;
-        this.hasMore = this.msgs.length < this.total;
-        if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
-        ChatCache.write(this.param.id, this.msgs, this.total, this.running, r.lastTurn ?? '');
-        this.rescue = reconcileOutboxItems(this.param.id, r);
-        this.markReadIfForeground();
-        if (this.atBottom) {
-          setTimeout(() => {
-            if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
-          }, 80);
+        const nextTailKey: string = merged.length > 0 ? buildMsgForEachKey(merged[merged.length - 1]) : '';
+        const changed: boolean = r.total !== this.total || merged.length !== this.msgs.length || nextTailKey !== prevTailKey;
+        if (changed) {
+          await this.api.signAttachments(collectImageIds(r.messages));
+          if (!this.alive || g !== this.gen) return;
+          this.msgs = merged;
+          this.total = r.total > 0 ? r.total : merged.length;
+          this.hasMore = this.msgs.length < this.total;
+          if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
+          ChatCache.write(this.param.id, this.msgs, this.total, this.running, r.lastTurn ?? '');
+          this.rescue = reconcileOutboxItems(this.param.id, r);
+          this.markReadIfForeground();
+          if (this.atBottom) {
+            setTimeout(() => {
+              if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
+            }, 80);
+          }
         }
       }
     } catch (e) {
     }
-    this.schedulePoll(this.running ? 1200 : 4000);
+    this.schedulePoll(this.running ? 1000 : 3000);
   }
 
   // ---------- 消息加载与分页 ----------
@@ -801,6 +899,7 @@ export struct ChatPage {
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
+      this.applyTasks(r.tasks === undefined ? [] : r.tasks);
       this.hasMore = r.messages.length < r.total;
       this.err = '';
       this.takeLastErr(r.lastErr);
@@ -870,6 +969,7 @@ export struct ChatPage {
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
+      this.applyTasks(r.tasks === undefined ? [] : r.tasks);
       this.hasMore = out.length < r.total;
       this.err = '';
       this.takeLastErr(r.lastErr);
@@ -1557,6 +1657,10 @@ export struct ChatPage {
     this.attachOn = false;
     this.slashOpened = false;
     const runningNow: boolean = this.running;
+    if (runningNow && this.sessionBackend() !== 'dsh') {
+      Toast.info('当前引擎正在回复，请等待完成或先点击停止');
+      return;
+    }
     const mode: string = steerNow ? 'steer' : 'queue';
     const idem: string = this.pendingKey !== '' ? this.pendingKey : Api.newIdemKey();
     this.pendingKey = idem;
@@ -1588,9 +1692,24 @@ export struct ChatPage {
         this.kbSettleTimer = -1;
       }
       this.kbScrolling = false;
+      this.kbAnchorY = -1;
+      this.kbAnchorBasePad = 0;
       this.atBottom = true;
       await this.refreshSoft();
-      setTimeout(() => { if (this.alive) this.scroller.scrollEdge(Edge.Bottom); }, 60);
+      setTimeout(() => {
+        if (!this.alive) return;
+        this.scroller.scrollEdge(Edge.Bottom);
+        if (this.kbH > 0) {
+          setTimeout(() => {
+            if (!this.alive || this.kbH <= 0) return;
+            const yNow: number = this.scroller.currentOffset()?.yOffset ?? 0;
+            const basePad: number = this.padForKb(0);
+            const kbDelta: number = this.padForKb(this.kbH) - basePad;
+            this.kbAnchorBasePad = basePad;
+            this.kbAnchorY = Math.max(0, yNow - kbDelta);
+          }, 80);
+        }
+      }, 60);
     } catch (e) {
       this.err = (e as Error).message;
       this.retryText = text;
@@ -1887,6 +2006,7 @@ export struct ChatPage {
       hasCtx: this.ctx !== null,
       ctxUsed: this.ctx !== null ? this.ctx.used : 0,
       ctxWindow: this.ctx !== null ? this.ctx.window : 0,
+      ctxBreakdown: this.ctx !== null && this.ctx.breakdown !== undefined ? this.ctx.breakdown : [],
       hasStats: this.stats !== null,
       stats: this.stats !== null ? this.stats : EMPTY_STATS,
       msgs: this.msgs,
@@ -2093,9 +2213,9 @@ export struct ChatPage {
             .accessibilityText('返回')
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
-            .animation(Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_BACK, this.motionMode, 180))
+            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_BACK, this.motionMode, 180) : null)
             .translate({ x: this.hdrEntered ? 0 : Motion.HEADER_SLIDE_BACK_X })
-            .animation(Motion.headerPopScaleAnim(Motion.HEADER_DELAY_BACK, this.motionMode))
+            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(Motion.HEADER_DELAY_BACK, this.motionMode) : null)
 
           HeaderTitleCapsule({
             title: this.titleNow !== '' ? this.titleNow : '会话',
@@ -2111,9 +2231,9 @@ export struct ChatPage {
             .layoutWeight(1)
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
-            .animation(Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_TITLE, this.motionMode, 200))
+            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_TITLE, this.motionMode, 200) : null)
             .translate({ x: this.hdrEntered ? 0 : Motion.HEADER_SLIDE_TITLE_X })
-            .animation(Motion.headerTitleSlideAnim(Motion.HEADER_DELAY_TITLE, this.motionMode))
+            .animation(this.hdrEntered ? Motion.headerTitleSlideAnim(Motion.HEADER_DELAY_TITLE, this.motionMode) : null)
 
           HeaderCirclePill({
             glyph: 'stats',
@@ -2123,9 +2243,9 @@ export struct ChatPage {
             .accessibilityText('上下文与统计')
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
-            .animation(Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_INNER, this.motionMode, 220))
+            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_INNER, this.motionMode, 220) : null)
             .translate({ x: this.hdrEntered ? 0 : Motion.HEADER_SLIDE_RIGHT_INNER_X })
-            .animation(Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_INNER, this.motionMode))
+            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_INNER, this.motionMode) : null)
 
           HeaderCirclePill({
             glyph: '···',
@@ -2135,9 +2255,9 @@ export struct ChatPage {
             .accessibilityText('更多菜单')
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
-            .animation(Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode, 220))
+            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode, 220) : null)
             .translate({ x: this.hdrEntered ? 0 : Motion.HEADER_SLIDE_RIGHT_OUTER_X })
-            .animation(Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode))
+            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode) : null)
             .bindPopup(this.menuOn, Mat.popupOpts(
               this.hdsOn,
               (): void => { this.chatMenuBuilder(); },
@@ -2228,7 +2348,7 @@ export struct ChatPage {
             ListItem() {
               Column() {
                 Column() {
-                  if (i === 0 || !sameDay(this.msgs[i - 1].time, m.time)) {
+                  if (this.showDayHeader(i, m)) {
                     Text(dayLabel(m.time))
                       .fontSize(Tokens.fsCaption)
                       .fontColor(Tokens.dim2)
@@ -2240,7 +2360,7 @@ export struct ChatPage {
                   ChatBubbleItem({
                     msg: m,
                     blocks: m.text !== '' ? this.blocksOf(m) : [],
-                    isStreaming: this.running && i === this.msgs.length - 1,
+                    isStreaming: this.isTailStreaming(m),
                     canFork: this.sessionCaps().fork,
                     api: this.api,
                     onPreviewImage: (url: string, geoId: string): void => { this.openBigImg(url, geoId); },
@@ -2267,7 +2387,7 @@ export struct ChatPage {
             ListItem() {
               Column() {
                 Column() {
-                  TypingBubble({ active: this.dotOn })
+                  TypingBubble({ active: this.dotOn, statusText: this.liveActivityLabel() })
                 }
                 .width('100%')
                 .alignItems(HorizontalAlign.Start)
@@ -2318,8 +2438,10 @@ export struct ChatPage {
           }
         })
         .onTouch((e: TouchEvent) => {
-          if (e.type === TouchType.Down && this.kbScrolling) {
+          if (e.type === TouchType.Down) {
             this.kbScrolling = false;
+            this.kbAnchorY = -1;
+            this.kbAnchorBasePad = 0;
           }
         })
         .hitTestBehavior(HitTestMode.Transparent)
@@ -2410,6 +2532,13 @@ export struct ChatPage {
                       }
                     }
                   }
+                })
+              }
+
+              if (this.tasks.length > 0 && !this.attachOn) {
+                TaskStepsCard({
+                  tasks: this.tasks,
+                  running: this.running
                 })
               }
 
@@ -2531,7 +2660,7 @@ export struct ChatPage {
                 .width('100%')
 
                 Row() {
-                  if (this.sessionCaps().goalMode) {
+                  if (this.sessionCaps().goalMode || this.ctx !== null) {
                     ContextPill({
                       hasCtx: this.ctx !== null,
                       pct: this.ctxPct(),
@@ -2540,7 +2669,9 @@ export struct ChatPage {
                         this.statsOn = true;
                       }
                     })
+                  }
 
+                  if (this.sessionCaps().goalMode) {
                     Stack() {
                       Image($r('app.media.ic_goal'))
                         .width(17)
@@ -2567,6 +2698,7 @@ export struct ChatPage {
                       .backgroundColor(Tokens.accentSoft)
                       .borderRadius(Tokens.rPill)
                       .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                      .margin({ left: this.ctx !== null ? 8 : 0 })
                       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                       .onClick(() => {
                         Haptics.tap();

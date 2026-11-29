@@ -3,9 +3,11 @@ import { Want } from '@kit.AbilityKit';
 import { Api } from '../common/Api';
 import { PushStatusResp, PushTestResp } from '../common/ApiTypes';
 import { AppCtx } from '../common/AppCtx';
+import { CardIcon } from '../common/CardIcon';
+import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
-import { Motion, MOTION_VIVID } from '../common/Motion';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Notifier } from '../common/Notifier';
 import { PushBridge } from '../common/PushBridge';
 import { Toast } from '../common/Toast';
@@ -48,6 +50,7 @@ export struct NotifyPanel {
   @State private entered: boolean = true;
   private pollTimer: number = -1;
   private enterTimer: number = -1;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
     if (Motion.isFlagship(this.motionMode)) {
@@ -55,13 +58,13 @@ export struct NotifyPanel {
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
         this.entered = true;
-      }, 16);
+      }, 24);
     } else {
       this.entered = true;
     }
     Unread.count();
     void this.refreshPermission();
-    void this.refreshPushChannel(false);
+    void this.refreshPushChannel(!PushBridge.hasToken(), false);
   }
 
   aboutToDisappear(): void {
@@ -147,13 +150,14 @@ export struct NotifyPanel {
     return this.unreadCount > 0 ? ('当前 ' + String(this.unreadCount) + ' 条未读') : '暂无未读';
   }
 
-  private async refreshPushChannel(retryToken: boolean): Promise<void> {
+  private async refreshPushChannel(retryToken: boolean, fromUserTap: boolean = false): Promise<void> {
     if (this.relayLoading) {
       return;
     }
     this.relayLoading = true;
     try {
-      if (retryToken) {
+      PushBridge.ensureActivated();
+      if (retryToken || !PushBridge.hasToken()) {
         await PushBridge.refreshToken();
       }
       if (this.api.currentBase() === '') {
@@ -175,6 +179,13 @@ export struct NotifyPanel {
       this.relayOk = st.relayOk === true;
       this.relayConfigured = st.relayConfigured === true;
       this.relayErr = st.relayError !== undefined ? st.relayError : '';
+      if (fromUserTap) {
+        if (this.pushState === 'ready' && this.relayConfigured) {
+          Toast.ok('华为系统推送通道已就绪');
+        } else if (this.pushErrMsg !== '') {
+          Toast.err(this.pushErrMsg);
+        }
+      }
     } finally {
       this.relayLoading = false;
     }
@@ -278,7 +289,13 @@ export struct NotifyPanel {
     Column() {
       // 0. 顶部系统权限状态卡
       Column() {
-        Row({ space: 10 }) {
+        Row({ space: 12 }) {
+          CardIcon({
+            symbol: $r('sys.symbol.bell_fill'),
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:perm', 0)
+          })
+
           Column({ space: 3 }) {
             Row({ space: 8 }) {
               Text('系统通知权限')
@@ -324,32 +341,46 @@ export struct NotifyPanel {
       .borderRadius(Tokens.rRow)
       .clip(true)
       .margin({ top: 6 })
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('notify:perm', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:perm', 0), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:perm', 0), this.motionMode)
+        : null)
 
       Text('提醒偏好')
         .fontSize(Tokens.fsCaption)
         .fontColor(Tokens.dim2)
         .letterSpacing(1.4)
         .margin({ left: 6, top: 16, bottom: 8 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('hdr:pref', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(1, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('hdr:pref', 94), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(1, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('hdr:pref', 94), this.motionMode)
+          : null)
 
       Column({ space: 9 }) {
         // 1. 回合结束提醒
@@ -358,6 +389,11 @@ export struct NotifyPanel {
             title: '回合结束提醒',
             hint: '一轮回答完成或有提问待确认时发送本地通知',
             value: this.done,
+            showIcon: true,
+            iconSymbol: $r('sys.symbol.bell_fill'),
+            iconTone: 'blue',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:done', 148),
             onChanged: (v: boolean) => {
               this.onDone(v);
             }
@@ -369,16 +405,23 @@ export struct NotifyPanel {
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:done', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(1, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:done', 148), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           centerX: '50%',
           centerY: '50%'
         })
-        .animation(Motion.bloomScaleAnim(1, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:done', 148), this.motionMode)
+          : null)
 
         // 2. 仅在后台提醒
         Column() {
@@ -387,6 +430,11 @@ export struct NotifyPanel {
             hint: this.done ? '开启时前台查看其他页面或会话不弹本地横幅，退后台后由系统推送接管' : '需先开启上方的「回合结束提醒」',
             value: this.bgOnly,
             switchEnabled: this.done,
+            showIcon: true,
+            iconSymbol: $r('sys.symbol.bell_slash_fill'),
+            iconTone: 'violet',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:bgOnly', 228),
             onChanged: (v: boolean) => {
               this.onBgOnly(v);
             }
@@ -398,16 +446,23 @@ export struct NotifyPanel {
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:bgOnly', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(2, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:bgOnly', 228), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           centerX: '50%',
           centerY: '50%'
         })
-        .animation(Motion.bloomScaleAnim(2, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:bgOnly', 228), this.motionMode)
+          : null)
 
         // 3. 推送显示会话标题
         Column() {
@@ -416,6 +471,11 @@ export struct NotifyPanel {
             hint: this.done ? '关闭后后台系统推送仅提示通用消息，不经云端中继发送会话标题' : '需先开启上方的「回合结束提醒」',
             value: this.showTitle,
             switchEnabled: this.done,
+            showIcon: true,
+            iconSymbol: $r('sys.symbol.eye'),
+            iconTone: 'amber',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:showTitle', 308),
             onChanged: (v: boolean) => {
               this.onShowTitle(v);
             }
@@ -427,16 +487,23 @@ export struct NotifyPanel {
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:showTitle', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(3, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:showTitle', 308), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           centerX: '50%',
           centerY: '50%'
         })
-        .animation(Motion.bloomScaleAnim(3, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:showTitle', 308), this.motionMode)
+          : null)
       }
       .width('100%')
 
@@ -445,20 +512,33 @@ export struct NotifyPanel {
         .fontColor(Tokens.dim2)
         .letterSpacing(1.4)
         .margin({ left: 6, top: 16, bottom: 8 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('hdr:push', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(4, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('hdr:push', 386), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(4, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('hdr:push', 386), this.motionMode)
+          : null)
 
       // 4. 华为系统推送通道（多行状态与操作复合卡）
       Column({ space: 10 }) {
-        Row({ space: 8 }) {
+        Row({ space: 10 }) {
+          CardIcon({
+            symbol: $r('sys.symbol.cloud_fill'),
+            tone: this.pushBadgeReady() ? 'green' : 'blue',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:push', 480)
+          })
           Text('华为系统推送通道')
             .fontSize(Tokens.fsBodyLg)
             .fontWeight(FontWeight.Medium)
@@ -475,7 +555,7 @@ export struct NotifyPanel {
 
         Text(this.pushDetailText())
           .fontSize(Tokens.fsFoot)
-          .fontColor(Tokens.dim2)
+          .fontColor(this.pushState === 'unavailable' ? Tokens.askInk : Tokens.dim2)
           .lineHeight(18)
           .width('100%')
 
@@ -491,7 +571,7 @@ export struct NotifyPanel {
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               Haptics.tap();
-              void this.refreshPushChannel(true);
+              void this.refreshPushChannel(true, true);
             })
 
           Text(this.testPushBusy ? '发送中…' : '测试后台推送')
@@ -522,6 +602,21 @@ export struct NotifyPanel {
                 Haptics.tap();
                 void this.runRotateBinding();
               })
+          } else {
+            Text('复制诊断')
+              .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.dim)
+              .backgroundColor(Tokens.surface2)
+              .borderRadius(Tokens.rPill)
+              .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+              .margin({ top: 2 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .onClick(() => {
+                Haptics.tap();
+                copyText(PushBridge.diagText());
+                Toast.ok('已复制推送诊断信息');
+              })
           }
         }
         .width('100%')
@@ -533,36 +628,58 @@ export struct NotifyPanel {
       .shadow(Mat.rowShadow(this.hdsOn))
       .borderRadius(Tokens.rCard)
       .alignItems(HorizontalAlign.Start)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('notify:push', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(4, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:push', 480), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(4, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:push', 480), this.motionMode)
+        : null)
 
       Text('调试与未读')
         .fontSize(Tokens.fsCaption)
         .fontColor(Tokens.dim2)
         .letterSpacing(1.4)
         .margin({ left: 6, top: 16, bottom: 8 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('hdr:debug', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(5, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('hdr:debug', 598), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(5, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('hdr:debug', 598), this.motionMode)
+          : null)
 
       Column({ space: 9 }) {
         // 5. 测试本地通知
         Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.paperplane_fill'),
+            tone: 'teal',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:test', 652)
+          })
+          .margin({ right: 12 })
+
           Column({ space: 2 }) {
             Text('测试本地通知')
               .fontSize(Tokens.fsBodyLg)
@@ -596,19 +713,34 @@ export struct NotifyPanel {
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:test', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(5, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:test', 652), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           centerX: '50%',
           centerY: '50%'
         })
-        .animation(Motion.bloomScaleAnim(5, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:test', 652), this.motionMode)
+          : null)
 
         // 6. 清除未读与桌面角标
         Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.xmark_circle_fill'),
+            tone: 'danger',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('notify:unread', 730)
+          })
+          .margin({ right: 12 })
+
           Column() {
             Row() {
               Text('清除未读与桌面角标')
@@ -650,16 +782,23 @@ export struct NotifyPanel {
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
         .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:unread', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(6, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('notify:unread', 730), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
           centerX: '50%',
           centerY: '50%'
         })
-        .animation(Motion.bloomScaleAnim(6, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('notify:unread', 730), this.motionMode)
+          : null)
       }
       .width('100%')
 
@@ -669,16 +808,23 @@ export struct NotifyPanel {
         .lineHeight(18)
         .width('100%')
         .margin({ top: 12, left: 4, right: 4 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('notify:foot', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(7, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('notify:foot', 804), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(7, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('notify:foot', 804), this.motionMode)
+          : null)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

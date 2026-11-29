@@ -1,30 +1,41 @@
+import { bundleManager, OpenLinkOptions } from '@kit.AbilityKit';
+import { AppCtx } from '../../common/AppCtx';
 import { copyText } from '../../common/Clipboard';
+import { appVersion } from '../../common/Feedback';
 import { Haptics } from '../../common/Haptics';
+import { LinkLog } from '../../common/LinkLog';
 import { Mat } from '../../common/Mat';
-import { Motion, MOTION_VIVID } from '../../common/Motion';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../../common/Motion';
+import { Saver } from '../../common/Saver';
+import { Toast } from '../../common/Toast';
 import { Tokens } from '../../common/Tokens';
 import { QQ_GROUP } from './FeedbackTypes';
 
 /**
- * 反馈入口视图：提交反馈 / 我的反馈 / QQ 交流群快捷复制（与外部设置页材质、错峰绽放统一）。
+ * 反馈入口视图：提交反馈 / 我的反馈 / 导出运行诊断日志 / QQ 交流群一键复制并跳转 QQ（与外部设置页材质、错峰绽放统一）。
  */
 @Component
 export struct FeedbackEntryView {
+  @Prop verText: string = '';
   onGoSubmit: () => void = () => {};
   onGoMine: () => void = () => {};
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @State private logCount: number = 0;
+  @State private exporting: boolean = false;
   @State private entered: boolean = true;
   private enterTimer: number = -1;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
+    this.logCount = LinkLog.count();
     if (Motion.isFlagship(this.motionMode)) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
         this.entered = true;
-      }, 16);
+      }, 24);
     } else {
       this.entered = true;
     }
@@ -37,8 +48,80 @@ export struct FeedbackEntryView {
     }
   }
 
+  private async tryOpenExternalLink(url: string): Promise<boolean> {
+    try {
+      const canOpen: boolean = bundleManager.canOpenLink(url);
+      if (!canOpen) {
+        return false;
+      }
+      const ctx = AppCtx.abilityOrNull();
+      if (ctx === null) {
+        return false;
+      }
+      const opts: OpenLinkOptions = { appLinkingOnly: false };
+      await ctx.openLink(url, opts);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  private async openQqGroup(groupId: string): Promise<void> {
+    Haptics.tap();
+    // 先把群号写入剪贴板，即使 QQ 仅拉起首页也可直接粘贴搜索
+    await copyText(groupId, '');
+    const groupCardUrl: string =
+      'mqqapi://card/show_pslcard?src_type=internal&version=1&card_type=group&uin=' +
+      encodeURIComponent(groupId) + '&source=external';
+    const groupChatUrl: string =
+      'mqqwpa://im/chat?chat_type=group&uin=' + encodeURIComponent(groupId);
+    const qqRootUrl: string = 'mqq://';
+
+    if (await this.tryOpenExternalLink(groupCardUrl)) {
+      LinkLog.record('NAV', 'open qq group via mqqapi');
+      Toast.ok('群号 ' + groupId + ' 已复制，正在跳转 QQ 群');
+      return;
+    }
+    if (await this.tryOpenExternalLink(groupChatUrl)) {
+      LinkLog.record('NAV', 'open qq group via mqqwpa');
+      Toast.ok('群号 ' + groupId + ' 已复制，正在跳转 QQ 群');
+      return;
+    }
+    if (await this.tryOpenExternalLink(qqRootUrl)) {
+      LinkLog.record('NAV', 'open qq root via mqq');
+      Toast.ok('群号 ' + groupId + ' 已复制，正在打开 QQ');
+      return;
+    }
+    LinkLog.record('NAV', 'qq scheme unavailable, clipboard fallback');
+    Toast.info('未检测到 QQ，群号 ' + groupId + ' 已复制');
+  }
+
+  private async exportDiagLog(): Promise<void> {
+    if (this.exporting) {
+      return;
+    }
+    Haptics.tap();
+    this.exporting = true;
+    try {
+      const ctx = AppCtx.ability();
+      const ver: string = this.verText !== '' ? this.verText
+        : ('Agent远程控制台' + (appVersion() !== '' ? ' v' + appVersion() : ''));
+      const content: string = LinkLog.exportContent(ver);
+      const saved: boolean = await Saver.saveText(ctx, content, 'agent-mobile-diag-log.txt');
+      this.logCount = LinkLog.count();
+      if (saved) {
+        Haptics.success();
+        Toast.ok('已导出脱敏运行诊断日志');
+      }
+    } catch (e) {
+      Toast.err('导出失败：' + (e as Error).message);
+    } finally {
+      this.exporting = false;
+    }
+  }
+
   @Builder
-  entryRow(title: string, sub: string, idx: number, act: () => void) {
+  entryRow(title: string, sub: string, waveKey: string, fallbackDistVp: number, act: () => void) {
     Row() {
       Column() {
         Text(title)
@@ -77,16 +160,23 @@ export struct FeedbackEntryView {
     .shadow(Mat.rowShadow(this.hdsOn))
     .clip(true)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .onAreaChange((_old: Area, area: Area) => {
+      this.wave.record(waveKey, area);
+    })
     .animation(null)
     .opacity(this.entered ? 1 : 0)
-    .animation(Motion.bloomOpacityAnim(idx, this.motionMode))
+    .animation(this.entered
+      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
+      : null)
     .scale({
       x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
       y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
       centerX: '50%',
       centerY: '50%'
     })
-    .animation(Motion.bloomScaleAnim(idx, this.motionMode))
+    .animation(this.entered
+      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
+      : null)
     .onClick(act)
   }
 
@@ -98,28 +188,44 @@ export struct FeedbackEntryView {
         .lineHeight(19)
         .width('100%')
         .margin({ bottom: 16 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('fb:hdr', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(0, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('fb:hdr', 0), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(0, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('fb:hdr', 0), this.motionMode)
+          : null)
 
-      this.entryRow('提交反馈', '填写描述并附带截图、录屏或脱敏日志', 0, () => {
+      this.entryRow('提交反馈', '填写描述并默认自动附带脱敏运行诊断日志', 'fb:submit', 72, () => {
         Haptics.tap();
         this.onGoSubmit();
       })
-      this.entryRow('我的反馈', '查看本机提交过的工单与处理进展', 1, () => {
+      this.entryRow('我的反馈', '查看本机提交过的工单与处理进展', 'fb:mine', 150, () => {
         Haptics.tap();
         this.onGoMine();
       })
+      this.entryRow(
+        this.exporting ? '正在导出运行诊断日志…' : '导出运行诊断日志',
+        String(this.logCount) + ' 条脱敏记录 · 网络/引擎/运行状态，不含令牌与正文',
+        'fb:diag',
+        228,
+        () => {
+          void this.exportDiagLog();
+        }
+      )
       if (QQ_GROUP !== '') {
-        this.entryRow('交流群 ' + QQ_GROUP, '点此复制群号，进群反馈交流', 2, () => {
-          void copyText(QQ_GROUP, '群号已复制');
+        this.entryRow('交流群 ' + QQ_GROUP, '点此复制群号并跳转 QQ 进群交流', 'fb:qq', 306, () => {
+          void this.openQqGroup(QQ_GROUP);
         })
       }
 
@@ -129,16 +235,23 @@ export struct FeedbackEntryView {
         .lineHeight(17)
         .width('100%')
         .margin({ top: 14 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('fb:foot', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomHeaderOpacityAnim(3, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('fb:foot', 380), this.motionMode)
+          : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
           centerX: '0%',
           centerY: '50%'
         })
-        .animation(Motion.bloomHeaderScaleAnim(3, this.motionMode))
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('fb:foot', 380), this.motionMode)
+          : null)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

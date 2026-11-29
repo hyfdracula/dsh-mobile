@@ -9,6 +9,7 @@ import { Marks } from '../common/Marks';
 import { Net } from '../common/Net';
 import { PushBridge } from '../common/PushBridge';
 import { SafeArea } from '../common/SafeArea';
+import { isApplyingColorMode, THEME_AUTO } from '../common/Theme';
 
 const TAG: string = 'AgentMobile';
 
@@ -30,8 +31,15 @@ export default class EntryAbility extends UIAbility {
     this.takeSession(want);
   }
 
-  /** 系统深浅色变更时同步到 AppStorage，供跟随系统主题实时刷新 */
+  /** 系统深浅色变更时同步到 AppStorage，供跟随系统模式实时刷新（忽略手动固定深/浅色触发的回调） */
   onConfigurationUpdate(newConfig: Configuration): void {
+    if (isApplyingColorMode()) {
+      return;
+    }
+    const mode: string = AppStorage.get<string>('themeMode') ?? THEME_AUTO;
+    if (mode !== THEME_AUTO) {
+      return;
+    }
     if (newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
       newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
       const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
@@ -88,12 +96,14 @@ export default class EntryAbility extends UIAbility {
     try {
       const win: window.Window = windowStage.getMainWindowSync();
       AppCtx.bindWindow(win);
+      const sysDark: boolean = AppStorage.get<boolean>('sysDark') === true;
       try {
         await win.setWindowLayoutFullScreen(true);
       } catch (e) {
         hilog.error(0x0000, TAG, 'layoutFullScreen failed: %{public}s', JSON.stringify(e));
       }
       SafeArea.attach(win);
+      SafeArea.syncSystemBar(sysDark, sysDark ? '#0A0C10' : '#E9EDF4');
       Adaptive.attach(win);
       win.setWindowSystemBarEnable(['status']).catch((e: BusinessError) => {
         hilog.error(0x0000, TAG, 'barEnable failed: %{public}s', JSON.stringify(e));

@@ -39,25 +39,36 @@ export class AgentConfigApi {
     await t.call<object>('/api/sessions/' + encodeURIComponent(id) + '/model', 'POST', JSON.stringify(body));
   }
 
-  static async presets(t: ApiTransport): Promise<PresetsResp> {
-    return await t.call<PresetsResp>('/api/presets', 'GET');
+  static async presets(t: ApiTransport, id: string = ''): Promise<PresetsResp> {
+    const cleanId: string = id.trim();
+    const path: string = cleanId !== ''
+      ? ('/api/presets?sessionId=' + encodeURIComponent(cleanId))
+      : '/api/presets';
+    return await t.call<PresetsResp>(path, 'GET');
   }
 
   static async permissions(t: ApiTransport, id: string): Promise<PermsResp> {
-    return await t.call<PermsResp>('/api/permissions?sessionId=' + encodeURIComponent(id), 'GET');
+    const cleanId: string = id.trim();
+    return await t.call<PermsResp>('/api/permissions?sessionId=' + encodeURIComponent(cleanId), 'GET');
   }
 
   static async selectPreset(t: ApiTransport, id: string, presetId: string): Promise<string> {
     const body: PresetBody = { presetId: presetId };
-    const r: PresetResp = await t.call<PresetResp>(
-      '/api/sessions/' + encodeURIComponent(id) + '/preset', 'POST', JSON.stringify(body));
-    return r.scope === undefined ? 'session' : r.scope;
+    const cleanId: string = id.trim();
+    const path: string = cleanId !== ''
+      ? ('/api/sessions/' + encodeURIComponent(cleanId) + '/preset')
+      : '/api/sessions/__global__/preset';
+    const r: PresetResp = await t.call<PresetResp>(path, 'POST', JSON.stringify(body));
+    return r.scope === undefined ? (cleanId === '' ? 'global' : 'session') : r.scope;
   }
 
   static async setPermission(t: ApiTransport, id: string, permission: string): Promise<string> {
     const body: PermBody = { permission: permission };
-    const r: PermResp = await t.call<PermResp>(
-      '/api/sessions/' + encodeURIComponent(id) + '/permission', 'POST', JSON.stringify(body));
+    const cleanId: string = id.trim();
+    const path: string = cleanId !== ''
+      ? ('/api/sessions/' + encodeURIComponent(cleanId) + '/permission')
+      : '/api/sessions/__global__/permission';
+    const r: PermResp = await t.call<PermResp>(path, 'POST', JSON.stringify(body));
     return r.current === undefined ? permission : r.current;
   }
 

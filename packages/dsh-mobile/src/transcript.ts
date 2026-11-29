@@ -6,8 +6,21 @@ import { createHash } from 'node:crypto'
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
-import type { SessionStats, TokenUsage } from './projections.ts'
+import type { ContextUsage, SessionStats, TokenUsage } from './projections.ts'
+import {
+  buildContextUsage,
+  createEmptyContextBuckets,
+  estimateTextTokens,
+  type ContextRawBuckets,
+} from './context-usage.ts'
 import { dshHome } from './state.ts'
+import {
+  applyTaskToolCall,
+  cloneTaskSteps,
+  normalizeTaskStatus,
+  parseTaskStepArray,
+  type TaskStep,
+} from './task-steps.ts'
 
 export interface ImageRef {
   id: string
@@ -409,6 +422,14 @@ interface SessionFoldEntry {
   teamSawMode: boolean
   teamMembers: Map<string, Record<string, unknown>>
   teamTasks: Map<string, Record<string, unknown>>
+  // 统一步骤/任务清单（来自 DSH `todo/write` 事件与 todo/task 类工具调用）
+  todoSteps: TaskStep[]
+  // 活跃上下文窗口分类估算（在每次 compaction/summary 时重置）
+  windowBuckets: ContextRawBuckets
+  lastContextWindow: number
+  lastContextModel: string
+  lastPromptTokens: number
+  skillToolCalls: Set<string>
 }
 
 const historyCache = new Map<string, SessionFoldEntry>()
@@ -444,6 +465,12 @@ function createEmptyFoldEntry(size: number, mtimeMs: number, headLen: number, fi
     teamSawMode: false,
     teamMembers: new Map(),
     teamTasks: new Map(),
+    todoSteps: [],
+    windowBuckets: createEmptyContextBuckets(),
+    lastContextWindow: 0,
+    lastContextModel: '',
+    lastPromptTokens: 0,
+    skillToolCalls: new Set(),
   }
 }
 
@@ -539,6 +566,49 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
   if (event === null || typeof event !== 'object') return
   const ev = event as Record<string, any>
   const type = String(ev.type ?? '')
+
+  if (type === 'request/context') {
+    const cw = Number(ev.data?.contextWindow ?? 0)
+    if (Number.isFinite(cw) && cw > 0) entry.lastContextWindow = Math.round(cw)
+    if (typeof ev.data?.model === 'string' && ev.data.model.trim() !== '') {
+      entry.lastContextModel = ev.data.model.trim()
+    }
+    return
+  }
+
+  if (type === 'compaction/summary') {
+    entry.windowBuckets = createEmptyContextBuckets()
+    entry.skillToolCalls.clear()
+    const summaryText = textOf(ev.data?.summary ?? ev.data?.content)
+    if (summaryText !== '') {
+      entry.windowBuckets.compaction += estimateTextTokens(summaryText)
+    }
+    return
+  }
+
+  if (type === 'system/message' || type === 'developer/message') {
+    const sysText = textOf(ev.data?.content ?? ev.data?.message?.content)
+    if (sysText !== '') {
+      entry.windowBuckets.system += estimateTextTokens(sysText)
+    }
+    return
+  }
+
+  if (type === 'team/message/delivered' || type === 'agent/inbox/spliced') {
+    const subText = textOf(ev.data?.content ?? ev.data?.message?.content ?? ev.data?.text)
+    if (subText !== '') {
+      entry.windowBuckets.subagent += estimateTextTokens(subText)
+    }
+    return
+  }
+
+  if (type === 'todo/write') {
+    const rawTodos = ev.data?.todos ?? ev.data?.steps ?? ev.data?.items
+    if (Array.isArray(rawTodos)) {
+      entry.todoSteps = parseTaskStepArray(rawTodos)
+    }
+    return
+  }
 
   // AgentTeams 事件顺带折叠，供 `/team` 路由直接读取。
   if (type === 'team/mode') {
@@ -661,9 +731,21 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
     entry.stats.toolCalls += 1
     const callId = String(ev.data?.callId ?? ev.data?.id ?? '')
     const name = String(ev.data?.name ?? '')
+    const rawArgs = ev.data?.arguments ?? ev.data?.args ?? ev.data?.input
     const stepKey = `${String(ev.data?.turn ?? '')}:${String(ev.data?.step ?? '')}`
     if (callId !== '' && name !== '') {
-      registerToolTrace(entry, stepKey, callId, name, ev.data?.arguments ?? ev.data?.args ?? ev.data?.input)
+      registerToolTrace(entry, stepKey, callId, name, rawArgs)
+    }
+    const argStr = typeof rawArgs === 'string' ? rawArgs : (rawArgs !== undefined ? JSON.stringify(rawArgs) : '')
+    if (argStr !== '') {
+      entry.windowBuckets.tool_call += estimateTextTokens(argStr) + 12
+    }
+    if (callId !== '' && (name === 'skill' || /skill\.md/i.test(argStr))) {
+      entry.skillToolCalls.add(callId)
+    }
+    if (name !== '') {
+      const mut = applyTaskToolCall(entry.todoSteps, name, rawArgs)
+      if (mut.changed) entry.todoSteps = mut.tasks
     }
     return
   }
@@ -678,6 +760,15 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
       ?? parts[0]?.toolCallId
       ?? '',
     )
+    const resultText = textOf(msg?.content ?? ev.data?.content)
+    if (resultText !== '') {
+      const tok = estimateTextTokens(resultText)
+      if (callId !== '' && entry.skillToolCalls.has(callId)) {
+        entry.windowBuckets.skill += tok
+      } else {
+        entry.windowBuckets.tool_result += tok
+      }
+    }
     if (callId !== '') {
       const trace = entry.toolById.get(callId)
       if (trace !== undefined) {
@@ -690,6 +781,14 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
 
   if (type === 'assistant/attempt') {
     accumulateTokens(entry.stats.tokens, ev.data)
+    const u = (ev.data?.usage ?? ev.data) as Record<string, unknown> | undefined
+    if (u && typeof u === 'object') {
+      const freshIn = Number(u.inputTokens ?? u.uncachedInputTokens ?? 0) || 0
+      const cachedIn = Number(u.cacheReadTokens ?? u.cachedInputTokens ?? 0) || 0
+      const cacheWrite = Number(u.cacheWriteTokens ?? 0) || 0
+      const promptTotal = freshIn + cachedIn + cacheWrite
+      if (promptTotal > 0) entry.lastPromptTokens = promptTotal
+    }
     return
   }
 
@@ -697,8 +796,13 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
     const source = ev.data?.source
     if (source !== undefined && source !== null && String(source.kind ?? 'user') !== 'user') return
     const text = textOf(ev.data?.content)
-    if (text.length === 0 || text.startsWith('<system-reminder>')) return
+    if (text.length === 0) return
+    if (text.startsWith('<system-reminder>')) {
+      entry.windowBuckets.system += estimateTextTokens(text)
+      return
+    }
     const images = imagesOf(ev.data?.content)
+    entry.windowBuckets.user += estimateTextTokens(text) + images.length * 258
     const row: ChatMessage = { role: 'user', text, time: Number(ev.time ?? 0), seq: Number(ev.seq ?? 0) }
     if (images.length > 0) row.images = images
     entry.messages.push(row)
@@ -720,9 +824,16 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
     if (usage !== null && typeof usage === 'object') {
       const freshIn = Number(usage.inputTokens ?? 0) || 0
       const cachedIn = Number(usage.cacheReadTokens ?? usage.cachedInputTokens ?? 0) || 0
+      const cacheWrite = Number(usage.cacheWriteTokens ?? 0) || 0
       entry.turnIn = freshIn + cachedIn
       entry.turnOut += Number(usage.outputTokens ?? 0) || 0
+      if (freshIn + cachedIn + cacheWrite > 0) {
+        entry.lastPromptTokens = freshIn + cachedIn + cacheWrite
+      }
     }
+
+    if (text !== '') entry.windowBuckets.assistant += estimateTextTokens(text)
+    if (thinking !== '') entry.windowBuckets.assistant += estimateTextTokens(thinking)
 
     if (thinking !== '') {
       entry.stepThinking.set(stepKey, thinking)
@@ -839,6 +950,36 @@ function ensureDecoded(file: string): SessionFoldEntry {
   }
 }
 
+/** 从折叠状态组装统一的任务/步骤列表：优先返回原生 todoSteps，否则回退映射 AgentTeams 任务。 */
+function resolveSessionTasks(entry: SessionFoldEntry): TaskStep[] {
+  if (entry.todoSteps.length > 0) {
+    return cloneTaskSteps(entry.todoSteps)
+  }
+  if (entry.teamTasks.size === 0) return []
+  const rows = Array.from(entry.teamTasks.values())
+    .filter((task) => task.status !== 'deleted')
+    .sort((a, b) => {
+      const rank = (s: unknown): number =>
+        s === 'in_progress' ? 0 : s === 'pending' ? 1 : s === 'completed' ? 2 : 3
+      const delta = rank(a.status) - rank(b.status)
+      return delta !== 0 ? delta : String(a.subject ?? '').localeCompare(String(b.subject ?? ''))
+    })
+  return rows
+    .map((task, idx): TaskStep | null => {
+      const title = String(task.subject ?? '').replace(/\s+/g, ' ').trim().slice(0, 220)
+      if (!title) return null
+      const id = String(task.id ?? '') || `team-${String(idx + 1)}`
+      const status = normalizeTaskStatus(task.status)
+      const owner = String(task.ownerName ?? '').trim()
+      const descLine = String(task.description ?? '').split(/\r?\n/)[0]?.trim() ?? ''
+      const detail = owner ? `负责: ${owner}` : (descLine && descLine !== title ? descLine.slice(0, 140) : undefined)
+      const step: TaskStep = { id, title, status }
+      if (detail) step.detail = detail
+      return step
+    })
+    .filter((x): x is TaskStep => x !== null)
+}
+
 /** 读取会话完整消息轨迹与统计（自动走增量 Zstd 缓存）。 */
 export function historyOf(file: string): {
   messages: ChatMessage[]
@@ -846,14 +987,30 @@ export function historyOf(file: string): {
   lastTurn: string
   lastErr: TurnErr | null
   byteOffset: number
+  tasks: TaskStep[]
+  context: ContextUsage | null
+  contextBuckets: ContextRawBuckets
+  contextModel: string
+  contextWindow: number
 } {
   const entry = ensureDecoded(file)
+  const fallbackCtx = buildContextUsage(
+    entry.lastPromptTokens,
+    entry.lastContextModel,
+    entry.windowBuckets,
+    entry.lastContextWindow,
+  )
   return {
     messages: entry.messages,
     stats: entry.stats,
     lastTurn: entry.lastTurn,
     lastErr: entry.lastErr,
     byteOffset: entry.byteOffset,
+    tasks: resolveSessionTasks(entry),
+    context: fallbackCtx,
+    contextBuckets: entry.windowBuckets,
+    contextModel: entry.lastContextModel,
+    contextWindow: entry.lastContextWindow,
   }
 }
 

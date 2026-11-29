@@ -12,10 +12,20 @@
       {
         "name": "ohos.net.network_config",
         "resource": "$profile:network_config"
+      },
+      {
+        "name": "client_id",
+        "value": "6917622872229302021"
       }
     ],
     "deviceTypes": [
       "phone"
+    ],
+    "querySchemes": [
+      "mqqapi",
+      "mqqopensdkapi",
+      "mqqwpa",
+      "mqq"
     ],
     "requestPermissions": [
       {

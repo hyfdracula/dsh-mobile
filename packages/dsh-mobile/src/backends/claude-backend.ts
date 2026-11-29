@@ -9,6 +9,13 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
+import {
+  buildContextUsage,
+  createEmptyContextBuckets,
+  estimateTextTokens,
+} from '../context-usage.ts'
+import type { ContextUsage, SessionStats } from '../projections.ts'
+import { applyTaskToolCall, cloneTaskSteps, type TaskStep } from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
 import {
   killProcessTree,
@@ -61,6 +68,8 @@ interface ClaudeRuntimeSession {
   running: boolean
   activeChild: ChildProcess | null
   localMessages: ChatMessage[]
+  liveAssistant: ChatMessage | null
+  tasks: TaskStep[]
 }
 
 const DEFAULT_CLAUDE_MODELS: BackendModelOption[] = [
@@ -89,6 +98,9 @@ interface ParsedClaudeFile {
   model: string
   preview: string
   messages: ChatMessage[]
+  tasks: TaskStep[]
+  context: ContextUsage | null
+  stats: SessionStats
 }
 
 function extractUserText(content: unknown): string {
@@ -115,13 +127,23 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
   let model = ''
   let preview = ''
   const messages: ChatMessage[] = []
+  let tasks: TaskStep[] = []
   const toolIndex = new Map<string, ToolTrace>()
+  const skillToolIds = new Set<string>()
+  const buckets = createEmptyContextBuckets()
+  const stats: SessionStats = {
+    turns: 0,
+    steps: 0,
+    toolCalls: 0,
+    tokens: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }
+  let lastPromptTokens = 0
 
   let raw = ''
   try {
     raw = readFileSync(filePath, 'utf8')
   } catch {
-    return { sessionId, title: 'Claude 会话', cwd: homedir(), model: '', preview: '', messages: [] }
+    return { sessionId, title: 'Claude 会话', cwd: homedir(), model: '', preview: '', messages: [], tasks: [], context: null, stats }
   }
 
   const lines = raw.split(/\r?\n/)
@@ -168,6 +190,16 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
               if (tc) {
                 tc.status = b.is_error === true ? 'err' : 'ok'
               }
+              if (fullHistory) {
+                const resStr = typeof b.content === 'string'
+                  ? b.content
+                  : (b.content !== undefined ? JSON.stringify(b.content) : '')
+                if (resStr) {
+                  const tok = estimateTextTokens(resStr)
+                  if (tid && skillToolIds.has(tid)) buckets.skill += tok
+                  else buckets.tool_result += tok
+                }
+              }
             } else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '') {
               onlyToolResults = false
             }
@@ -180,6 +212,8 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
       if (!title) title = txt.replace(/\s+/g, ' ').slice(0, 48)
       if (!preview) preview = txt.replace(/\s+/g, ' ').slice(0, 120)
       if (fullHistory) {
+        stats.turns += 1
+        buckets.user += estimateTextTokens(txt)
         messages.push({
           seq: ++seq,
           role: 'user',
@@ -193,6 +227,21 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
     if (typ === 'assistant') {
       if (typeof msgObj.model === 'string' && msgObj.model.trim() !== '') {
         model = msgObj.model.trim()
+      }
+      if (fullHistory) {
+        stats.steps += 1
+        const usage = msgObj.usage && typeof msgObj.usage === 'object' ? (msgObj.usage as Record<string, unknown>) : null
+        if (usage) {
+          const inTok = Number(usage.input_tokens ?? 0) || 0
+          const crTok = Number(usage.cache_read_input_tokens ?? 0) || 0
+          const cwTok = Number(usage.cache_creation_input_tokens ?? 0) || 0
+          const outTok = Number(usage.output_tokens ?? 0) || 0
+          stats.tokens.uncachedInputTokens += inTok
+          stats.tokens.cacheReadTokens += crTok
+          stats.tokens.cacheWriteTokens += cwTok
+          stats.tokens.outputTokens += outTok
+          if (inTok + crTok + cwTok > 0) lastPromptTokens = inTok + crTok + cwTok
+        }
       }
       const content = msgObj.content
       let text = ''
@@ -211,6 +260,16 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
           } else if (b.type === 'tool_use') {
             const tid = typeof b.id === 'string' ? b.id : `cl-t-${seq}`
             const name = typeof b.name === 'string' ? b.name : 'tool'
+            if (fullHistory) {
+              stats.toolCalls += 1
+              const inJson = b.input !== undefined ? JSON.stringify(b.input) : ''
+              if (inJson) {
+                buckets.tool_call += estimateTextTokens(inJson) + 12
+                if (name === 'Skill' || /skill\.md/i.test(inJson)) skillToolIds.add(tid)
+              }
+              const taskMut = applyTaskToolCall(tasks, name, b.input)
+              if (taskMut.changed) tasks = taskMut.tasks
+            }
             const tc: ToolTrace = {
               id: tid,
               name,
@@ -226,6 +285,8 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
         preview = text.replace(/\s+/g, ' ').trim().slice(0, 120)
       }
       if (fullHistory && (text.trim() !== '' || thinking.trim() !== '' || tools.length > 0)) {
+        if (text) buckets.assistant += estimateTextTokens(text)
+        if (thinking) buckets.assistant += estimateTextTokens(thinking)
         const prev = messages[messages.length - 1]
         if (prev && prev.role === 'assistant' && !text && !thinking && tools.length > 0) {
           prev.tools = [...(prev.tools ?? []), ...tools]
@@ -243,6 +304,7 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
     }
   }
 
+  const context = fullHistory ? buildContextUsage(lastPromptTokens, model, buckets) : null
   return {
     sessionId,
     title: title || 'Claude 会话',
@@ -250,6 +312,9 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
     model,
     preview,
     messages,
+    tasks,
+    context,
+    stats,
   }
 }
 
@@ -260,8 +325,22 @@ export class ClaudeBackend implements AgentBackend {
 
   private cli: ResolvedCli | null = null
   private readonly runtime = new Map<string, ClaudeRuntimeSession>()
+  private readonly summaryCache = new Map<string, { sig: string; parsed: ParsedClaudeFile }>()
   private readonly listeners = new Map<string, Set<(ev: BackendStreamEvent) => void>>()
   private notifyHook: ((ev: BackendNotifyEvent) => void) | null = null
+
+  private readSummaryCached(filePath: string, mtimeMs: number, size: number): ParsedClaudeFile {
+    const sig = `${String(mtimeMs)}:${String(size)}`
+    const hit = this.summaryCache.get(filePath)
+    if (hit && hit.sig === sig) return hit.parsed
+    const parsed = parseClaudeJsonl(filePath, false)
+    this.summaryCache.set(filePath, { sig, parsed })
+    if (this.summaryCache.size > 120) {
+      const oldest = this.summaryCache.keys().next().value
+      if (oldest !== undefined) this.summaryCache.delete(oldest)
+    }
+    return parsed
+  }
 
   setNotifyHook(fn: ((ev: BackendNotifyEvent) => void) | null): void {
     this.notifyHook = fn
@@ -295,10 +374,10 @@ export class ClaudeBackend implements AgentBackend {
     }
   }
 
-  private scanSessionFiles(): Array<{ rawId: string; filePath: string; mtimeMs: number; dirName: string }> {
+  private scanSessionFiles(): Array<{ rawId: string; filePath: string; mtimeMs: number; size: number; dirName: string }> {
     const root = claudeProjectsDir()
     if (!existsSync(root)) return []
-    const found: Array<{ rawId: string; filePath: string; mtimeMs: number; dirName: string }> = []
+    const found: Array<{ rawId: string; filePath: string; mtimeMs: number; size: number; dirName: string }> = []
     try {
       for (const projDir of readdirSync(root)) {
         const fullDir = join(root, projDir)
@@ -319,6 +398,7 @@ export class ClaudeBackend implements AgentBackend {
               rawId: basename(name, '.jsonl'),
               filePath: fp,
               mtimeMs: fst.mtimeMs,
+              size: fst.size,
               dirName: projDir,
             })
           } catch {
@@ -356,7 +436,7 @@ export class ClaudeBackend implements AgentBackend {
 
     for (const f of files) {
       seen.add(f.rawId)
-      const parsed = parseClaudeJsonl(f.filePath, false)
+      const parsed = this.readSummaryCached(f.filePath, f.mtimeMs, f.size)
       const fallbackCwd = decodeProjectDirName(f.dirName)
       const cwd = parsed.cwd || (existsSync(fallbackCwd) ? fallbackCwd : homedir())
       let rt = this.runtime.get(f.rawId)
@@ -372,6 +452,8 @@ export class ClaudeBackend implements AgentBackend {
           running: false,
           activeChild: null,
           localMessages: [],
+          liveAssistant: null,
+          tasks: [],
         }
         this.runtime.set(f.rawId, rt)
       } else {
@@ -423,12 +505,18 @@ export class ClaudeBackend implements AgentBackend {
     const rt = this.runtime.get(rawId)
     const fp = this.locateSessionFile(rawId)
     let all: ChatMessage[] = []
+    let tasks: TaskStep[] = []
+    let context: ContextUsage | null = null
+    let stats: SessionStats | null = null
     let model = rt?.model ?? ''
     let cwd = rt?.cwd ?? homedir()
 
     if (fp) {
       const parsed = parseClaudeJsonl(fp, true)
       all = parsed.messages
+      tasks = parsed.tasks
+      context = parsed.context
+      stats = parsed.stats
       if (parsed.model) model = parsed.model
       if (parsed.cwd) cwd = parsed.cwd
       if (rt) {
@@ -436,9 +524,32 @@ export class ClaudeBackend implements AgentBackend {
         rt.isNew = false
         if (model) rt.model = model
         if (cwd) rt.cwd = cwd
+        if (!rt.running && parsed.tasks.length > 0) rt.tasks = parsed.tasks
       }
     } else if (rt && rt.localMessages.length > 0) {
       all = [...rt.localMessages]
+    }
+    if (rt?.running && rt.tasks.length > 0) {
+      tasks = cloneTaskSteps(rt.tasks)
+    } else if (tasks.length === 0 && rt && rt.tasks.length > 0) {
+      tasks = cloneTaskSteps(rt.tasks)
+    }
+
+    // 公网 E2EE 轮询场景下拼入当前运行中的流式助手增量（正文/思考/工具状态）
+    if (rt?.running && rt.liveAssistant) {
+      const live = rt.liveAssistant
+      const tail = all[all.length - 1]
+      if (tail && tail.role === 'assistant') {
+        if (live.text.length > tail.text.length) tail.text = live.text
+        if ((live.thinking?.length ?? 0) > (tail.thinking?.length ?? 0)) tail.thinking = live.thinking
+        if ((live.tools?.length ?? 0) > (tail.tools?.length ?? 0)) tail.tools = live.tools?.map((t) => ({ ...t }))
+      } else if (live.text || live.thinking || (live.tools && live.tools.length > 0)) {
+        all.push({
+          ...live,
+          seq: all.length + 1,
+          tools: live.tools?.map((t) => ({ ...t })),
+        })
+      }
     }
 
     const lim = opts?.limit && opts.limit > 0 ? opts.limit : all.length
@@ -451,6 +562,9 @@ export class ClaudeBackend implements AgentBackend {
       cwd,
       running: rt?.running === true,
       asking: false,
+      tasks,
+      context,
+      stats,
     }
   }
 
@@ -468,6 +582,8 @@ export class ClaudeBackend implements AgentBackend {
       running: false,
       activeChild: null,
       localMessages: [],
+      liveAssistant: null,
+      tasks: [],
     }
     this.runtime.set(rawId, rt)
     return {
@@ -508,6 +624,8 @@ export class ClaudeBackend implements AgentBackend {
         running: false,
         activeChild: null,
         localMessages: [],
+        liveAssistant: null,
+        tasks: [],
       }
       this.runtime.set(rawId, rt)
     }
@@ -551,6 +669,14 @@ export class ClaudeBackend implements AgentBackend {
     const child = spawnCli(cli, args, { cwd: safeCwd })
     rt.activeChild = child
     rt.running = true
+    rt.liveAssistant = {
+      seq: rt.localMessages.length + 1,
+      role: 'assistant',
+      text: '',
+      thinking: '',
+      tools: [],
+      time: Date.now(),
+    }
     rt.updatedAt = Date.now()
     this.emit(rawId, { type: 'status', running: true })
 
@@ -578,11 +704,13 @@ export class ClaudeBackend implements AgentBackend {
           if (d.type === 'text_delta' && typeof d.text === 'string' && d.text !== '') {
             sawStreamDeltas = true
             accText += d.text
+            if (rt!.liveAssistant) rt!.liveAssistant.text = accText
             rt!.updatedAt = Date.now()
             this.emit(rawId, { type: 'delta', text: d.text, running: true })
           } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking !== '') {
             sawStreamDeltas = true
             accThinking += d.thinking
+            if (rt!.liveAssistant) rt!.liveAssistant.thinking = accThinking
             rt!.updatedAt = Date.now()
             this.emit(rawId, { type: 'thinking', thinking: d.thinking, running: true })
           }
@@ -590,7 +718,35 @@ export class ClaudeBackend implements AgentBackend {
         return
       }
 
-      // 2. 完整 assistant 块（若未开启/未收到增量时兜底补发，同时推送工具调用）
+      // 2. 工具执行结果事件（把对应 tool_use 从运行中翻转为 ok / err，消除常驻转圈）
+      if (ev.type === 'user' && ev.message && typeof ev.message === 'object') {
+        const m = ev.message as Record<string, unknown>
+        const content = Array.isArray(m.content) ? m.content : []
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue
+          const b = block as Record<string, unknown>
+          if (b.type === 'tool_result') {
+            const tid = typeof b.tool_use_id === 'string' ? b.tool_use_id : ''
+            const isErr = b.is_error === true
+            const existing = tid ? rt!.liveAssistant?.tools?.find((t) => t.id === tid) : undefined
+            if (existing) {
+              existing.status = isErr ? 'err' : 'ok'
+            }
+            if (tid) {
+              this.emit(rawId, {
+                type: 'tool',
+                toolId: tid,
+                toolName: existing?.name || 'tool',
+                toolStatus: isErr ? 'error' : 'done',
+                running: true,
+              })
+            }
+          }
+        }
+        return
+      }
+
+      // 3. 完整 assistant 块（若未开启/未收到增量时兜底补发，同时推送工具调用）
       if (ev.type === 'assistant' && ev.message && typeof ev.message === 'object') {
         const m = ev.message as Record<string, unknown>
         if (typeof m.model === 'string' && m.model) rt!.model = m.model
@@ -602,20 +758,41 @@ export class ClaudeBackend implements AgentBackend {
             const diff = b.text.startsWith(accText) ? b.text.slice(accText.length) : b.text
             if (diff) {
               accText += diff
+              if (rt!.liveAssistant) rt!.liveAssistant.text = accText
               this.emit(rawId, { type: 'delta', text: diff, running: true })
             }
           } else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking && !sawStreamDeltas) {
             const diff = b.thinking.startsWith(accThinking) ? b.thinking.slice(accThinking.length) : b.thinking
             if (diff) {
               accThinking += diff
+              if (rt!.liveAssistant) rt!.liveAssistant.thinking = accThinking
               this.emit(rawId, { type: 'thinking', thinking: diff, running: true })
             }
           } else if (b.type === 'tool_use') {
+            const tid = typeof b.id === 'string' ? b.id : `cl-live-${String(rt!.liveAssistant?.tools?.length ?? 0)}`
+            const tName = typeof b.name === 'string' ? b.name : 'tool'
+            const tInput = b.input !== undefined ? JSON.stringify(b.input).slice(0, 500) : ''
+            if (rt!.liveAssistant) {
+              if (!rt!.liveAssistant.tools) rt!.liveAssistant.tools = []
+              if (!rt!.liveAssistant.tools.some((t) => t.id === tid)) {
+                rt!.liveAssistant.tools.push({
+                  id: tid,
+                  name: tName,
+                  summary: (tInput || tName).slice(0, 200),
+                  status: 'run',
+                })
+              }
+            }
+            const taskMut = applyTaskToolCall(rt!.tasks, tName, b.input)
+            if (taskMut.changed) {
+              rt!.tasks = taskMut.tasks
+              this.emit(rawId, { type: 'tasks', tasks: cloneTaskSteps(rt!.tasks), running: true })
+            }
             this.emit(rawId, {
               type: 'tool',
-              toolId: typeof b.id === 'string' ? b.id : undefined,
-              toolName: typeof b.name === 'string' ? b.name : 'tool',
-              toolInput: b.input !== undefined ? JSON.stringify(b.input).slice(0, 500) : '',
+              toolId: tid,
+              toolName: tName,
+              toolInput: tInput,
               toolStatus: 'running',
               running: true,
             })
@@ -624,13 +801,14 @@ export class ClaudeBackend implements AgentBackend {
         return
       }
 
-      // 3. 最终结果事件
+      // 4. 最终结果事件
       if (ev.type === 'result') {
         if (ev.is_error === true) {
           const errStr = typeof ev.result === 'string' ? ev.result : 'Claude Code 执行失败'
           this.emit(rawId, { type: 'error', error: errStr, running: false })
         } else if (typeof ev.result === 'string' && ev.result !== '' && accText === '') {
           accText = ev.result
+          if (rt!.liveAssistant) rt!.liveAssistant.text = accText
           this.emit(rawId, { type: 'delta', text: ev.result, running: true })
         }
       }
@@ -665,6 +843,7 @@ export class ClaudeBackend implements AgentBackend {
       rt!.isNew = false
       rt!.running = false
       rt!.activeChild = null
+      rt!.liveAssistant = null
       rt!.updatedAt = Date.now()
       const fp = this.locateSessionFile(rawId)
       if (fp) rt!.filePath = fp
@@ -680,6 +859,7 @@ export class ClaudeBackend implements AgentBackend {
     child.on('error', (err) => {
       rt!.running = false
       rt!.activeChild = null
+      rt!.liveAssistant = null
       this.emit(rawId, { type: 'error', error: err.message, running: false })
       this.emit(rawId, { type: 'done', running: false })
       this.emitNotify(rawId, 'done', 'error')
@@ -696,6 +876,7 @@ export class ClaudeBackend implements AgentBackend {
     }
     if (rt) {
       rt.running = false
+      rt.liveAssistant = null
       this.emit(rawId, { type: 'done', running: false })
       this.emitNotify(rawId, 'done', 'interrupted')
     }

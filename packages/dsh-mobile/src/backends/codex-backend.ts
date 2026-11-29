@@ -6,7 +6,23 @@
  */
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
+import {
+  buildContextUsage,
+  createEmptyContextBuckets,
+  estimateTextTokens,
+  type ContextRawBuckets,
+} from '../context-usage.ts'
+import type { ContextUsage, SessionStats } from '../projections.ts'
+import {
+  applyTaskToolCall,
+  cloneTaskSteps,
+  parseChecklistMarkdown,
+  parseTaskStepArray,
+  type TaskStep,
+} from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
 import {
   killProcessTree,
@@ -66,13 +82,22 @@ interface CodexRuntimeSession {
   running: boolean
   activeTurnId: string
   liveAssistant: ChatMessage | null
+  tasks: TaskStep[]
+  lastPromptTokens: number
+  contextWindow: number
+  liveStats: SessionStats | null
+  rolloutPath: string
+  rolloutSig: string
+  rolloutPromptTokens: number
+  rolloutWindow: number
+  rolloutStats: SessionStats | null
   pendingAsk: { ask: BackendPendingAsk; rpcId: number | string; method: string } | null
 }
 
 const IDLE_TTL_MS = 15 * 60 * 1000
 
 function tsMs(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return Date.now()
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0
   return raw > 1e12 ? raw : Math.round(raw * 1000)
 }
 
@@ -91,10 +116,65 @@ function extractTextFromContent(content: unknown): string {
   return parts.join('\n')
 }
 
-function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[] {
-  if (!Array.isArray(turns)) return []
+function findCodexRolloutFile(rawId: string): string {
+  const root = join(homedir(), '.codex', 'sessions')
+  if (!existsSync(root) || !rawId) return ''
+  const suffix = `${rawId}.jsonl`
+  const stack: string[] = [root]
+  let visited = 0
+  while (stack.length > 0 && visited < 400) {
+    const dir = stack.pop()!
+    visited++
+    try {
+      const ents = readdirSync(dir, { withFileTypes: true })
+      for (const ent of ents) {
+        const p = join(dir, ent.name)
+        if (ent.isDirectory()) {
+          stack.push(p)
+        } else if (ent.name.endsWith(suffix)) {
+          return p
+        }
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+  return ''
+}
+
+function readTailText(filePath: string, maxBytes: number): string {
+  const st = statSync(filePath)
+  const len = Math.min(st.size, maxBytes)
+  if (len <= 0) return ''
+  const fd = openSync(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(len)
+    let got = 0
+    while (got < len) {
+      const n = readSync(fd, buf, got, len - got, st.size - len + got)
+      if (n <= 0) break
+      got += n
+    }
+    return buf.subarray(0, got).toString('utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function mapTurnsToMessages(
+  turns: unknown,
+  fallbackTime: number,
+): { messages: ChatMessage[]; tasks: TaskStep[]; buckets: ContextRawBuckets; turnsCount: number; stepsCount: number; toolCallsCount: number } {
+  const buckets = createEmptyContextBuckets()
+  if (!Array.isArray(turns)) {
+    return { messages: [], tasks: [], buckets, turnsCount: 0, stepsCount: 0, toolCallsCount: 0 }
+  }
   const out: ChatMessage[] = []
+  let tasks: TaskStep[] = []
   let seq = 0
+  let turnsCount = 0
+  let stepsCount = 0
+  let toolCallsCount = 0
   for (const t of turns) {
     if (!t || typeof t !== 'object') continue
     const turnObj = t as Record<string, unknown>
@@ -125,6 +205,8 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
         curAssistant = null
         const txt = extractTextFromContent(item.content) || (typeof item.text === 'string' ? item.text : '')
         if (txt.trim() !== '') {
+          turnsCount += 1
+          buckets.user += estimateTextTokens(txt)
           out.push({
             seq: ++seq,
             role: 'user',
@@ -139,6 +221,8 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
         const a = ensureA()
         const txt = typeof item.text === 'string' ? item.text : extractTextFromContent(item.content)
         if (txt) {
+          stepsCount += 1
+          buckets.assistant += estimateTextTokens(txt)
           a.text = a.text ? `${a.text}\n${txt}` : txt
         }
         continue
@@ -154,6 +238,7 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
         const body = extractTextFromContent(item.content)
         const combined = [summary, body].filter(Boolean).join('\n')
         if (combined) {
+          buckets.assistant += estimateTextTokens(combined)
           a.thinking = a.thinking ? `${a.thinking}\n${combined}` : combined
         }
         continue
@@ -162,7 +247,11 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
       if (typ === 'commandExecution') {
         const a = ensureA()
         if (!a.tools) a.tools = []
+        toolCallsCount += 1
         const cmd = typeof item.command === 'string' ? item.command : 'shell'
+        buckets.tool_call += estimateTextTokens(cmd) + 12
+        const outTxt = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : (typeof item.output === 'string' ? item.output : '')
+        if (outTxt) buckets.tool_result += estimateTextTokens(outTxt)
         const status = typeof item.status === 'string' ? item.status : ''
         const done = status !== 'inProgress' && status !== 'running'
         const ok = status !== 'failed' && status !== 'declined' && (item.exitCode === undefined || item.exitCode === 0)
@@ -176,23 +265,41 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
         continue
       }
 
+      if (typ === 'plan') {
+        const structured = parseTaskStepArray(item.plan ?? item.steps ?? item.entries ?? item.items)
+        if (structured.length > 0) {
+          tasks = structured
+        } else if (typeof item.text === 'string') {
+          const parsedMd = parseChecklistMarkdown(item.text)
+          if (parsedMd.length > 0) tasks = parsedMd
+        }
+        continue
+      }
+
       if (typ === 'fileChange' || typ === 'mcpToolCall' || typ === 'toolCall' || typ === 'webSearch') {
         const a = ensureA()
         if (!a.tools) a.tools = []
+        toolCallsCount += 1
         const name =
           typeof item.tool === 'string'
             ? item.tool
             : typeof item.name === 'string'
               ? item.name
               : typ
-        const input =
+        const taskMut = applyTaskToolCall(tasks, name, item.arguments)
+        if (taskMut.changed) tasks = taskMut.tasks
+        const rawInputStr =
           item.arguments !== undefined
-            ? JSON.stringify(item.arguments).slice(0, 200)
+            ? JSON.stringify(item.arguments)
             : item.changes !== undefined
-              ? JSON.stringify(item.changes).slice(0, 200)
+              ? JSON.stringify(item.changes)
               : typeof item.query === 'string'
-                ? item.query.slice(0, 200)
-                : name
+                ? item.query
+                : ''
+        if (rawInputStr) buckets.tool_call += estimateTextTokens(rawInputStr) + 12
+        const rawOutStr = typeof item.output === 'string' ? item.output : (item.result !== undefined ? JSON.stringify(item.result) : '')
+        if (rawOutStr) buckets.tool_result += estimateTextTokens(rawOutStr)
+        const input = rawInputStr ? rawInputStr.slice(0, 200) : name
         const status = typeof item.status === 'string' ? item.status : ''
         const done = status !== 'inProgress' && status !== 'running'
         const ok = status !== 'failed' && status !== 'declined'
@@ -205,7 +312,7 @@ function mapTurnsToMessages(turns: unknown, fallbackTime: number): ChatMessage[]
       }
     }
   }
-  return out
+  return { messages: out, tasks, buckets, turnsCount, stepsCount, toolCallsCount }
 }
 
 export class CodexBackend implements AgentBackend {
@@ -255,16 +362,79 @@ export class CodexBackend implements AgentBackend {
         cwd: homedir(),
         model: '',
         title: 'Codex 会话',
-        updatedAt: Date.now(),
+        updatedAt: 0,
         loaded: false,
         running: false,
         activeTurnId: '',
         liveAssistant: null,
+        tasks: [],
+        lastPromptTokens: 0,
+        contextWindow: 0,
+        liveStats: null,
+        rolloutPath: '',
+        rolloutSig: '',
+        rolloutPromptTokens: 0,
+        rolloutWindow: 0,
+        rolloutStats: null,
         pendingAsk: null,
       }
       this.runtime.set(rawId, s)
     }
     return s
+  }
+
+  private refreshRolloutUsage(rt: CodexRuntimeSession): void {
+    try {
+      if (!rt.rolloutPath || !existsSync(rt.rolloutPath)) {
+        rt.rolloutPath = findCodexRolloutFile(rt.rawId)
+      }
+      if (!rt.rolloutPath) return
+      const st = statSync(rt.rolloutPath)
+      const sig = `${String(st.mtimeMs)}:${String(st.size)}`
+      if (sig === rt.rolloutSig) return
+      rt.rolloutSig = sig
+      const tail = readTailText(rt.rolloutPath, 128 * 1024)
+      const lines = tail.split(/\r?\n/)
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]?.trim() ?? ''
+        if (!line || !line.includes('token_count')) continue
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>
+          const payload = obj.payload as Record<string, unknown> | undefined
+          if (payload?.type !== 'token_count') continue
+          const info = payload.info as Record<string, unknown> | undefined
+          if (!info) continue
+          const last = info.last_token_usage as Record<string, unknown> | undefined
+          const total = info.total_token_usage as Record<string, unknown> | undefined
+          const cw = Number(info.model_context_window ?? 0) || 0
+          const lastIn = Number(last?.input_tokens ?? 0) || 0
+          if (cw > 0) rt.rolloutWindow = cw
+          if (lastIn > 0) rt.rolloutPromptTokens = lastIn
+          if (total) {
+            const totIn = Number(total.input_tokens ?? 0) || 0
+            const cached = Number(total.cached_input_tokens ?? 0) || 0
+            const cwIn = Number(total.cache_write_input_tokens ?? 0) || 0
+            const outTok = Number(total.output_tokens ?? 0) || 0
+            rt.rolloutStats = {
+              turns: 0,
+              steps: 0,
+              toolCalls: 0,
+              tokens: {
+                uncachedInputTokens: Math.max(0, totIn - cached),
+                cacheReadTokens: cached,
+                cacheWriteTokens: cwIn,
+                outputTokens: outTok,
+              },
+            }
+          }
+          break
+        } catch {
+          // skip truncated line
+        }
+      }
+    } catch {
+      // ignore rollout read failure
+    }
   }
 
   private emit(rawId: string, ev: BackendStreamEvent): void {
@@ -315,6 +485,7 @@ export class CodexBackend implements AgentBackend {
         if (s.running) {
           s.running = false
           s.activeTurnId = ''
+          s.liveAssistant = null
           this.emit(s.rawId, { type: 'done', running: false })
           this.emitNotify(s.rawId, 'done', 'interrupted')
         }
@@ -506,10 +677,25 @@ export class CodexBackend implements AgentBackend {
     if (!threadId) return
     const s = this.getOrCreateRuntime(threadId)
 
+    const ensureLiveAssistant = (): ChatMessage => {
+      if (!s.liveAssistant) {
+        s.liveAssistant = {
+          seq: 0,
+          role: 'assistant',
+          text: '',
+          thinking: '',
+          tools: [],
+          time: Date.now(),
+        }
+      }
+      return s.liveAssistant
+    }
+
     if (msg.method === 'turn/started') {
       const turn = params.turn as Record<string, unknown> | undefined
       s.running = true
       s.activeTurnId = typeof turn?.id === 'string' ? turn.id : (typeof params.turnId === 'string' ? params.turnId : '')
+      s.liveAssistant = null
       s.updatedAt = Date.now()
       this.emit(threadId, { type: 'status', running: true })
       return
@@ -519,6 +705,7 @@ export class CodexBackend implements AgentBackend {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (delta) {
         s.updatedAt = Date.now()
+        ensureLiveAssistant().text += delta
         this.emit(threadId, { type: 'delta', text: delta, running: true })
       }
       return
@@ -528,8 +715,47 @@ export class CodexBackend implements AgentBackend {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (delta) {
         s.updatedAt = Date.now()
+        const live = ensureLiveAssistant()
+        live.thinking = (live.thinking ?? '') + delta
         this.emit(threadId, { type: 'thinking', thinking: delta, running: true })
       }
+      return
+    }
+
+    if (msg.method === 'thread/tokenUsage/updated') {
+      const tu = (params.tokenUsage && typeof params.tokenUsage === 'object'
+        ? params.tokenUsage
+        : params) as Record<string, unknown>
+      const last = (tu.last && typeof tu.last === 'object' ? tu.last : null) as Record<string, unknown> | null
+      const total = (tu.total && typeof tu.total === 'object' ? tu.total : null) as Record<string, unknown> | null
+      const cw = Number(tu.modelContextWindow ?? params.modelContextWindow ?? 0) || 0
+      if (cw > 0) s.contextWindow = cw
+      const lastIn = Number(last?.inputTokens ?? last?.input_tokens ?? 0) || 0
+      if (lastIn > 0) s.lastPromptTokens = lastIn
+      if (total) {
+        const totIn = Number(total.inputTokens ?? total.input_tokens ?? 0) || 0
+        const cached = Number(total.cachedInputTokens ?? total.cached_input_tokens ?? 0) || 0
+        const outTok = Number(total.outputTokens ?? total.output_tokens ?? 0) || 0
+        s.liveStats = {
+          turns: 0,
+          steps: 0,
+          toolCalls: 0,
+          tokens: {
+            uncachedInputTokens: Math.max(0, totIn - cached),
+            cacheReadTokens: cached,
+            cacheWriteTokens: 0,
+            outputTokens: outTok,
+          },
+        }
+      }
+      return
+    }
+
+    if (msg.method === 'turn/plan/updated' || msg.method === 'plan/updated') {
+      const parsed = parseTaskStepArray(params.plan ?? params.steps ?? params.entries ?? params.items)
+      s.tasks = parsed
+      s.updatedAt = Date.now()
+      this.emit(threadId, { type: 'tasks', tasks: cloneTaskSteps(s.tasks), running: s.running })
       return
     }
 
@@ -537,6 +763,18 @@ export class CodexBackend implements AgentBackend {
       const item = params.item as Record<string, unknown> | undefined
       if (!item) return
       const typ = typeof item.type === 'string' ? item.type : ''
+      if (typ === 'plan') {
+        const structured = parseTaskStepArray(item.plan ?? item.steps ?? item.entries ?? item.items)
+        const nextTasks = structured.length > 0
+          ? structured
+          : (typeof item.text === 'string' ? parseChecklistMarkdown(item.text) : [])
+        if (nextTasks.length > 0) {
+          s.tasks = nextTasks
+          s.updatedAt = Date.now()
+          this.emit(threadId, { type: 'tasks', tasks: cloneTaskSteps(s.tasks), running: s.running })
+        }
+        return
+      }
       if (typ === 'commandExecution' || typ === 'fileChange' || typ === 'mcpToolCall' || typ === 'toolCall') {
         const done = msg.method === 'item/completed'
         const statusRaw = typeof item.status === 'string' ? item.status : ''
@@ -565,9 +803,27 @@ export class CodexBackend implements AgentBackend {
             : typeof item.output === 'string'
               ? item.output.slice(0, 1200)
               : ''
+        const live = ensureLiveAssistant()
+        if (!live.tools) live.tools = []
+        const tid = typeof item.id === 'string' ? item.id : `cx-live-${live.tools.length}`
+        const stMapped: ToolTrace['status'] = toolStatus === 'error' ? 'err' : toolStatus === 'done' ? 'ok' : 'run'
+        const summary = (toolInput || toolOutput || toolName).slice(0, 200)
+        const existing = live.tools.find((t) => t.id === tid)
+        if (existing) {
+          existing.name = toolName
+          if (summary) existing.summary = summary
+          existing.status = stMapped
+        } else {
+          live.tools.push({ id: tid, name: toolName, summary, status: stMapped })
+        }
+        const taskMut = applyTaskToolCall(s.tasks, toolName, item.arguments)
+        if (taskMut.changed) {
+          s.tasks = taskMut.tasks
+          this.emit(threadId, { type: 'tasks', tasks: cloneTaskSteps(s.tasks), running: true })
+        }
         this.emit(threadId, {
           type: 'tool',
-          toolId: typeof item.id === 'string' ? item.id : undefined,
+          toolId: tid,
           toolName,
           toolInput,
           toolOutput,
@@ -581,6 +837,7 @@ export class CodexBackend implements AgentBackend {
     if (msg.method === 'turn/completed') {
       s.running = false
       s.activeTurnId = ''
+      s.liveAssistant = null
       s.updatedAt = Date.now()
       const turn = params.turn as Record<string, unknown> | undefined
       const errObj = turn?.error as Record<string, unknown> | undefined
@@ -647,14 +904,17 @@ export class CodexBackend implements AgentBackend {
       rt.cwd = cwd
       rt.title = title
       if (model) rt.model = model
-      if (updatedAt > rt.updatedAt) rt.updatedAt = updatedAt
+      if (updatedAt > 0 && (rt.updatedAt === 0 || updatedAt > rt.updatedAt)) {
+        rt.updatedAt = updatedAt
+      }
+      const effectiveUpdatedAt = rt.updatedAt > 0 ? rt.updatedAt : Date.now()
       rows.push({
         id: formatSessionId('codex', rawId),
         rawId,
         backend: 'codex',
         title,
         cwd,
-        updatedAt: rt.updatedAt,
+        updatedAt: effectiveUpdatedAt,
         running,
         asking: rt.pendingAsk !== null,
         preview: preview.slice(0, 120),
@@ -678,10 +938,49 @@ export class CodexBackend implements AgentBackend {
     const thread = (res?.thread && typeof res.thread === 'object' ? res.thread : {}) as Record<string, unknown>
     if (typeof thread.cwd === 'string' && thread.cwd) rt.cwd = thread.cwd
     if (typeof thread.model === 'string' && thread.model) rt.model = thread.model
-    const updatedAt = tsMs(thread.updatedAt ?? thread.createdAt)
-    const all = mapTurnsToMessages(thread.turns, updatedAt)
+    const updatedAt = tsMs(thread.updatedAt ?? thread.createdAt) || Date.now()
+    const mapped = mapTurnsToMessages(thread.turns, updatedAt)
+    const all = mapped.messages
+    if (!rt.running && mapped.tasks.length > 0) {
+      rt.tasks = mapped.tasks
+    }
+    const tasks = rt.running && rt.tasks.length > 0
+      ? cloneTaskSteps(rt.tasks)
+      : (mapped.tasks.length > 0 ? mapped.tasks : cloneTaskSteps(rt.tasks))
+    // 公网 E2EE 轮询场景下同步拼入运行中增量（正文/思考/工具），避免流式过程空白
+    if (rt.running && rt.liveAssistant) {
+      const live = rt.liveAssistant
+      const tail = all[all.length - 1]
+      if (tail && tail.role === 'assistant') {
+        if (live.text.length > tail.text.length) tail.text = live.text
+        if ((live.thinking?.length ?? 0) > (tail.thinking?.length ?? 0)) tail.thinking = live.thinking
+        if ((live.tools?.length ?? 0) > (tail.tools?.length ?? 0)) tail.tools = live.tools?.map((t) => ({ ...t }))
+      } else if (live.text || live.thinking || (live.tools && live.tools.length > 0)) {
+        all.push({
+          ...live,
+          seq: all.length + 1,
+          tools: live.tools?.map((t) => ({ ...t })),
+        })
+      }
+    }
     const lim = opts?.limit && opts.limit > 0 ? opts.limit : all.length
     const start = Math.max(0, all.length - lim)
+    this.refreshRolloutUsage(rt)
+    const promptTokens = Math.max(rt.lastPromptTokens, rt.rolloutPromptTokens)
+    const explicitWin = rt.contextWindow || rt.rolloutWindow
+    const context = buildContextUsage(promptTokens, rt.model || 'codex', mapped.buckets, explicitWin)
+    const baseTok = rt.liveStats?.tokens ?? rt.rolloutStats?.tokens ?? {
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    }
+    const stats: SessionStats = {
+      turns: mapped.turnsCount,
+      steps: Math.max(mapped.stepsCount, mapped.turnsCount),
+      toolCalls: mapped.toolCallsCount,
+      tokens: { ...baseTok },
+    }
     return {
       messages: all.slice(start),
       total: all.length,
@@ -690,6 +989,9 @@ export class CodexBackend implements AgentBackend {
       cwd: rt.cwd,
       running: rt.running,
       asking: rt.pendingAsk !== null,
+      tasks,
+      context,
+      stats,
     }
   }
 
@@ -764,18 +1066,29 @@ export class CodexBackend implements AgentBackend {
     }
 
     rt.running = true
+    rt.liveAssistant = null
     rt.updatedAt = Date.now()
     if (rt.title === 'Codex 新会话' || rt.title === 'Codex 会话') {
       rt.title = text.trim().slice(0, 36) || rt.title
     }
     this.emit(rawId, { type: 'status', running: true })
 
-    const res = (await this.request('turn/start', params, 30_000)) as Record<string, unknown> | null
-    const turn = (res?.turn && typeof res.turn === 'object' ? res.turn : {}) as Record<string, unknown>
-    if (typeof turn.id === 'string') {
-      rt.activeTurnId = turn.id
+    try {
+      const res = (await this.request('turn/start', params, 30_000)) as Record<string, unknown> | null
+      const turn = (res?.turn && typeof res.turn === 'object' ? res.turn : {}) as Record<string, unknown>
+      if (typeof turn.id === 'string') {
+        rt.activeTurnId = turn.id
+      }
+      return { ok: true, runId: rt.activeTurnId || `cx-${Date.now()}`, status: 'started' }
+    } catch (err) {
+      rt.running = false
+      rt.activeTurnId = ''
+      rt.liveAssistant = null
+      const msg = err instanceof Error ? err.message : String(err)
+      this.emit(rawId, { type: 'error', error: msg, running: false })
+      this.emit(rawId, { type: 'done', running: false })
+      throw err
     }
-    return { ok: true, runId: rt.activeTurnId || `cx-${Date.now()}`, status: 'started' }
   }
 
   async abort(rawId: string): Promise<boolean> {
@@ -795,6 +1108,7 @@ export class CodexBackend implements AgentBackend {
     if (rt) {
       rt.running = false
       rt.activeTurnId = ''
+      rt.liveAssistant = null
       this.emit(rawId, { type: 'done', running: false })
       this.emitNotify(rawId, 'done', 'interrupted')
     }

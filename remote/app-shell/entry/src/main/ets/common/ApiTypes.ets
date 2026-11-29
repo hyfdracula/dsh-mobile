@@ -264,6 +264,14 @@ export interface ToolStep {
   status: string;
 }
 
+/** 跨引擎统一任务/步骤清单项（DSH / Antigravity / Codex / Claude Code / OpenCode） */
+export interface TaskStep {
+  id: string;
+  title: string;
+  status: string;
+  detail?: string;
+}
+
 /** 会话目标视图 */
 export interface GoalView {
   id?: string;
@@ -303,10 +311,18 @@ export interface Message {
   tools?: ToolStep[];
 }
 
-/** 上下文占用：宿主 token-meter 投影（used 为下一次请求的 prompt 估算，window 为路由容量）。 */
+/** 上下文窗口分类构成项（工具结果 / 模型回复 / 工具调用 / 压缩摘要 / Skill / 子代理通知 / 系统与工具定义 / 用户消息） */
+export interface ContextBreakdownItem {
+  key: string;
+  label: string;
+  tokens: number;
+}
+
+/** 上下文占用：宿主 token-meter 投影或外部引擎原生转录实测（used 为当前活跃上下文估算，window 为模型容量）。 */
 export interface ContextUsage {
   used: number;
   window: number;
+  breakdown?: ContextBreakdownItem[];
 }
 
 /** 电脑端待发送队列里的一条 */
@@ -387,6 +403,7 @@ export interface MessagesResult {
   queue?: QueuedItem[];
   questions?: AskState;
   plan?: PlanState;
+  tasks?: TaskStep[];
 }
 
 /** SSE 增量推送帧（R4：对应 GET /api/sessions/:id/stream 的 event: update） */
@@ -405,6 +422,7 @@ export interface StreamUpdate {
   queue?: QueuedItem[];
   questions?: AskState;
   plan?: PlanState;
+  tasks?: TaskStep[];
 }
 
 export interface ModelRef {
@@ -470,6 +488,7 @@ export interface MessagesResp {
   queue?: QueuedItem[];
   questions?: AskState;
   plan?: PlanState;
+  tasks?: TaskStep[];
 }
 
 export interface PresenceBody {
@@ -522,6 +541,45 @@ export interface PushTestResp {
   hwCode?: string;
   requestId?: string;
   message?: string;
+}
+
+export interface PairInviteResp {
+  ok?: boolean;
+  payload?: string;
+  code?: string;
+  expiresAt?: number;
+  base?: string;
+  alts?: string[];
+  host?: string;
+  allowRemote?: boolean;
+  publicUrl?: string;
+  error?: string;
+}
+
+export interface RemotePairPendingItem {
+  id: string;
+  verifyCode: string;
+  deviceName: string;
+  source: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface RemotePairListResp {
+  ok?: boolean;
+  requests?: RemotePairPendingItem[];
+}
+
+export interface RemotePairDecideBody {
+  id: string;
+  approve: boolean;
+}
+
+export interface RemotePairDecideResp {
+  ok?: boolean;
+  status?: string;
+  requests?: RemotePairPendingItem[];
+  error?: string;
 }
 
 export interface InfoResp {

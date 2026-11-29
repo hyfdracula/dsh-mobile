@@ -21,6 +21,7 @@ import {
   CatalogGroup,
   CatalogModel,
   CommandExecResp,
+  ContextBreakdownItem,
   ContextUsage,
   EffortRef,
   ExportSignResp,
@@ -47,6 +48,7 @@ import {
   Message,
   MessagesResult,
   ModelRef,
+  PairInviteResp,
   PendingAsk,
   PermRow,
   PermsResp,
@@ -64,6 +66,7 @@ import {
   QueueImage,
   QueueTextBody,
   QueuedItem,
+  RemotePairPendingItem,
   SessionRow,
   SessionStats,
   SlashCommandRow,
@@ -94,13 +97,17 @@ export {
   CommandExecResp,
   ExportSignResp,
   WebConsoleGrantResp,
+  PairInviteResp,
+  RemotePairPendingItem,
   TokenUsage,
   SessionStats,
   ImageRef,
   ToolStep,
+  TaskStep,
   GoalView,
   TurnInfo,
   Message,
+  ContextBreakdownItem,
   ContextUsage,
   QueueTextBody,
   QueueImage,
@@ -203,6 +210,18 @@ export class Api extends ApiTransport {
     return await DeviceApi.webConsoleGrant(this);
   }
 
+  async createPairInvite(): Promise<PairInviteResp> {
+    return await DeviceApi.createPairInvite(this);
+  }
+
+  async listPairRequests(): Promise<RemotePairPendingItem[]> {
+    return await DeviceApi.listPairRequests(this);
+  }
+
+  async decidePairRequest(id: string, approve: boolean): Promise<RemotePairPendingItem[]> {
+    return await DeviceApi.decidePairRequest(this, id, approve);
+  }
+
   async registerPush(body: PushRegisterBody): Promise<PushRegisterResp> {
     return await DeviceApi.registerPush(this, body);
   }
@@ -211,8 +230,13 @@ export class Api extends ApiTransport {
     return await DeviceApi.unregisterPush(this, deviceId);
   }
 
-  async pushStatus(relayUrl: string = ''): Promise<PushStatusResp> {
-    return await DeviceApi.pushStatus(this, relayUrl);
+  async pushStatus(
+    relayUrl: string = '',
+    deviceId: string = '',
+    clientState: string = '',
+    errCode: number = 0
+  ): Promise<PushStatusResp> {
+    return await DeviceApi.pushStatus(this, relayUrl, deviceId, clientState, errCode);
   }
 
   async testPush(deviceId: string = '', relayUrl: string = ''): Promise<PushTestResp> {
@@ -363,8 +387,8 @@ export class Api extends ApiTransport {
     await AgentConfigApi.selectModel(this, id, provider, model, effort);
   }
 
-  async presets(): Promise<PresetsResp> {
-    return await AgentConfigApi.presets(this);
+  async presets(id: string = ''): Promise<PresetsResp> {
+    return await AgentConfigApi.presets(this, id);
   }
 
   async permissions(id: string): Promise<PermsResp> {

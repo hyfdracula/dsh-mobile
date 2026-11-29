@@ -4,22 +4,23 @@ import { Api } from '../common/Api';
 import { isLanUrl } from '../common/ApiUtil';
 import { AppCtx } from '../common/AppCtx';
 import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { CardIcon } from '../common/CardIcon';
 import { PageHeader, TopFade } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
-import { Motion, MOTION_VIVID } from '../common/Motion';
-import { PairClaim, PairError, PairInfo, Pairing, PairLink } from '../common/Pairing';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
+import { PairClaim, PairError, Pairing, PairLink } from '../common/Pairing';
 import { Tokens } from '../common/Tokens';
 import { ConnectionStageCard, SheetHeader } from '../common/Widgets';
 
-const PAIR_CMD: string = 'dsh plugin --profile desktop add agent-mobile-gateway';
+const PAIR_CMD: string = 'dsh plugin --profile desktop add dsh-mobile-connect';
 
 const PAIR_STAGES: string[] = [
-  '整理连接地址',
-  '探测可达入口',
-  '核验身份与密钥',
-  '保存凭据完成配对'
+  '读取配对信息',
+  '自动寻找最快通道',
+  '校验安全加密身份',
+  '完成连接并保存'
 ];
 
 interface ManualInfoResp {
@@ -32,9 +33,9 @@ interface ManualInfoResp {
 }
 
 /**
- * 原创两屏配对向导：
- * - connect（快速连接）：扫码配对主卡 + [6位配对码 | 手动地址与令牌] 分段切换 + 主机实时预览 + 排查抽屉；
- * - prepare（电脑端准备）：三步极简引导与一键复制网关安装命令。
+ * 极简两步配对向导（面向零基础新手）：
+ * - prepare（第 1 步 · 电脑端准备）：详细 2 步安装与开启指南 + 一键复制命令 + 底部唯一「下一步」入口；
+ * - connect（第 2 步 · 连接电脑）：仅保留「扫一扫」与「连接令牌」两种方式，局域网与外网自动适配，不区分远程/非远程。
  */
 @Component
 export struct PairPage {
@@ -58,10 +59,9 @@ export struct PairPage {
   @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
-  @State private tab: string = 'code';
   @State private entered: boolean = true;
-  @State private code: string = '';
-  @State private addr: string = '';
+  @State private inviteText: string = '';
+  @State private manualOpen: boolean = false;
   @State private manualBase: string = '';
   @State private manualToken: string = '';
   @State private manualName: string = '';
@@ -79,16 +79,14 @@ export struct PairPage {
   @State private lastBases: string[] = [];
   @State private lastCode: string = '';
 
-  @State private probing: boolean = false;
-  @State private previewInfo: PairInfo | null = null;
-  @State private previewErr: string = '';
   @State private helpSheet: boolean = false;
 
   private claimSeq: number = 0;
-  private probeTimer: number = -1;
   private elapsedTimer: number = -1;
   private enterTimer: number = -1;
+  private autoParseTimer: number = -1;
   private scroller: Scroller = new Scroller();
+  private wave: BloomWaveTracker = new BloomWaveTracker();
 
   private isPrepareMode(): boolean {
     if (this.mode !== '') {
@@ -99,7 +97,6 @@ export struct PairPage {
 
   aboutToAppear(): void {
     if (this.defaultBase !== '') {
-      this.addr = this.defaultBase;
       this.manualBase = this.defaultBase;
     }
     if (Motion.isFlagship(this.motionMode)) {
@@ -107,7 +104,7 @@ export struct PairPage {
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
         this.entered = true;
-      }, 16);
+      }, 24);
     } else {
       this.entered = true;
     }
@@ -115,13 +112,13 @@ export struct PairPage {
 
   aboutToDisappear(): void {
     this.stopTimer();
-    if (this.probeTimer >= 0) {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = -1;
-    }
     if (this.enterTimer >= 0) {
       clearTimeout(this.enterTimer);
       this.enterTimer = -1;
+    }
+    if (this.autoParseTimer >= 0) {
+      clearTimeout(this.autoParseTimer);
+      this.autoParseTimer = -1;
     }
   }
 
@@ -140,57 +137,26 @@ export struct PairPage {
     }
   }
 
+  private scrollToFeedback(): void {
+    setTimeout(() => {
+      try {
+        this.scroller.scrollEdge(Edge.Bottom);
+      } catch (e) {
+      }
+    }, 60);
+  }
+
   private cancelClaim(): void {
     this.claimSeq++;
     this.stopTimer();
     this.busy = false;
     this.stageActive = false;
     this.stageErr = '';
-    this.hint = '已取消本次连接，可修改参数后重试';
+    this.hint = '已取消本次连接，可重新扫码或粘贴令牌。';
   }
 
-  private scheduleProbe(rawAddr: string): void {
-    if (this.probeTimer >= 0) {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = -1;
-    }
-    const clean: string = rawAddr.trim();
-    if (clean === '') {
-      this.previewInfo = null;
-      this.previewErr = '';
-      this.probing = false;
-      return;
-    }
-    const norm: string = Pairing.normalizeBase(clean);
-    if (!/^https?:\/\/[^\s/:]+(:\d+)?$/i.test(norm)) {
-      this.previewInfo = null;
-      return;
-    }
-    this.probeTimer = setTimeout(() => {
-      this.probeTimer = -1;
-      void this.probeHost(norm);
-    }, 380);
-  }
-
-  private async probeHost(normBase: string): Promise<void> {
-    if (normBase === '') {
-      return;
-    }
-    this.probing = true;
-    this.previewErr = '';
-    try {
-      const info: PairInfo = await Pairing.info(normBase);
-      if (Pairing.normalizeBase(this.addr) === normBase) {
-        this.previewInfo = info;
-      }
-    } catch (e) {
-      if (Pairing.normalizeBase(this.addr) === normBase) {
-        this.previewInfo = null;
-        this.previewErr = (e as Error).message ?? '无法识别此地址';
-      }
-    } finally {
-      this.probing = false;
-    }
+  private isValidHostUrl(norm: string): boolean {
+    return /^https?:\/\/([a-z0-9_-]+(\.[a-z0-9_-]+)*|\[[0-9a-f:]+\])(:\d{1,5})?(\/[^\s]*)?$/i.test(norm);
   }
 
   private hasInsecureWanHttp(bases: readonly string[]): string {
@@ -211,12 +177,78 @@ export struct PairPage {
     }
     AppCtx.confirm(
       '非局域网明文连接提醒',
-      '检测到公网地址 ' + insecureUrl + ' 使用了未加密的 http:// 传输。外网访问强烈建议配置 HTTPS 或 Cloudflare 隧道，确认继续连接吗？',
+      '检测到外网地址 ' + insecureUrl + ' 未启用 HTTPS，建议改用加密隧道后连接。是否仍要继续？',
       '仍然连接',
       proceed,
       false,
       '取消'
     );
+  }
+
+  private tryApplyInviteLink(raw: string): boolean {
+    const link: PairLink | null = Pairing.parseLink(raw);
+    if (link === null) {
+      return false;
+    }
+    this.inviteText = '';
+    this.err = '';
+    this.stageErr = '';
+    this.hint = '已识别连接令牌，正在自动连接电脑…';
+    Haptics.confirm();
+    const bases: string[] = [link.base];
+    for (let i = 0; i < link.alts.length; i++) {
+      if (bases.indexOf(link.alts[i]) < 0) {
+        bases.push(link.alts[i]);
+      }
+    }
+    this.confirmIfInsecureWan(bases, () => {
+      void this.runClaim(bases, link.code);
+    });
+    return true;
+  }
+
+  private clearAutoParse(): void {
+    if (this.autoParseTimer >= 0) {
+      clearTimeout(this.autoParseTimer);
+      this.autoParseTimer = -1;
+    }
+  }
+
+  private scheduleAutoParse(v: string): void {
+    this.clearAutoParse();
+    if (this.busy || v.indexOf('dshmobile://pair?') < 0) {
+      return;
+    }
+    this.autoParseTimer = setTimeout(() => {
+      this.autoParseTimer = -1;
+      if (!this.busy && this.inviteText === v) {
+        this.tryApplyInviteLink(v);
+      }
+    }, 240);
+  }
+
+  private submitTokenInput(): void {
+    this.clearAutoParse();
+    const raw: string = this.inviteText.trim();
+    if (raw === '') {
+      this.stageActive = false;
+      this.err = '请先粘贴电脑端或已连接手机复制的连接令牌（以 dshmobile:// 开头）。';
+      this.scrollToFeedback();
+      return;
+    }
+    if (this.tryApplyInviteLink(raw)) {
+      return;
+    }
+    // 兼容用户误把长期访问令牌粘贴到此处：引导展开下方地址+长期令牌
+    this.stageActive = false;
+    if (raw.indexOf('://') < 0 && raw.length >= 20) {
+      this.manualToken = raw;
+      this.manualOpen = true;
+      this.err = '检测到你粘贴的可能是长期访问令牌，已为你填入下方「访问令牌」，请补充电脑地址后连接。';
+    } else {
+      this.err = '未识别到有效的连接令牌，请在电脑「Agent Mobile」面板点击「复制连接令牌」后完整粘贴。';
+    }
+    this.scrollToFeedback();
   }
 
   private async runClaim(bases: readonly string[], codeStr: string): Promise<void> {
@@ -232,13 +264,15 @@ export struct PairPage {
     }
     if (list.length === 0) {
       this.stageActive = false;
-      this.err = '请填写电脑服务地址，或在电脑面板直接扫二维码。';
+      this.err = '未找到可用连接地址，请重新扫码或重新复制电脑端的连接令牌。';
+      this.scrollToFeedback();
       return;
     }
     const c: string = codeStr.trim();
     if (c.length !== 6) {
       this.stageActive = false;
-      this.err = '请输入电脑面板显示的 6 位数字配对码。';
+      this.err = '连接令牌不完整，请重新扫码或重新复制连接令牌。';
+      this.scrollToFeedback();
       return;
     }
 
@@ -252,8 +286,9 @@ export struct PairPage {
     this.stageErr = '';
     this.stageActive = true;
     this.stageIdx = 0;
-    this.stageDetail = '已准备 ' + String(list.length) + ' 个连接入口';
+    this.stageDetail = '已获取 ' + String(list.length) + ' 条可用通道，准备尝试连接…';
     this.startTimer();
+    this.scrollToFeedback();
 
     try {
       await new Promise<void>((r: () => void) => setTimeout(r, 60));
@@ -261,7 +296,7 @@ export struct PairPage {
         return;
       }
       this.stageIdx = 1;
-      this.stageDetail = '正在连通 ' + list[0];
+      this.stageDetail = '正在尝试第 1 / ' + String(list.length) + ' 条通道…';
 
       const res: PairClaim = await Pairing.claimAny(list, c, (st: number, detail: string) => {
         if (seq !== this.claimSeq) {
@@ -276,16 +311,12 @@ export struct PairPage {
 
       const used: string = res.usedBase !== undefined && res.usedBase !== '' ? res.usedBase : list[0];
       const hostLabel: string = res.host !== undefined && res.host !== '' ? res.host : used;
-      const hostId: string = res.hostId !== undefined && res.hostId !== ''
-        ? res.hostId
-        : (this.previewInfo !== null && this.previewInfo.hostId !== undefined ? this.previewInfo.hostId : '');
-      const e2eePub: string = res.e2eePub !== undefined && res.e2eePub !== ''
-        ? res.e2eePub
-        : (this.previewInfo !== null && this.previewInfo.e2eePub !== undefined ? this.previewInfo.e2eePub : '');
+      const hostId: string = res.hostId !== undefined && res.hostId !== '' ? res.hostId : '';
+      const e2eePub: string = res.e2eePub !== undefined && res.e2eePub !== '' ? res.e2eePub : '';
 
       this.stageIdx = 3;
-      this.stageDetail = '正在写入本机加密凭据 · ' + hostLabel;
-      this.okMsg = '已连接 · ' + hostLabel;
+      this.stageDetail = '连接成功，正在保存本机加密凭据 · ' + hostLabel;
+      this.okMsg = '已连接到电脑 · ' + hostLabel;
       Haptics.success();
       await new Promise<void>((r: () => void) => setTimeout(r, 240));
       if (seq !== this.claimSeq) {
@@ -298,10 +329,11 @@ export struct PairPage {
       }
       const msg: string = (e as Error).message !== undefined && (e as Error).message !== ''
         ? (e as Error).message
-        : '连接未成功，请确认电脑端网关正在运行';
+        : '暂时连不上电脑，请确认电脑上的 DSH 正在运行后重试。';
       this.stageIdx = e instanceof PairError ? 2 : 1;
       this.stageErr = msg;
       this.err = msg;
+      this.scrollToFeedback();
     } finally {
       if (seq === this.claimSeq) {
         this.stopTimer();
@@ -314,16 +346,25 @@ export struct PairPage {
     const rawBase: string = this.manualBase.trim();
     const rawToken: string = this.manualToken.trim();
     if (rawBase === '') {
+      this.stageActive = false;
+      this.stageErr = '';
       this.err = '请填写电脑连接地址。';
+      this.scrollToFeedback();
       return;
     }
     const norm: string = Pairing.normalizeBase(rawBase);
-    if (!/^https?:\/\/[^\s/]+/i.test(norm)) {
+    if (!this.isValidHostUrl(norm)) {
+      this.stageActive = false;
+      this.stageErr = '';
       this.err = '地址格式无效，例如 192.168.1.10:8901 或 https://example.com';
+      this.scrollToFeedback();
       return;
     }
     if (rawToken === '') {
+      this.stageActive = false;
+      this.stageErr = '';
       this.err = '请填写访问令牌。';
+      this.scrollToFeedback();
       return;
     }
     this.confirmIfInsecureWan([norm], () => {
@@ -342,8 +383,16 @@ export struct PairPage {
     this.stageErr = '';
     this.stageActive = true;
     this.stageIdx = 1;
-    this.stageDetail = '正在校验令牌与主机指纹 · ' + normBase;
+    this.stageDetail = '正在验证连接地址与访问令牌…';
     this.startTimer();
+    this.scrollToFeedback();
+
+    await new Promise<void>((r: () => void) => setTimeout(r, 32));
+    if (seq !== this.claimSeq) {
+      this.stopTimer();
+      this.busy = false;
+      return;
+    }
 
     const client: http.HttpRequest = http.createHttp();
     try {
@@ -358,16 +407,16 @@ export struct PairPage {
         return;
       }
       if (resp.responseCode === 401 || resp.responseCode === 403) {
-        throw new PairError(resp.responseCode, '电脑拒绝了该访问令牌，请核对后重试');
+        throw new PairError(resp.responseCode, '访问令牌不正确或已失效，请在电脑端重新复制后再试。');
       }
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new Error('电脑返回异常状态（HTTP ' + String(resp.responseCode) + '）');
+        throw new Error('电脑返回异常状态（HTTP ' + String(resp.responseCode) + '），请确认地址和隧道正常。');
       }
       let info: ManualInfoResp = {};
       try {
         info = JSON.parse(resp.result as string) as ManualInfoResp;
       } catch (e) {
-        throw new Error('返回内容格式异常，请确认地址指向 Agent Mobile 网关');
+        throw new Error('返回内容格式异常，请确认地址指向电脑端 Agent Mobile 服务。');
       }
       const hostName: string = customName !== ''
         ? customName
@@ -390,8 +439,8 @@ export struct PairPage {
         }
       }
       this.stageIdx = 3;
-      this.stageDetail = '正在写入本机加密凭据 · ' + hostName;
-      this.okMsg = '已验证 · ' + hostName;
+      this.stageDetail = '验证通过，正在保存加密凭据 · ' + hostName;
+      this.okMsg = '已连接到电脑 · ' + hostName;
       Haptics.success();
       await new Promise<void>((r: () => void) => setTimeout(r, 200));
       if (seq !== this.claimSeq) {
@@ -404,10 +453,11 @@ export struct PairPage {
       }
       const msg: string = (e as Error).message !== undefined && (e as Error).message !== ''
         ? (e as Error).message
-        : '连不上指定地址';
+        : '暂时连不上该地址，请检查网络或电脑服务状态。';
       this.stageIdx = e instanceof PairError ? 2 : 1;
       this.stageErr = msg;
       this.err = msg;
+      this.scrollToFeedback();
     } finally {
       client.destroy();
       if (seq === this.claimSeq) {
@@ -430,13 +480,16 @@ export struct PairPage {
       const link: PairLink | null = Pairing.parseLink(raw);
       if (link === null) {
         this.stageActive = false;
-        this.err = '未能识别该二维码，请扫描电脑端「Agent Mobile」面板中的配对二维码。';
+        this.err = '未能识别该二维码，请扫描电脑端「Agent Mobile」面板里的配对二维码。';
+        this.scrollToFeedback();
         return;
       }
-      this.hint = '已识别入口 ' + link.base;
+      this.hint = '已识别二维码，正在自动匹配最佳通道…';
       const bases: string[] = [link.base];
       for (let i = 0; i < link.alts.length; i++) {
-        bases.push(link.alts[i]);
+        if (bases.indexOf(link.alts[i]) < 0) {
+          bases.push(link.alts[i]);
+        }
       }
       this.confirmIfInsecureWan(bases, () => {
         void this.runClaim(bases, link.code);
@@ -447,61 +500,9 @@ export struct PairPage {
         return;
       }
       this.stageActive = false;
-      this.err = '无法调起扫码：' + (msg !== '' ? msg : '请直接使用下方 6 位配对码连接');
+      this.err = '暂时无法打开相机扫码，请改用下方「连接令牌」直接粘贴连接。';
+      this.scrollToFeedback();
     }
-  }
-
-  private digitAt(idx: number): string {
-    return idx < this.code.length ? this.code.charAt(idx) : '';
-  }
-
-  @Builder
-  digitBoxes() {
-    Stack({ alignContent: Alignment.Center }) {
-      Row({ space: 8 }) {
-        ForEach([0, 1, 2, 3, 4, 5], (i: number) => {
-          Stack({ alignContent: Alignment.Center }) {
-            Text(this.digitAt(i))
-              .fontSize(22)
-              .fontWeight(FontWeight.Bold)
-              .fontFamily('monospace')
-              .fontColor(Tokens.fg)
-          }
-          .layoutWeight(1)
-          .height(50)
-          .backgroundColor(Tokens.surface2)
-          .borderRadius(Tokens.rSm)
-          .border({
-            width: this.code.length === i || (i === 5 && this.code.length === 6) ? 1.5 : 1,
-            color: this.code.length === i ? Tokens.accent : Tokens.lineSoft
-          })
-        }, (i: number) => 'box-' + String(i))
-      }
-      .width('100%')
-
-      TextInput({ text: this.code })
-        .id('pairCodeInput')
-        .type(InputType.Number)
-        .maxLength(6)
-        .caretColor(Color.Transparent)
-        .fontColor(Color.Transparent)
-        .backgroundColor(Color.Transparent)
-        .width('100%')
-        .height(54)
-        .onChange((v: string) => {
-          this.code = v.replace(/\D/g, '').slice(0, 6);
-          if (this.err !== '') {
-            this.err = '';
-          }
-        })
-    }
-    .width('100%')
-    .onClick(() => {
-      try {
-        this.getUIContext().getFocusController().requestFocus('pairCodeInput');
-      } catch (e) {
-      }
-    })
   }
 
   @Builder
@@ -514,16 +515,14 @@ export struct PairPage {
           .borderRadius(12)
           .border({ width: 0.5, color: Tokens.line })
         Column({ space: 3 }) {
-          Row({ space: 8 }) {
-            Text('Agent Mobile 快速连接')
-              .fontSize(Tokens.fsTitle)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(Tokens.fg)
-          }
-          Text('扫描电脑端面板二维码，自动匹配局域网并开启端到端加密')
+          Text('方式一：扫一扫二维码')
+            .fontSize(Tokens.fsTitle)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Tokens.fg)
+          Text('对准电脑端「Agent Mobile」面板里的二维码扫一下即可，局域网和外网自动匹配')
             .fontSize(Tokens.fsFoot)
             .fontColor(Tokens.dim2)
-            .lineHeight(17)
+            .lineHeight(18)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -537,7 +536,7 @@ export struct PairPage {
           .height(18)
           .fillColor(Tokens.accentInk)
           .objectFit(ImageFit.Contain)
-        Text(this.busy ? '正在建立连接…' : '扫一扫配对二维码')
+        Text(this.busy ? '正在连接电脑…' : '扫一扫连接电脑')
           .fontSize(Tokens.fsBodyLg)
           .fontWeight(FontWeight.Medium)
           .fontColor(Tokens.accentInk)
@@ -565,246 +564,151 @@ export struct PairPage {
   }
 
   @Builder
-  hostPreviewBadge() {
-    if (this.probing) {
-      Row({ space: 8 }) {
-        LoadingProgress().width(14).height(14).color(Tokens.accent)
-        Text('正在识别电脑主机信息…')
-          .fontSize(Tokens.fsCaption)
-          .fontColor(Tokens.dim2)
-      }
-      .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .backgroundColor(Tokens.surface2)
-      .borderRadius(Tokens.rSm)
-    } else if (this.previewInfo !== null) {
-      Column({ space: 4 }) {
-        Row({ space: 8 }) {
-          Row()
-            .width(7)
-            .height(7)
-            .borderRadius(Tokens.rPill)
-            .backgroundColor(Tokens.ok)
-          Text(this.previewInfo.name !== '' ? this.previewInfo.name : this.previewInfo.host)
-            .fontSize(Tokens.fsFoot)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Tokens.fg)
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.previewInfo.e2ee !== false ? '支持 E2EE' : '直连')
-            .fontSize(Tokens.fsCaption)
-            .fontColor(Tokens.doneInk)
-            .backgroundColor(Tokens.doneBg)
-            .borderRadius(Tokens.rPill)
-            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-        }
-        .width('100%')
-
-        Text('v' + this.previewInfo.version +
-          (this.previewInfo.hostId !== undefined && this.previewInfo.hostId !== ''
-            ? ' · 指纹 ' + this.previewInfo.hostId.slice(0, 10)
-            : ''))
-          .fontSize(Tokens.fsCaption)
-          .fontColor(Tokens.dim2)
-          .fontFamily('monospace')
-      }
-      .width('100%')
-      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-      .backgroundColor(Tokens.doneBg)
-      .borderRadius(Tokens.rSm)
-      .alignItems(HorizontalAlign.Start)
-    } else if (this.previewErr !== '') {
-      Text(this.previewErr)
-        .fontSize(Tokens.fsCaption)
-        .fontColor(Tokens.dim2)
-        .lineHeight(16)
-        .width('100%')
-    }
-  }
-
-  @Builder
-  segmentedTabs() {
-    Row({ space: 4 }) {
-      Text('6 位配对码')
-        .fontSize(Tokens.fsBody)
-        .fontWeight(this.tab === 'code' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.tab === 'code' ? Tokens.fg : Tokens.dim2)
-        .textAlign(TextAlign.Center)
-        .layoutWeight(1)
-        .padding({ top: 9, bottom: 9 })
-        .backgroundColor(this.tab === 'code' ? Tokens.surface : Color.Transparent)
-        .borderRadius(Tokens.rSm)
-        .onClick(() => {
-          if (this.tab !== 'code') {
-            Haptics.tap();
-            this.err = '';
-            this.tab = 'code';
-          }
-        })
-
-      Text('手动地址与令牌')
-        .fontSize(Tokens.fsBody)
-        .fontWeight(this.tab === 'manual' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.tab === 'manual' ? Tokens.fg : Tokens.dim2)
-        .textAlign(TextAlign.Center)
-        .layoutWeight(1)
-        .padding({ top: 9, bottom: 9 })
-        .backgroundColor(this.tab === 'manual' ? Tokens.surface : Color.Transparent)
-        .borderRadius(Tokens.rSm)
-        .onClick(() => {
-          if (this.tab !== 'manual') {
-            Haptics.tap();
-            this.err = '';
-            this.tab = 'manual';
-          }
-        })
-    }
-    .width('100%')
-    .padding(4)
-    .backgroundColor(Tokens.surface2)
-    .borderRadius(Tokens.rMd)
-    .margin({ top: 14 })
-  }
-
-  @Builder
-  modeContentCard() {
+  tokenConnectCard() {
     Column({ space: 12 }) {
-      if (this.tab === 'code') {
-        Row({ space: 8 }) {
-          TextInput({ text: this.addr, placeholder: '电脑地址（IP:端口 或域名）' })
+      Row({ space: 12 }) {
+        CardIcon({
+          symbol: $r('sys.symbol.key_shield_fill'),
+          badgeSize: 32,
+          glyphSize: 28,
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('conn:mode', 280)
+        })
+        Column({ space: 3 }) {
+          Text('方式二：粘贴连接令牌')
+            .fontSize(Tokens.fsBodyLg)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Tokens.fg)
+          Text('不方便扫码时，粘贴电脑端「Agent Mobile」面板里复制的「连接令牌」，同样支持局域网与外网自动连上')
+            .fontSize(Tokens.fsFoot)
+            .fontColor(Tokens.dim2)
+            .lineHeight(18)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      TextInput({ text: this.inviteText, placeholder: '粘贴 dshmobile://... 连接令牌' })
+        .fontSize(Tokens.fsBody)
+        .fontColor(Tokens.fg)
+        .placeholderColor(Tokens.dim2)
+        .cancelButton({ style: CancelButtonStyle.INPUT })
+        .height(46)
+        .width('100%')
+        .backgroundColor(Tokens.surface2)
+        .borderRadius(Tokens.rInput)
+        .onChange((v: string) => {
+          this.inviteText = v;
+          if (this.err !== '') {
+            this.err = '';
+          }
+          this.scheduleAutoParse(v);
+        })
+
+      Text(this.busy ? '正在连接电脑…' : '立即连接')
+        .fontSize(Tokens.fsBodyLg)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(!this.busy && this.inviteText.trim() !== '' ? Tokens.accentInk : Tokens.dim)
+        .textAlign(TextAlign.Center)
+        .width('100%')
+        .height(46)
+        .backgroundColor(!this.busy && this.inviteText.trim() !== '' ? Tokens.accentStrong : Tokens.surface3)
+        .borderRadius(Tokens.rPill)
+        .opacity(!this.busy && this.inviteText.trim() !== '' ? 1 : 0.65)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .onClick(() => {
+          if (!this.busy) {
+            this.submitTokenInput();
+          }
+        })
+
+      Row() {
+        Text(this.manualOpen ? '收起手动地址与长期令牌 ▴' : '有电脑地址与长期访问令牌？点此填写 ▾')
+          .fontSize(Tokens.fsCaption)
+          .fontColor(Tokens.dim2)
+          .padding({ top: 4, bottom: 2 })
+          .onClick(() => {
+            Haptics.tap();
+            this.manualOpen = !this.manualOpen;
+          })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.End)
+
+      if (this.manualOpen) {
+        Column({ space: 10 }) {
+          TextInput({ text: this.manualBase, placeholder: '电脑地址，如 https://... 或 192.168.1.10:8901' })
+            .fontSize(Tokens.fsBody)
+            .fontColor(Tokens.fg)
+            .placeholderColor(Tokens.dim2)
+            .cancelButton({ style: CancelButtonStyle.INPUT })
+            .height(44)
+            .backgroundColor(Tokens.surface2)
+            .borderRadius(Tokens.rInput)
+            .onChange((v: string) => {
+              this.manualBase = v;
+              if (this.err !== '') {
+                this.err = '';
+              }
+            })
+
+          TextInput({ text: this.manualToken, placeholder: '访问令牌（在电脑配置文件或面板中查看）' })
+            .type(InputType.Password)
             .fontSize(Tokens.fsBody)
             .fontColor(Tokens.fg)
             .placeholderColor(Tokens.dim2)
             .height(44)
-            .layoutWeight(1)
             .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rInput)
             .onChange((v: string) => {
-              this.addr = v;
+              this.manualToken = v;
               if (this.err !== '') {
                 this.err = '';
               }
-              this.scheduleProbe(v);
             })
 
-          Text('探测')
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.accent)
-            .padding({ left: 12, right: 12, top: 11, bottom: 11 })
-            .backgroundColor(Tokens.accentSoft)
+          TextInput({ text: this.manualName, placeholder: '给这台电脑起个备注名（可选）' })
+            .fontSize(Tokens.fsBody)
+            .fontColor(Tokens.fg)
+            .placeholderColor(Tokens.dim2)
+            .height(44)
+            .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rInput)
+            .onChange((v: string) => {
+              this.manualName = v;
+            })
+
+          Text(this.busy ? '正在校验令牌…' : '验证令牌并连接')
+            .fontSize(Tokens.fsBody)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== '' ? Tokens.accentInk : Tokens.dim)
+            .textAlign(TextAlign.Center)
+            .width('100%')
+            .height(44)
+            .backgroundColor(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== ''
+              ? Tokens.accentStrong : Tokens.surface3)
+            .borderRadius(Tokens.rPill)
+            .opacity(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== '' ? 1 : 0.6)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              Haptics.tap();
-              void this.probeHost(Pairing.normalizeBase(this.addr));
+              if (!this.busy) {
+                this.startManualConnect();
+              }
             })
         }
         .width('100%')
-
-        this.hostPreviewBadge()
-
-        Text('输入面板显示的 6 位一次性配对码')
-          .fontSize(Tokens.fsFoot)
-          .fontColor(Tokens.dim2)
-          .width('100%')
-
-        this.digitBoxes()
-
-        Text(this.busy ? '正在连接…' : '验证配对码并连接')
-          .fontSize(Tokens.fsBodyLg)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(!this.busy && this.code.length === 6 && this.addr.trim() !== '' ? Tokens.accentInk : Tokens.dim)
-          .textAlign(TextAlign.Center)
-          .width('100%')
-          .height(46)
-          .backgroundColor(!this.busy && this.code.length === 6 && this.addr.trim() !== '' ? Tokens.accentStrong : Tokens.surface3)
-          .borderRadius(Tokens.rPill)
-          .opacity(!this.busy && this.code.length === 6 && this.addr.trim() !== '' ? 1 : 0.6)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-          .onClick(() => {
-            const target: string = this.addr.trim();
-            if (this.busy || target === '' || this.code.length !== 6) {
-              return;
-            }
-            const cands: string[] = [target];
-            if (this.previewInfo !== null && this.previewInfo.lan !== undefined) {
-              for (let i = 0; i < this.previewInfo.lan.length; i++) {
-                if (cands.indexOf(this.previewInfo.lan[i]) < 0) {
-                  cands.push(this.previewInfo.lan[i]);
-                }
-              }
-            }
-            this.confirmIfInsecureWan(cands, () => {
-              void this.runClaim(cands, this.code);
-            });
-          })
-      } else {
-        TextInput({ text: this.manualName, placeholder: '电脑备注名称（可选）' })
-          .fontSize(Tokens.fsBody)
-          .fontColor(Tokens.fg)
-          .placeholderColor(Tokens.dim2)
-          .height(44)
-          .backgroundColor(Tokens.surface2)
-          .borderRadius(Tokens.rInput)
-          .onChange((v: string) => {
-            this.manualName = v;
-          })
-
-        TextInput({ text: this.manualBase, placeholder: '服务地址，如 https://am.example.com 或 192.168.1.10:8901' })
-          .fontSize(Tokens.fsBody)
-          .fontColor(Tokens.fg)
-          .placeholderColor(Tokens.dim2)
-          .height(44)
-          .backgroundColor(Tokens.surface2)
-          .borderRadius(Tokens.rInput)
-          .onChange((v: string) => {
-            this.manualBase = v;
-            if (this.err !== '') {
-              this.err = '';
-            }
-          })
-
-        TextInput({ text: this.manualToken, placeholder: '访问令牌（在电脑端面板复制）' })
-          .type(InputType.Password)
-          .fontSize(Tokens.fsBody)
-          .fontColor(Tokens.fg)
-          .placeholderColor(Tokens.dim2)
-          .height(44)
-          .backgroundColor(Tokens.surface2)
-          .borderRadius(Tokens.rInput)
-          .onChange((v: string) => {
-            this.manualToken = v;
-            if (this.err !== '') {
-              this.err = '';
-            }
-          })
-
-        Text(this.busy ? '正在校验令牌…' : '校验并连接')
-          .fontSize(Tokens.fsBodyLg)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== '' ? Tokens.accentInk : Tokens.dim)
-          .textAlign(TextAlign.Center)
-          .width('100%')
-          .height(46)
-          .backgroundColor(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== ''
-            ? Tokens.accentStrong : Tokens.surface3)
-          .borderRadius(Tokens.rPill)
-          .opacity(!this.busy && this.manualBase.trim() !== '' && this.manualToken.trim() !== '' ? 1 : 0.6)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-          .onClick(() => {
-            if (!this.busy) {
-              this.startManualConnect();
-            }
-          })
+        .padding({ top: 4 })
       }
     }
     .width('100%')
-    .padding(16)
+    .padding(18)
     .backgroundColor(Mat.cardBg(this.hdsOn))
     .borderRadius(Tokens.rCard)
     .border(Mat.cardBorder(this.hdsOn))
     .shadow(Mat.cardShadow(this.hdsOn))
-    .margin({ top: 10 })
+    .margin({ top: 12 })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -837,14 +741,14 @@ export struct PairPage {
           })
         } else {
           Column({ space: 6 }) {
-            Text('连接未成功')
+            Text('暂时还没连上')
               .fontSize(Tokens.fsBody)
               .fontWeight(FontWeight.Medium)
               .fontColor(Tokens.err)
             Text(this.err)
               .fontSize(Tokens.fsFoot)
               .fontColor(Tokens.err)
-              .lineHeight(18)
+              .lineHeight(19)
               .width('100%')
           }
           .width('100%')
@@ -856,28 +760,27 @@ export struct PairPage {
         }
 
         Row({ space: 8 }) {
-          if (this.tab === 'code' && this.lastBases.length > 0 && this.lastCode.length === 6) {
-            Text('重试')
+          if (this.lastBases.length > 0 && this.lastCode.length === 6) {
+            Text('重新连接')
               .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
               .fontColor(Tokens.accent)
               .backgroundColor(Tokens.accentSoft)
               .borderRadius(Tokens.rPill)
-              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .padding({ left: 14, right: 14, top: 7, bottom: 7 })
               .onClick(() => {
                 void this.runClaim(this.lastBases, this.lastCode);
               })
           }
-          Text(this.tab === 'code' ? '改用手动地址与令牌' : '改用 6 位配对码')
+          Text('查看排查方法')
             .fontSize(Tokens.fsFoot)
             .fontColor(Tokens.fg)
             .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rPill)
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+            .padding({ left: 14, right: 14, top: 7, bottom: 7 })
             .onClick(() => {
               Haptics.tap();
-              this.err = '';
-              this.stageActive = false;
-              this.tab = this.tab === 'code' ? 'manual' : 'code';
+              this.helpSheet = true;
             })
         }
         .width('100%')
@@ -907,30 +810,26 @@ export struct PairPage {
   helpSheetContent() {
     Column({ space: 12 }) {
       SheetHeader({
-        title: '无法连接电脑排查清单',
-        subtitle: 'Agent Mobile 连接诊断建议',
+        title: '连不上电脑怎么办',
+        subtitle: '按下面 3 步快速排查',
         onClose: () => {
           this.helpSheet = false;
         }
       })
 
-      Column({ space: 10 }) {
-        Text('1. 确认手机与电脑处于同一 Wi-Fi（未开启访客网络或 AP 隔离），且系统防火墙放行 8901 端口。')
+      Column({ space: 12 }) {
+        Text('1. 确认电脑上的 DSH 处于运行状态，并且「Agent Mobile」页面里能正常看到二维码。')
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
-          .lineHeight(20)
-        Text('2. 确认电脑端已启动 agent-mobile-gateway，且「允许新设备配对」处于开启状态；6 位配对码仅单次有效。')
+          .lineHeight(21)
+        Text('2. 手机和电脑连在同一 Wi-Fi 时，如果一直连接超时，请检查电脑防火墙是否放行了 8901 端口，或避开访客隔离 Wi-Fi。')
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
-          .lineHeight(20)
-        Text('3. 若当前在 4G/5G 外网环境，请先在电脑端配置 HTTPS / Cloudflare 隧道并将公网地址填到面板。')
+          .lineHeight(21)
+        Text('3. 不在同一 Wi-Fi（如用手机流量）时，请确认电脑端已配置并连通公网入口，随后直接扫码或粘贴新的连接令牌即可自动连通。')
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
-          .lineHeight(20)
-        Text('4. 若扫码失败或无网络权限，可切换「手动地址与令牌」直接粘贴服务地址与访问令牌验证。')
-          .fontSize(Tokens.fsBody)
-          .fontColor(Tokens.fg)
-          .lineHeight(20)
+          .lineHeight(21)
       }
       .width('100%')
       .padding(14)
@@ -956,7 +855,7 @@ export struct PairPage {
       .borderRadius(Tokens.rPill)
       .backgroundColor(Tokens.accentSoft)
 
-      Column({ space: 4 }) {
+      Column({ space: 6 }) {
         Text(title)
           .fontSize(Tokens.fsBodyLg)
           .fontWeight(FontWeight.Medium)
@@ -964,13 +863,13 @@ export struct PairPage {
         Text(desc)
           .fontSize(Tokens.fsFoot)
           .fontColor(Tokens.dim2)
-          .lineHeight(18)
+          .lineHeight(20)
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
     }
     .width('100%')
-    .padding(15)
+    .padding(16)
     .backgroundColor(Mat.cardBg(this.hdsOn))
     .borderRadius(Tokens.rCard)
     .border(Mat.cardBorder(this.hdsOn))
@@ -989,75 +888,81 @@ export struct PairPage {
           .backgroundColor(Tokens.accentSoft)
           .borderRadius(Tokens.rPill)
           .padding({ left: 9, right: 9, top: 3, bottom: 3 })
-        Text('扫码或填入配对码连接')
+        Text('任选一种方式连接，局域网与外网通用')
           .fontSize(Tokens.fsCaption)
           .fontColor(Tokens.dim2)
       }
       .width('100%')
-      .margin({ bottom: 10 })
+      .margin({ bottom: 12 })
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('conn:hdr', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomHeaderOpacityAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('conn:hdr', 0), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
         centerX: '0%',
         centerY: '50%'
       })
-      .animation(Motion.bloomHeaderScaleAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('conn:hdr', 0), this.motionMode)
+        : null)
 
       Column() {
         this.heroScanCard()
       }
       .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('conn:hero', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(1, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('conn:hero', 96), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(1, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('conn:hero', 96), this.motionMode)
+        : null)
 
       Column() {
-        this.segmentedTabs()
+        this.tokenConnectCard()
       }
       .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('conn:mode', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(2, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('conn:mode', 280), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(2, this.motionMode))
-
-      Column() {
-        this.modeContentCard()
-      }
-      .width('100%')
-      .animation(null)
-      .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(3, this.motionMode))
-      .scale({
-        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        centerX: '50%',
-        centerY: '50%'
-      })
-      .animation(Motion.bloomScaleAnim(3, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('conn:mode', 280), this.motionMode)
+        : null)
 
       this.feedbackBlock()
 
       Row({ space: 10 }) {
-        Text('电脑端安装与启用引导 ›')
+        Text('‹ 上一步')
           .fontSize(Tokens.fsFoot)
           .fontColor(Tokens.accent)
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .backgroundColor(Tokens.accentSoft)
           .borderRadius(Tokens.rPill)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -1068,10 +973,10 @@ export struct PairPage {
 
         Blank()
 
-        Text('连不上排查')
+        Text('连不上怎么办')
           .fontSize(Tokens.fsFoot)
           .fontColor(Tokens.dim)
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .backgroundColor(Tokens.surface2)
           .borderRadius(Tokens.rPill)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -1081,17 +986,24 @@ export struct PairPage {
           })
       }
       .width('100%')
-      .margin({ top: 16 })
+      .margin({ top: 18 })
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('conn:foot', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(4, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('conn:foot', 440), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(4, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('conn:foot', 440), this.motionMode)
+        : null)
       .bindSheet($$this.helpSheet, this.helpSheetContent(),
         Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
           this.helpSheet = false;
@@ -1103,8 +1015,8 @@ export struct PairPage {
 
   @Builder
   prepareScreen() {
-    Column({ space: 10 }) {
-      Column({ space: 4 }) {
+    Column({ space: 12 }) {
+      Column({ space: 5 }) {
         Row({ space: 8 }) {
           Text('第 1 步 / 共 2 步')
             .fontSize(Tokens.fsCaption)
@@ -1113,117 +1025,152 @@ export struct PairPage {
             .backgroundColor(Tokens.accentSoft)
             .borderRadius(Tokens.rPill)
             .padding({ left: 9, right: 9, top: 3, bottom: 3 })
-          Text('先完成电脑端准备，再进入下一步连接')
+          Text('先完成电脑端安装，再扫码或粘贴令牌连接')
             .fontSize(Tokens.fsCaption)
             .fontColor(Tokens.dim2)
         }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
         .margin({ bottom: 4 })
 
-        Text('在电脑上准备 Agent Mobile 网关')
+        Text('在电脑上安装连接插件')
           .fontSize(Tokens.fsDisplay)
           .fontWeight(FontWeight.Bold)
           .fontColor(Tokens.fg)
-        Text('完成以下三步后，回到快速连接页扫码或输入 6 位码即可控制电脑上的多个智能体。')
+        Text('按下面 2 步在电脑装好插件并打开配对页面，之后就能用手机随时控制电脑上的智能体。')
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.dim2)
-          .lineHeight(19)
+          .lineHeight(20)
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .margin({ bottom: 6 })
+      .margin({ bottom: 4 })
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('prep:hdr', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomHeaderOpacityAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('prep:hdr', 0), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
         centerX: '0%',
         centerY: '50%'
       })
-      .animation(Motion.bloomHeaderScaleAnim(0, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('prep:hdr', 0), this.motionMode)
+        : null)
 
       Column() {
-        this.prepareStepCard('1', '安装并启用 agent-mobile-gateway',
-          '在电脑终端添加网关插件后重启服务，保持网关监听在本地端口（默认 8901）。')
+        this.prepareStepCard(
+          '1',
+          '在电脑终端运行安装命令并重启 DSH',
+          '① 先在电脑上安装并登录 DeepSeek Harness（DSH）桌面端；\n' +
+            '② 打开电脑命令行窗口（Windows 按 Win + R 输入 cmd 后回车；Mac 打开「终端」）；\n' +
+            '③ 复制下方命令粘贴到窗口中按回车执行，等提示安装完成后，彻底退出并重新打开 DSH。'
+        )
       }
       .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('prep:step1', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(1, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('prep:step1', 120), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(1, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('prep:step1', 120), this.motionMode)
+        : null)
 
-      Row({ space: 8 }) {
-        Text(PAIR_CMD)
-          .fontSize(Tokens.fsFoot)
-          .fontFamily('monospace')
-          .fontColor(Tokens.fg)
-          .layoutWeight(1)
-        Text('复制')
+      Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Text(PAIR_CMD)
+            .fontSize(Tokens.fsFoot)
+            .fontFamily('monospace')
+            .fontColor(Tokens.fg)
+            .layoutWeight(1)
+          Text('复制命令')
+            .fontSize(Tokens.fsCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accent)
+            .padding({ left: 11, right: 11, top: 7, bottom: 7 })
+            .backgroundColor(Tokens.accentSoft)
+            .borderRadius(Tokens.rPill)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              Haptics.tap();
+              void copyText(PAIR_CMD, '已复制安装命令');
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Text('提示：若执行时提示找不到 dsh 命令，说明电脑尚未安装 DSH 桌面端或未加入系统路径。')
           .fontSize(Tokens.fsCaption)
-          .fontColor(Tokens.accent)
-          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(Tokens.accentSoft)
-          .borderRadius(Tokens.rPill)
-          .onClick(() => {
-            Haptics.tap();
-            void copyText(PAIR_CMD, '已复制安装命令');
-          })
+          .fontColor(Tokens.dim2)
+          .lineHeight(17)
+          .width('100%')
       }
       .width('100%')
-      .padding({ left: 14, right: 10, top: 12, bottom: 12 })
+      .padding({ left: 14, right: 12, top: 12, bottom: 12 })
       .backgroundColor(Tokens.bgEl)
       .borderRadius(Tokens.rMd)
       .border({ width: 1, color: Tokens.lineSoft })
+      .alignItems(HorizontalAlign.Start)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('prep:cmd', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(2, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('prep:cmd', 240), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(2, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('prep:cmd', 240), this.motionMode)
+        : null)
 
       Column() {
-        this.prepareStepCard('2', '打开电脑端「Agent Mobile」面板',
-          '在桌面侧栏打开 Agent Mobile 面板，页面上方会展示配对二维码、6 位配对码与入口地址。')
+        this.prepareStepCard(
+          '2',
+          '打开电脑上的「Agent Mobile」页面',
+          '重新打开 DSH 后，点击左侧栏或「设置」里的「Agent Mobile」，页面上方就会显示配对二维码和「复制连接令牌」按钮。接下来点下方按钮去连接即可。'
+        )
       }
       .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('prep:step2', area);
+      })
       .animation(null)
       .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(3, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('prep:step2', 350), this.motionMode)
+        : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
         centerX: '50%',
         centerY: '50%'
       })
-      .animation(Motion.bloomScaleAnim(3, this.motionMode))
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('prep:step2', 350), this.motionMode)
+        : null)
 
-      Column() {
-        this.prepareStepCard('3', '外网访问准备（可选）',
-          '同 Wi-Fi 下可直接扫描连接；异地使用建议通过 HTTPS 或 Cloudflare 隧道暴露入口。')
-      }
-      .width('100%')
-      .animation(null)
-      .opacity(this.entered ? 1 : 0)
-      .animation(Motion.bloomOpacityAnim(4, this.motionMode))
-      .scale({
-        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        centerX: '50%',
-        centerY: '50%'
-      })
-      .animation(Motion.bloomScaleAnim(4, this.motionMode))
-
-      Text('我已准备好，前往连接')
+      Text('我已准备好，下一步')
         .fontSize(Tokens.fsBodyLg)
         .fontWeight(FontWeight.Medium)
         .fontColor(Tokens.accentInk)
@@ -1232,22 +1179,29 @@ export struct PairPage {
         .height(48)
         .backgroundColor(Tokens.accent)
         .borderRadius(Tokens.rPill)
-        .margin({ top: 10 })
+        .margin({ top: 8 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('prep:go', area);
+        })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
-        .animation(Motion.bloomOpacityAnim(5, this.motionMode))
-        .scale({
-          x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-          y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-          centerX: '50%',
-          centerY: '50%'
-        })
-        .animation(Motion.bloomScaleAnim(5, this.motionMode))
-        .onClick(() => {
-          Haptics.confirm();
-          this.onGoOtherStep();
-        })
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('prep:go', 460), this.motionMode)
+          : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('prep:go', 460), this.motionMode)
+        : null)
+      .onClick(() => {
+        Haptics.confirm();
+        this.onGoOtherStep();
+      })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

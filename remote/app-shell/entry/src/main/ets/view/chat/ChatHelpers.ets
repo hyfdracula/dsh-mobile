@@ -132,22 +132,30 @@ export async function fetchResolvedModelState(api: Api, sessionId: string): Prom
   return fallback;
 }
 
-/** 收敛双路键盘高度（以系统 avoidArea 为准，兜 65% 窗口高度上限与 16vp 手势条抵扣）。 */
+/**
+ * 收敛双路键盘高度（优先采信最新触发通道，避免连续点击时旧通道 0 值或低值压扁输入框，
+ * 且不再扣减 16vp，防止输入框底边与输入法上沿重合）。
+ */
 export function resolveKeyboardHeightVp(
   kwRep: number,
   kwAvoid: number,
   kwAvoidSeen: boolean,
-  winH: number
+  winH: number,
+  latestVp: number = -1
 ): number {
-  let vp: number = kwRep;
-  if (kwAvoidSeen) {
-    vp = kwAvoid <= 0 ? 0 : Math.min(kwAvoid, kwRep > 0 ? kwRep : kwAvoid);
+  let vp: number = 0;
+  if (latestVp === 0) {
+    return 0;
+  }
+  if (latestVp > 0) {
+    vp = latestVp;
+  } else if (kwAvoidSeen) {
+    vp = kwAvoid > 0 ? kwAvoid : kwRep;
+  } else {
+    vp = kwRep > 0 ? kwRep : kwAvoid;
   }
   if (winH > 0 && vp > winH * 0.65) {
     vp = winH * 0.6;
-  }
-  if (vp > 0) {
-    vp = vp > 16 ? vp - 16 : 0;
   }
   return vp < 0 ? 0 : vp;
 }
@@ -230,20 +238,23 @@ export function collectImageIds(msgs: Message[]): string[] {
  */
 export function buildMsgForEachKey(m: Message): string {
   const thinkLen: number = m.thinking !== undefined ? m.thinking.length : 0;
+  const thinkTail: string = m.thinking !== undefined && thinkLen > 0
+    ? m.thinking.slice(Math.max(0, thinkLen - 24))
+    : '';
   const toolLen: number = m.tools !== undefined ? m.tools.length : 0;
   let toolSig: string = '';
   if (m.tools !== undefined && m.tools.length > 0) {
     const bits: string[] = [];
     for (let i = 0; i < m.tools.length; i++) {
       const s: ToolStep = m.tools[i];
-      bits.push(s.status + ':' + String(s.summary.length));
+      bits.push(s.name + ':' + s.status + ':' + String(s.summary.length));
     }
     toolSig = bits.join(',');
   }
   const turnSig: string = m.turn !== undefined ? (m.turn.status + ':' + String(m.turn.tokensOut)) : '';
   const imgLen: number = m.images !== undefined ? m.images.length : 0;
   return String(m.seq) + '_' + m.role + '_' + String(m.text.length) + '_' +
-    String(thinkLen) + '_' + String(toolLen) + '_' + toolSig + '_' + turnSig + '_' + String(imgLen);
+    String(thinkLen) + '_' + thinkTail + '_' + String(toolLen) + '_' + toolSig + '_' + turnSig + '_' + String(imgLen);
 }
 
 /** 构造待发送板行列表（本地待发文件 + 宿主排队消息）。 */
