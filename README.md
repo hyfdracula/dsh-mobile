@@ -28,7 +28,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `dsh-mobile-3.2.0-signed.hap` | 当前版本 3.2.0（`com.agent.mobile`）；全引擎任务步骤与实时上下文窗口、Antigravity 深度同步、极简两步配对、华为推送打通、历史更新说明与网关 3.2.0；已签名，签名 profile 仅授权作者登记过的设备 |
+| `dsh-mobile-3.3.0-signed.hap` | 当前版本 3.3.0（`com.agent.mobile`）；多 Agent 桥接平台与 OpenClaw/DevEco Code/自定义 ACP、E2EE 远程桌面、25 组合原生 Canvas 思考流光、消息地图、严格终结态通知与全链路抗抖动加固；已签名，签名 profile 仅授权作者登记过的设备 |
+| `dsh-mobile-3.2.0-signed.hap` | 旧版 3.2.0（`com.agent.mobile`）；全引擎任务步骤与实时上下文窗口、Antigravity 深度同步、极简两步配对、华为推送打通、历史更新说明与网关 3.2.0 |
 | `dsh-mobile-3.1.0-signed.hap` | 旧版 3.1.0（`com.agent.mobile`）；双模式动效、通知与推送、反馈与界面定稿、网关 3.1.0 |
 | `dsh-mobile-3.0.0-signed.hap` | 旧版 3.0.0；已签名，签名 profile 仍只授权作者登记过的设备 |
 | `dsh-mobile-2.0.0-signed.hap` | 旧版 2.0.0；已签名，签名 profile 仍只授权作者登记过的设备 |
@@ -36,7 +37,7 @@
 | `dsh-mobile-1.0.0-20261120-unsigned.hap` | 旧版 1.0.0，未签名，用自己的证书签完就装 |
 
 ```bash
-hdc install -r release/dsh-mobile-3.2.0-signed.hap
+hdc install -r release/dsh-mobile-3.3.0-signed.hap
 ```
 
 装不上就照 [`release/README.md`](release/README.md) 里的两种签名方式重签一次。安装包内不含任何服务器地址或令牌，首次启动直接进配对向导。

@@ -5,9 +5,11 @@ import { LinkLog } from './LinkLog';
 import { AgentConfigApi } from './api/AgentConfigApi';
 import { DeviceApi } from './api/DeviceApi';
 import { HostFsApi } from './api/HostFsApi';
+import { RdApi } from './api/RdApi';
 import { SessionApi } from './api/SessionApi';
 
 import {
+  AcpAgentTemplate,
   AgentRef,
   AgentSummary,
   AnswerBody,
@@ -17,12 +19,15 @@ import {
   AskQuestion,
   AskState,
   BackendInfo,
+  BackendsBundle,
   Catalog,
   CatalogGroup,
   CatalogModel,
   CommandExecResp,
+  CompanionPluginInfo,
   ContextBreakdownItem,
   ContextUsage,
+  CustomBackendBody,
   EffortRef,
   ExportSignResp,
   FsEntry,
@@ -63,6 +68,14 @@ import {
   PushRegisterResp,
   PushStatusResp,
   PushTestResp,
+  RdClipResp,
+  RdFrameResp,
+  RdInfoResp,
+  RdInputBody,
+  RdMonitor,
+  RdOkResp,
+  RdWindowItem,
+  RdWindowsResp,
   QueueImage,
   QueueTextBody,
   QueuedItem,
@@ -88,6 +101,10 @@ import {
 export {
   SessionRow,
   BackendCapabilities,
+  CompanionPluginInfo,
+  AcpAgentTemplate,
+  CustomBackendBody,
+  BackendsBundle,
   BackendInfo,
   backendIdOfSession,
   backendLabelOf,
@@ -165,7 +182,15 @@ export {
   PushRegisterBody,
   PushRegisterResp,
   PushStatusResp,
-  PushTestResp
+  PushTestResp,
+  RdMonitor,
+  RdInfoResp,
+  RdFrameResp,
+  RdInputBody,
+  RdClipResp,
+  RdWindowItem,
+  RdWindowsResp,
+  RdOkResp
 } from './ApiTypes';
 
 /**
@@ -179,13 +204,19 @@ export {
  */
 export class Api extends ApiTransport {
   private static backendsCache: BackendInfo[] = [];
+  private static templatesCache: AcpAgentTemplate[] = [];
 
   static cachedBackends(): BackendInfo[] {
     return Api.backendsCache.slice();
   }
 
+  static cachedTemplates(): AcpAgentTemplate[] {
+    return Api.templatesCache.slice();
+  }
+
   static clearBackendsCache(): void {
     Api.backendsCache = [];
+    Api.templatesCache = [];
   }
 
   // ---------- 设备与网页控制台（DeviceApi） ----------
@@ -249,11 +280,19 @@ export class Api extends ApiTransport {
     return await SessionApi.sessions(this, backend);
   }
 
+  async backendsBundle(refresh: boolean = false): Promise<BackendsBundle> {
+    const bundle: BackendsBundle = await SessionApi.backendsBundle(this, refresh);
+    Api.backendsCache = bundle.backends.slice();
+    if (bundle.templates.length > 0) {
+      Api.templatesCache = bundle.templates.slice();
+    }
+    LinkLog.record('ENGINE', 'backends count=' + String(bundle.backends.length) + ' refresh=' + (refresh ? '1' : '0'));
+    return bundle;
+  }
+
   async backends(refresh: boolean = false): Promise<BackendInfo[]> {
-    const rows: BackendInfo[] = await SessionApi.backends(this, refresh);
-    Api.backendsCache = rows.slice();
-    LinkLog.record('ENGINE', 'backends count=' + String(rows.length) + ' refresh=' + (refresh ? '1' : '0'));
-    return rows;
+    const bundle: BackendsBundle = await this.backendsBundle(refresh);
+    return bundle.backends;
   }
 
   async toggleBackend(id: string, enabled: boolean): Promise<BackendInfo | null> {
@@ -262,6 +301,56 @@ export class Api extends ApiTransport {
       Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
     }
     LinkLog.record('ENGINE', 'toggle ' + id + ' -> ' + (enabled ? 'on' : 'off'));
+    return updated;
+  }
+
+  async upsertCustomBackend(body: CustomBackendBody): Promise<BackendInfo | null> {
+    const saved: BackendInfo | null = await SessionApi.upsertCustomBackend(this, body);
+    if (saved !== null) {
+      const exists: boolean = Api.backendsCache.some((x: BackendInfo): boolean => x.id === saved.id);
+      if (exists) {
+        Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === saved.id ? saved : x);
+      } else {
+        Api.backendsCache = Api.backendsCache.concat([saved]);
+      }
+      LinkLog.record('ENGINE', 'upsert custom ' + saved.id);
+    }
+    return saved;
+  }
+
+  async deleteCustomBackend(id: string): Promise<boolean> {
+    const ok: boolean = await SessionApi.deleteCustomBackend(this, id);
+    if (ok && Api.backendsCache.length > 0) {
+      Api.backendsCache = Api.backendsCache.filter((x: BackendInfo): boolean => x.id !== id);
+    }
+    LinkLog.record('ENGINE', 'delete custom ' + id + ' ok=' + (ok ? '1' : '0'));
+    return ok;
+  }
+
+  async installBackendPlugin(id: string): Promise<BackendInfo | null> {
+    const updated: BackendInfo | null = await SessionApi.installBackendPlugin(this, id);
+    if (updated !== null && Api.backendsCache.length > 0) {
+      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    }
+    LinkLog.record('ENGINE', 'plugin install ' + id);
+    return updated;
+  }
+
+  async uninstallBackendPlugin(id: string): Promise<BackendInfo | null> {
+    const updated: BackendInfo | null = await SessionApi.uninstallBackendPlugin(this, id);
+    if (updated !== null && Api.backendsCache.length > 0) {
+      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    }
+    LinkLog.record('ENGINE', 'plugin uninstall ' + id);
+    return updated;
+  }
+
+  async configBackendPlugin(id: string, remoteApproval: boolean): Promise<BackendInfo | null> {
+    const updated: BackendInfo | null = await SessionApi.configBackendPlugin(this, id, remoteApproval);
+    if (updated !== null && Api.backendsCache.length > 0) {
+      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    }
+    LinkLog.record('ENGINE', 'plugin config ' + id + ' remoteApproval=' + (remoteApproval ? '1' : '0'));
     return updated;
   }
 
@@ -323,6 +412,10 @@ export class Api extends ApiTransport {
 
   async pin(id: string, pinned: boolean): Promise<boolean> {
     return await SessionApi.pin(this, id, pinned);
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    return await SessionApi.deleteSession(this, id);
   }
 
   async fork(id: string, atSeq: number = -1): Promise<string> {
@@ -519,5 +612,49 @@ export class Api extends ApiTransport {
 
   loopbackUrl(port: number, subPath: string = '/'): string {
     return HostFsApi.loopbackUrl(this, port, subPath);
+  }
+
+  async rdInfo(): Promise<RdInfoResp> {
+    return await RdApi.info(this);
+  }
+
+  async rdFrame(display: number, scale: number, q: number, hash: string = ''): Promise<RdFrameResp> {
+    return await RdApi.frame(this, display, scale, q, hash);
+  }
+
+  async rdInput(body: RdInputBody): Promise<boolean> {
+    return await RdApi.input(this, body);
+  }
+
+  async rdMouse(display: number, mop: string, x: number, y: number, delta: number = 0): Promise<boolean> {
+    return await RdApi.mouse(this, display, mop, x, y, delta);
+  }
+
+  async rdKeys(keys: string[]): Promise<boolean> {
+    return await RdApi.keys(this, keys);
+  }
+
+  async rdText(text: string, paste: boolean = false): Promise<boolean> {
+    return await RdApi.text(this, text, paste);
+  }
+
+  async rdClipboardGet(): Promise<RdClipResp> {
+    return await RdApi.clipboardGet(this);
+  }
+
+  async rdClipboardSet(text: string, paste: boolean = false): Promise<boolean> {
+    return await RdApi.clipboardSet(this, text, paste);
+  }
+
+  async rdWindows(): Promise<RdWindowsResp> {
+    return await RdApi.windows(this);
+  }
+
+  async rdFocusWindow(hwnd: string): Promise<boolean> {
+    return await RdApi.focusWindow(this, hwnd);
+  }
+
+  async rdStop(): Promise<void> {
+    await RdApi.stop(this);
   }
 }

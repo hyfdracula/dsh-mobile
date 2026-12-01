@@ -1,14 +1,18 @@
 /**
- * Codex 原生后端适配器（基于 `codex app-server` JSON-RPC over stdio）：
- * - 完整支持发现本机 Codex 会话（`thread/list`）、加载历史（`thread/read`）、新建（`thread/start`）、
- *   续聊（`thread/resume` + `turn/start`）、实时流式增量、工具/文件修改审批与中断（`turn/interrupt`）；
- * - 独立管理单常驻 `codex app-server` 子进程，带 15 分钟空闲自动回收与 Windows 进程树强杀。
+ * Codex 深度桥接后端适配器（WebSocket 守护连接池 + stdio 自动回退 + 原生 v2 会话全能力 + Hook 桥接）：
+ * - 优先拉起并连接池化复用 `codex --enable codex_hooks app-server --listen ws://127.0.0.1:0 --ws-auth capability-token`
+ *   （支持 `/healthz` 存活探测与断线瞬时重连，旧版 CLI 无缝回退 `stdio`）；
+ * - 原生打通 `thread/list`（含已归档列表）、`thread/read`、`thread/start`、`thread/resume`、`turn/start`、`turn/interrupt`、
+ *   `thread/name/set`（重命名）、`thread/archive` / `thread/unarchive`（归档/恢复）、`thread/delete`（删除）、
+ *   `thread/fork`（分支）与 `thread/compact/start`（上下文压缩）；
+ * - 联动 `~/.codex/hooks.json` 实时接收桌面端 Codex CLI 事件与可选手机远程工具审批。
  */
 import type { ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { BridgeBus, BridgeHookEvent } from '../bridge/bridge-bus.ts'
 import {
   buildContextUsage,
   createEmptyContextBuckets,
@@ -17,10 +21,19 @@ import {
 } from '../context-usage.ts'
 import type { ContextUsage, SessionStats } from '../projections.ts'
 import {
+  atomicWriteSync,
+  clearExternalSessionMeta,
+  dshHome,
+  getExternalSessionMeta,
+  patchExternalSessionMeta,
+} from '../state.ts'
+import {
   applyTaskToolCall,
   cloneTaskSteps,
   parseChecklistMarkdown,
   parseTaskStepArray,
+  settleTasksOnTurnEnd,
+  shouldResetTasksOnNewUserTurn,
   type TaskStep,
 } from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
@@ -60,10 +73,12 @@ export const CODEX_CAPABILITIES: BackendCapabilities = {
   reasoningEffort: true,
   planMode: false,
   goalMode: false,
-  compact: false,
-  fork: false,
-  archivePin: false,
+  compact: true,
+  fork: true,
+  archivePin: true,
   webConsole: false,
+  renameSession: true,
+  deleteSession: true,
 }
 
 interface PendingRpc {
@@ -205,6 +220,9 @@ function mapTurnsToMessages(
         curAssistant = null
         const txt = extractTextFromContent(item.content) || (typeof item.text === 'string' ? item.text : '')
         if (txt.trim() !== '') {
+          if (shouldResetTasksOnNewUserTurn(tasks)) {
+            tasks = []
+          }
           turnsCount += 1
           buckets.user += estimateTextTokens(txt)
           out.push({
@@ -321,7 +339,12 @@ export class CodexBackend implements AgentBackend {
   readonly capabilities = CODEX_CAPABILITIES
 
   private cli: ResolvedCli | null = null
+  private bridgeBus: BridgeBus | null = null
   private child: ChildProcess | null = null
+  private ws: WebSocket | null = null
+  private transportMode: 'none' | 'ws' | 'stdio' = 'none'
+  private wsEndpoint: { wsUrl: string; httpBase: string; token: string } | null = null
+  private connectPromise: Promise<void> | null = null
   private stdoutBuf = ''
   private nextId = 1
   private readonly pending = new Map<number, PendingRpc>()
@@ -333,6 +356,66 @@ export class CodexBackend implements AgentBackend {
   private readonly listeners = new Map<string, Set<(ev: BackendStreamEvent) => void>>()
   private modelsCache: { at: number; items: BackendModelOption[] } | null = null
   private notifyHook: ((ev: BackendNotifyEvent) => void) | null = null
+
+  attachBridgeBus(bus: BridgeBus | null): void {
+    this.bridgeBus = bus
+  }
+
+  handleBridgeHookEvent(ev: BridgeHookEvent): void {
+    if (!ev.rawId) return
+    const s = this.getOrCreateRuntime(ev.rawId)
+    s.updatedAt = Date.now()
+    if (ev.cwd) s.cwd = ev.cwd
+    if (ev.model) s.model = ev.model
+
+    if (ev.isStop) {
+      if (s.running && !s.activeTurnId) {
+        s.running = false
+        s.liveAssistant = null
+        this.emit(ev.rawId, { type: 'done', running: false })
+        this.emitNotify(ev.rawId, 'done', ev.error ? 'error' : 'completed')
+      }
+      return
+    }
+
+    const evLower = ev.event.toLowerCase()
+    if (evLower === 'pretooluse' && ev.toolName && !s.activeTurnId) {
+      s.running = true
+      this.emit(ev.rawId, {
+        type: 'tool',
+        toolId: ev.toolId,
+        toolName: ev.toolName,
+        toolInput: ev.toolInput,
+        toolStatus: 'running',
+        running: true,
+      })
+      return
+    }
+
+    if (evLower === 'posttooluse' && ev.toolName && !s.activeTurnId) {
+      s.running = true
+      this.emit(ev.rawId, {
+        type: 'tool',
+        toolId: ev.toolId,
+        toolName: ev.toolName,
+        toolStatus: ev.error ? 'error' : 'done',
+        running: true,
+      })
+      return
+    }
+
+    if (evLower !== 'sessionstart' && !s.activeTurnId) {
+      s.running = true
+      this.emit(ev.rawId, { type: 'status', running: true })
+    }
+  }
+
+  handleBridgeApprovalChanged(rawId: string, ask: BackendPendingAsk | null): void {
+    this.emit(rawId, { type: 'ask', asking: ask !== null, ask })
+    if (ask !== null) {
+      this.emitNotify(rawId, 'asking')
+    }
+  }
 
   setNotifyHook(fn: ((ev: BackendNotifyEvent) => void) | null): void {
     this.notifyHook = fn
@@ -449,14 +532,252 @@ export class CodexBackend implements AgentBackend {
     }
   }
 
-  private ensureProcess(): void {
-    if (this.child && !this.child.killed && this.child.exitCode === null) return
-    const cli = this.ensureCli()
-    if (!cli) throw new Error('本机未检测到 codex 命令')
+  private daemonStatePath(): string {
+    return join(dshHome(), 'codex-daemon.json')
+  }
+
+  private daemonTokenPath(): string {
+    return join(dshHome(), 'codex-ws-token.key')
+  }
+
+  private isTransportOpen(): boolean {
+    if (this.transportMode === 'ws') {
+      return this.ws !== null && this.ws.readyState === WebSocket.OPEN
+    }
+    if (this.transportMode === 'stdio') {
+      return this.child !== null && !this.child.killed && this.child.exitCode === null
+    }
+    return false
+  }
+
+  private ensureIdleReaper(): void {
+    if (this.idleTimer) return
+    this.idleTimer = setInterval(() => {
+      const anyRunning = Array.from(this.runtime.values()).some((s) => s.running)
+      if (!anyRunning && (this.child || this.ws) && Date.now() - this.lastActivity > IDLE_TTL_MS) {
+        this.stopProcess()
+      }
+    }, 60_000)
+    this.idleTimer.unref?.()
+  }
+
+  private onTransportDropped(reason: string): void {
+    this.failAllPending(reason)
+    this.ws = null
+    if (this.transportMode === 'stdio') {
+      this.child = null
+    }
+    this.transportMode = 'none'
+    this.initialized = false
+    this.initPromise = null
+    for (const s of this.runtime.values()) {
+      s.loaded = false
+      if (s.running) {
+        s.running = false
+        s.activeTurnId = ''
+        s.liveAssistant = null
+        this.emit(s.rawId, { type: 'done', running: false })
+        this.emitNotify(s.rawId, 'done', 'interrupted')
+      }
+      if (s.pendingAsk) {
+        s.pendingAsk = null
+        this.emit(s.rawId, { type: 'ask', asking: false, ask: null })
+      }
+    }
+  }
+
+  private async openWebSocketClient(wsUrl: string, token: string): Promise<WebSocket> {
+    const NodeWebSocket = WebSocket as unknown as new (
+      url: string,
+      opts?: { headers?: Record<string, string> },
+    ) => WebSocket
+    return await new Promise<WebSocket>((resolveWs, rejectWs) => {
+      const sock = new NodeWebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const timer = setTimeout(() => {
+        try {
+          sock.close()
+        } catch {
+          // ignore
+        }
+        rejectWs(new Error('codex ws connect timeout'))
+      }, 3000)
+
+      sock.addEventListener('open', () => {
+        clearTimeout(timer)
+        resolveWs(sock)
+      })
+      sock.addEventListener('error', () => {
+        clearTimeout(timer)
+        rejectWs(new Error('codex ws connect error'))
+      })
+    })
+  }
+
+  private bindWebSocketEvents(sock: WebSocket): void {
+    sock.addEventListener('message', (ev) => {
+      this.lastActivity = Date.now()
+      const text = typeof ev.data === 'string' ? ev.data : String(ev.data ?? '')
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (line) this.handleLine(line)
+      }
+    })
+    sock.addEventListener('close', () => {
+      if (this.ws === sock) {
+        this.onTransportDropped('codex ws closed')
+      }
+    })
+    sock.addEventListener('error', () => {
+      if (this.ws === sock) {
+        this.onTransportDropped('codex ws error')
+      }
+    })
+  }
+
+  private async tryAttachWarmWsDaemon(): Promise<boolean> {
+    const candidates: Array<{ wsUrl: string; httpBase: string; token: string }> = []
+    if (this.wsEndpoint) {
+      candidates.push(this.wsEndpoint)
+    }
+    const stateFile = this.daemonStatePath()
+    if (existsSync(stateFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>
+        const wsUrl = typeof parsed.wsUrl === 'string' ? parsed.wsUrl.trim() : ''
+        const httpBase = typeof parsed.httpBase === 'string' ? parsed.httpBase.trim() : ''
+        const token = typeof parsed.token === 'string' ? parsed.token.trim() : ''
+        if (/^ws:\/\/127\.0\.0\.1:\d+$/.test(wsUrl) && /^http:\/\/127\.0\.0\.1:\d+$/.test(httpBase) && token.length >= 16) {
+          candidates.push({ wsUrl, httpBase, token })
+        }
+      } catch {
+        // ignore stale state file
+      }
+    }
+
+    for (const cand of candidates) {
+      try {
+        const health = await fetch(`${cand.httpBase}/healthz`, { signal: AbortSignal.timeout(900) })
+        if (!health.ok) continue
+        const sock = await this.openWebSocketClient(cand.wsUrl, cand.token)
+        this.ws = sock
+        this.wsEndpoint = cand
+        this.transportMode = 'ws'
+        this.initialized = false
+        this.initPromise = null
+        this.lastActivity = Date.now()
+        this.bindWebSocketEvents(sock)
+        this.ensureIdleReaper()
+        return true
+      } catch {
+        // try next candidate
+      }
+    }
+    return false
+  }
+
+  private async trySpawnWsDaemon(cli: ResolvedCli): Promise<boolean> {
+    const token = randomBytes(24).toString('base64url')
+    const tokenFile = this.daemonTokenPath()
+    try {
+      atomicWriteSync(tokenFile, `${token}\n`, 0o600)
+    } catch {
+      return false
+    }
+
+    const child = spawnCli(
+      cli,
+      [
+        '--enable',
+        'codex_hooks',
+        'app-server',
+        '--listen',
+        'ws://127.0.0.1:0',
+        '--ws-auth',
+        'capability-token',
+        '--ws-token-file',
+        tokenFile,
+      ],
+      { cwd: homedir() },
+    )
+
+    const wsUrl = await new Promise<string | null>((resolveUrl) => {
+      let settled = false
+      let buf = ''
+      const finish = (url: string | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveUrl(url)
+      }
+      const onChunk = (chunk: Buffer): void => {
+        buf += chunk.toString('utf8')
+        const m = /ws:\/\/127\.0\.0\.1:(\d+)/i.exec(buf)
+        if (m) finish(`ws://127.0.0.1:${m[1]}`)
+      }
+      const timer = setTimeout(() => finish(null), 5000)
+      child.stdout?.on('data', onChunk)
+      child.stderr?.on('data', onChunk)
+      child.on('error', () => finish(null))
+      child.on('exit', () => finish(null))
+    })
+
+    if (!wsUrl) {
+      killProcessTree(child)
+      return false
+    }
+
+    const httpBase = wsUrl.replace(/^ws:/i, 'http:')
+    try {
+      const sock = await this.openWebSocketClient(wsUrl, token)
+      this.child = child
+      this.ws = sock
+      this.wsEndpoint = { wsUrl, httpBase, token }
+      this.transportMode = 'ws'
+      this.initialized = false
+      this.initPromise = null
+      this.lastActivity = Date.now()
+      this.bindWebSocketEvents(sock)
+      this.ensureIdleReaper()
+
+      child.on('exit', (code, signal) => {
+        if (this.child === child) {
+          this.child = null
+          this.wsEndpoint = null
+          try {
+            rmSync(this.daemonStatePath(), { force: true })
+          } catch {
+            // ignore
+          }
+          this.onTransportDropped(`codex ws daemon exited (code=${String(code)}, signal=${String(signal)})`)
+        }
+      })
+
+      try {
+        atomicWriteSync(
+          this.daemonStatePath(),
+          `${JSON.stringify({ wsUrl, httpBase, token, pid: child.pid ?? 0, updatedAt: Date.now() }, null, 2)}\n`,
+          0o600,
+        )
+      } catch {
+        // best effort
+      }
+      return true
+    } catch {
+      killProcessTree(child)
+      return false
+    }
+  }
+
+  private startStdioFallback(cli: ResolvedCli): void {
     this.stdoutBuf = ''
     this.initialized = false
-    const child = spawnCli(cli, ['app-server'], { cwd: homedir() })
+    this.initPromise = null
+    const child = spawnCli(cli, ['--enable', 'codex_hooks', 'app-server'], { cwd: homedir() })
     this.child = child
+    this.ws = null
+    this.transportMode = 'stdio'
     this.lastActivity = Date.now()
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -476,48 +797,67 @@ export class CodexBackend implements AgentBackend {
     })
 
     child.on('exit', (code, signal) => {
-      this.failAllPending(`codex app-server exited (code=${String(code)}, signal=${String(signal)})`)
-      this.child = null
-      this.initialized = false
-      this.initPromise = null
-      for (const s of this.runtime.values()) {
-        s.loaded = false
-        if (s.running) {
-          s.running = false
-          s.activeTurnId = ''
-          s.liveAssistant = null
-          this.emit(s.rawId, { type: 'done', running: false })
-          this.emitNotify(s.rawId, 'done', 'interrupted')
-        }
-        if (s.pendingAsk) {
-          s.pendingAsk = null
-          this.emit(s.rawId, { type: 'ask', asking: false, ask: null })
-        }
+      if (this.child === child) {
+        this.onTransportDropped(`codex app-server exited (code=${String(code)}, signal=${String(signal)})`)
       }
     })
 
     child.on('error', (err) => {
-      this.failAllPending(err.message)
-      this.child = null
-      this.initialized = false
-      this.initPromise = null
+      if (this.child === child) {
+        this.onTransportDropped(err.message)
+      }
     })
 
-    if (!this.idleTimer) {
-      this.idleTimer = setInterval(() => {
-        const anyRunning = Array.from(this.runtime.values()).some((s) => s.running)
-        if (!anyRunning && this.child && Date.now() - this.lastActivity > IDLE_TTL_MS) {
-          this.stopProcess()
-        }
-      }, 60_000)
-      this.idleTimer.unref?.()
+    this.ensureIdleReaper()
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.isTransportOpen()) return
+    if (this.connectPromise) {
+      await this.connectPromise
+      return
+    }
+    const cli = this.ensureCli()
+    if (!cli) throw new Error('本机未检测到 codex 命令')
+
+    const p = (async (): Promise<void> => {
+      if (await this.tryAttachWarmWsDaemon()) return
+      if (await this.trySpawnWsDaemon(cli)) return
+      this.startStdioFallback(cli)
+    })()
+
+    this.connectPromise = p
+    try {
+      await p
+    } finally {
+      if (this.connectPromise === p) {
+        this.connectPromise = null
+      }
     }
   }
 
   private stopProcess(): void {
     this.failAllPending('codex app-server stopped')
-    killProcessTree(this.child)
-    this.child = null
+    if (this.ws) {
+      const sock = this.ws
+      this.ws = null
+      try {
+        sock.close()
+      } catch {
+        // ignore
+      }
+    }
+    if (this.child) {
+      killProcessTree(this.child)
+      this.child = null
+      try {
+        rmSync(this.daemonStatePath(), { force: true })
+      } catch {
+        // ignore
+      }
+    }
+    this.wsEndpoint = null
+    this.transportMode = 'none'
     this.initialized = false
     this.initPromise = null
   }
@@ -531,20 +871,25 @@ export class CodexBackend implements AgentBackend {
   }
 
   private writeFrame(frame: Record<string, unknown>): void {
-    this.ensureProcess()
-    if (!this.child?.stdin || this.child.stdin.destroyed) {
-      throw new Error('codex app-server stdin 不可写')
-    }
     this.lastActivity = Date.now()
-    this.child.stdin.write(JSON.stringify(frame) + '\n')
+    if (this.transportMode === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(frame))
+      return
+    }
+    if (this.transportMode === 'stdio' && this.child?.stdin && !this.child.stdin.destroyed) {
+      this.child.stdin.write(JSON.stringify(frame) + '\n')
+      return
+    }
+    throw new Error('codex app-server 传输通道尚未就绪')
   }
 
   private async ensureInitialized(): Promise<void> {
-    if (this.initialized && this.child && this.child.exitCode === null) return
+    await this.ensureConnected()
+    if (this.initialized && this.isTransportOpen()) return
     if (this.initPromise) return this.initPromise
     this.initPromise = this.rawRequest(
       'initialize',
-      { clientInfo: { name: 'dsh-mobile', version: '3.0.0' } },
+      { clientInfo: { name: 'dsh-mobile', version: '3.2.13' } },
       15_000,
     )
       .then(() => {
@@ -558,7 +903,7 @@ export class CodexBackend implements AgentBackend {
   }
 
   private async rawRequest(method: string, params: Record<string, unknown>, timeoutMs = 25_000): Promise<unknown> {
-    this.ensureProcess()
+    await this.ensureConnected()
     const id = this.nextId++
     return await new Promise<unknown>((resolveReq, rejectReq) => {
       const timer = setTimeout(() => {
@@ -693,6 +1038,10 @@ export class CodexBackend implements AgentBackend {
 
     if (msg.method === 'turn/started') {
       const turn = params.turn as Record<string, unknown> | undefined
+      if (shouldResetTasksOnNewUserTurn(s.tasks)) {
+        s.tasks = []
+        this.emit(threadId, { type: 'tasks', tasks: [], running: true })
+      }
       s.running = true
       s.activeTurnId = typeof turn?.id === 'string' ? turn.id : (typeof params.turnId === 'string' ? params.turnId : '')
       s.liveAssistant = null
@@ -842,11 +1191,41 @@ export class CodexBackend implements AgentBackend {
       const turn = params.turn as Record<string, unknown> | undefined
       const errObj = turn?.error as Record<string, unknown> | undefined
       const hasErr = Boolean(errObj && typeof errObj.message === 'string' && errObj.message.trim() !== '')
+      if (!hasErr && s.tasks.length > 0) {
+        const settled = settleTasksOnTurnEnd(s.tasks, true)
+        s.tasks = settled
+        this.emit(threadId, { type: 'tasks', tasks: cloneTaskSteps(s.tasks), running: false })
+      }
       if (hasErr) {
         this.emit(threadId, { type: 'error', error: String(errObj!.message), running: false })
       }
       this.emit(threadId, { type: 'done', running: false })
       this.emitNotify(threadId, 'done', hasErr ? 'error' : 'completed')
+      return
+    }
+
+    if (msg.method === 'thread/name/updated') {
+      const name = typeof params.name === 'string' ? params.name.trim() : ''
+      if (name) {
+        s.title = name
+        patchExternalSessionMeta('codex', threadId, { title: name })
+      }
+      return
+    }
+
+    if (msg.method === 'thread/archived') {
+      patchExternalSessionMeta('codex', threadId, { archived: true })
+      return
+    }
+
+    if (msg.method === 'thread/unarchived') {
+      patchExternalSessionMeta('codex', threadId, { archived: false })
+      return
+    }
+
+    if (msg.method === 'thread/deleted') {
+      this.runtime.delete(threadId)
+      clearExternalSessionMeta('codex', threadId)
       return
     }
 
@@ -882,25 +1261,26 @@ export class CodexBackend implements AgentBackend {
     return { installed: true, version: version || 'installed', binaryPath: cli.displayPath }
   }
 
-  async listSessions(limit = 40): Promise<BackendSessionRow[]> {
-    const res = (await this.request('thread/list', { limit }, 15_000)) as Record<string, unknown> | null
-    const data = res && Array.isArray(res.data) ? res.data : []
+  private mapThreadListItems(data: unknown[], forcedArchived: boolean): BackendSessionRow[] {
     const rows: BackendSessionRow[] = []
     for (const item of data) {
       if (!item || typeof item !== 'object') continue
       const o = item as Record<string, unknown>
       const rawId = typeof o.id === 'string' ? o.id : ''
       if (!rawId) continue
+      const meta = getExternalSessionMeta('codex', rawId)
+      if (meta.deleted) continue
+
       const rt = this.getOrCreateRuntime(rawId)
       const nameStr = typeof o.name === 'string' && o.name.trim() !== '' ? o.name.trim() : ''
       const preview = typeof o.preview === 'string' ? o.preview.trim() : ''
-      const title = nameStr || preview.slice(0, 48) || 'Codex 会话'
+      const title = meta.title || nameStr || preview.slice(0, 48) || 'Codex 会话'
       const cwd = typeof o.cwd === 'string' && o.cwd.trim() !== '' ? o.cwd : homedir()
       const updatedAt = tsMs(o.updatedAt ?? o.createdAt)
       const model = typeof o.model === 'string' ? o.model : ''
       const provider = typeof o.modelProvider === 'string' ? o.modelProvider : 'codex'
       const stObj = o.status as Record<string, unknown> | undefined
-      const running = rt.running || stObj?.type === 'active'
+      const running = this.isRunning(rawId) || stObj?.type === 'active'
       rt.cwd = cwd
       rt.title = title
       if (model) rt.model = model
@@ -908,6 +1288,7 @@ export class CodexBackend implements AgentBackend {
         rt.updatedAt = updatedAt
       }
       const effectiveUpdatedAt = rt.updatedAt > 0 ? rt.updatedAt : Date.now()
+      const archived = meta.archived !== undefined ? meta.archived : forcedArchived
       rows.push({
         id: formatSessionId('codex', rawId),
         rawId,
@@ -916,13 +1297,45 @@ export class CodexBackend implements AgentBackend {
         cwd,
         updatedAt: effectiveUpdatedAt,
         running,
-        asking: rt.pendingAsk !== null,
+        asking: this.getAsk(rawId).pending !== null,
+        archived,
+        pinned: meta.pinned === true,
         preview: preview.slice(0, 120),
         model: model ? { provider, model, reasoningEffort: typeof o.reasoningEffort === 'string' ? o.reasoningEffort : '' } : null,
       })
     }
-    rows.sort((a, b) => b.updatedAt - a.updatedAt)
-    return rows.slice(0, limit)
+    return rows
+  }
+
+  async listSessions(limit = 40, opts?: { includeArchived?: boolean }): Promise<BackendSessionRow[]> {
+    const includeArchived = opts?.includeArchived === true
+    const res = (await this.request('thread/list', { limit, archived: false }, 15_000)) as Record<string, unknown> | null
+    const activeData = res && Array.isArray(res.data) ? res.data : []
+    const allMapped = this.mapThreadListItems(activeData, false)
+
+    if (includeArchived) {
+      try {
+        const archRes = (await this.request(
+          'thread/list',
+          { limit: Math.min(limit, 30), archived: true },
+          15_000,
+        )) as Record<string, unknown> | null
+        const archData = archRes && Array.isArray(archRes.data) ? archRes.data : []
+        const seen = new Set(allMapped.map((r) => r.rawId))
+        for (const r of this.mapThreadListItems(archData, true)) {
+          if (!seen.has(r.rawId)) allMapped.push(r)
+        }
+      } catch {
+        // ignore if archived filter unsupported
+      }
+    }
+
+    const activeRows = allMapped.filter((r) => !r.archived).sort((a, b) => b.updatedAt - a.updatedAt)
+    if (!includeArchived) {
+      return activeRows.slice(0, limit)
+    }
+    const archivedRows = allMapped.filter((r) => r.archived === true).sort((a, b) => b.updatedAt - a.updatedAt)
+    return [...activeRows.slice(0, limit), ...archivedRows.slice(0, Math.min(limit, 30))]
   }
 
   async getMessages(
@@ -1092,6 +1505,7 @@ export class CodexBackend implements AgentBackend {
   }
 
   async abort(rawId: string): Promise<boolean> {
+    this.bridgeBus?.cancelPendingApproval('codex', rawId)
     const rt = this.runtime.get(rawId)
     if (rt?.pendingAsk) {
       this.replyApproval(rt.pendingAsk.rpcId, 'cancel')
@@ -1115,6 +1529,89 @@ export class CodexBackend implements AgentBackend {
     return true
   }
 
+  async renameSession(rawId: string, title: string): Promise<boolean> {
+    const clean = title.trim()
+    if (!clean) return false
+    try {
+      await this.request('thread/name/set', { threadId: rawId, name: clean }, 10_000)
+    } catch {
+      // fallback to local metadata when older CLI lacks thread/name/set
+    }
+    patchExternalSessionMeta('codex', rawId, { title: clean })
+    const rt = this.runtime.get(rawId)
+    if (rt) rt.title = clean
+    return true
+  }
+
+  async archiveSession(rawId: string, archived: boolean): Promise<boolean> {
+    try {
+      await this.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: rawId }, 10_000)
+    } catch {
+      // fallback to local metadata
+    }
+    patchExternalSessionMeta('codex', rawId, { archived })
+    return true
+  }
+
+  async pinSession(rawId: string, pinned: boolean): Promise<boolean> {
+    patchExternalSessionMeta('codex', rawId, { pinned })
+    return true
+  }
+
+  async deleteSession(rawId: string): Promise<boolean> {
+    await this.abort(rawId).catch(() => false)
+    let rpcDeleted = false
+    try {
+      await this.request('thread/delete', { threadId: rawId }, 12_000)
+      rpcDeleted = true
+    } catch {
+      // fallback to local rollout file delete + tombstone
+      const rollout = findCodexRolloutFile(rawId)
+      if (rollout && existsSync(rollout)) {
+        try {
+          rmSync(rollout, { force: true })
+          rpcDeleted = true
+        } catch {
+          // keep tombstone below
+        }
+      }
+    }
+    this.runtime.delete(rawId)
+    clearExternalSessionMeta('codex', rawId)
+    if (!rpcDeleted) {
+      patchExternalSessionMeta('codex', rawId, { deleted: true })
+    }
+    return true
+  }
+
+  async forkSession(rawId: string): Promise<string> {
+    const res = (await this.request(
+      'thread/fork',
+      { threadId: rawId, excludeTurns: true },
+      15_000,
+    )) as Record<string, unknown> | null
+    const thread = (res?.thread && typeof res.thread === 'object' ? res.thread : res) as Record<string, unknown>
+    const childId = typeof thread?.id === 'string' ? thread.id.trim() : ''
+    if (!childId) return ''
+    const rt = this.getOrCreateRuntime(childId)
+    rt.cwd = typeof thread.cwd === 'string' && thread.cwd ? thread.cwd : (this.runtime.get(rawId)?.cwd ?? homedir())
+    rt.title = typeof thread.name === 'string' && thread.name
+      ? thread.name
+      : `${this.runtime.get(rawId)?.title || 'Codex 会话'} (分支)`
+    rt.updatedAt = Date.now()
+    rt.loaded = true
+    return formatSessionId('codex', childId)
+  }
+
+  async compactSession(rawId: string): Promise<boolean> {
+    try {
+      await this.request('thread/compact/start', { threadId: rawId }, 20_000)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   subscribe(rawId: string, listener: (ev: BackendStreamEvent) => void): () => void {
     let set = this.listeners.get(rawId)
     if (!set) {
@@ -1131,10 +1628,15 @@ export class CodexBackend implements AgentBackend {
   }
 
   getAsk(rawId: string): BackendAskState {
-    return { pending: this.runtime.get(rawId)?.pendingAsk?.ask ?? null }
+    const rpcAsk = this.runtime.get(rawId)?.pendingAsk?.ask ?? null
+    if (rpcAsk) return { pending: rpcAsk }
+    return { pending: this.bridgeBus?.getPendingApproval('codex', rawId) ?? null }
   }
 
   async answerAsk(rawId: string, askId: string, answers: Record<string, string>): Promise<boolean> {
+    if (this.bridgeBus?.answerPendingApproval('codex', rawId, askId, answers)) {
+      return true
+    }
     const rt = this.runtime.get(rawId)
     if (!rt?.pendingAsk) return false
     if (askId && rt.pendingAsk.ask.askId !== askId) return false
@@ -1184,7 +1686,8 @@ export class CodexBackend implements AgentBackend {
   }
 
   isRunning(rawId: string): boolean {
-    return this.runtime.get(rawId)?.running === true
+    if (this.runtime.get(rawId)?.running === true) return true
+    return this.bridgeBus?.isSessionRunningViaBridge('codex', rawId) === true
   }
 
   dispose(): void {

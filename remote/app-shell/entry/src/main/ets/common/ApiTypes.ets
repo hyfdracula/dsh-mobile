@@ -50,24 +50,63 @@ export interface BackendCapabilities {
   fork: boolean;
   archivePin: boolean;
   webConsole: boolean;
+  renameSession?: boolean;
+  deleteSession?: boolean;
+}
+
+/** 宿主配套增强桥接插件描述（如 Antigravity `agent-mobile-bridge`）。 */
+export interface CompanionPluginInfo {
+  id: string;
+  backendId: string;
+  name: string;
+  supported: boolean;
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  upToDate: boolean;
+  remoteApproval: boolean;
+  liveConnected: boolean;
+  installDir: string;
+  features: string[];
+}
+
+/** 预置一键添加的常见 ACP 智能体模板。 */
+export interface AcpAgentTemplate {
+  id: string;
+  label: string;
+  command: string;
+  args: string[];
+  autoApprove: boolean;
+  description: string;
 }
 
 /** 电脑端单个 Agent 后端状态描述（对应 GET /api/backends）。 */
 export interface BackendInfo {
   id: string;
   label: string;
+  kind?: string;
   installed: boolean;
   enabled: boolean;
   version: string;
   status: string;
   sessionCount: number;
   error?: string;
+  command?: string;
+  args?: string[];
+  autoApprove?: boolean;
+  companionPlugin?: CompanionPluginInfo | null;
   capabilities: BackendCapabilities;
 }
 
 export interface BackendsResp {
   ok?: boolean;
   backends?: BackendInfo[];
+  templates?: AcpAgentTemplate[];
+}
+
+export interface BackendsBundle {
+  backends: BackendInfo[];
+  templates: AcpAgentTemplate[];
 }
 
 export interface BackendToggleBody {
@@ -79,23 +118,92 @@ export interface BackendToggleResp {
   backend?: BackendInfo;
 }
 
+export interface CustomBackendBody {
+  id: string;
+  label: string;
+  command: string;
+  argsText: string;
+  autoApprove: boolean;
+  templateId?: string;
+}
+
+export interface CustomBackendResp {
+  ok?: boolean;
+  backend?: BackendInfo;
+}
+
+export interface CustomBackendDeleteResp {
+  ok?: boolean;
+  id?: string;
+}
+
+export interface PluginConfigBody {
+  remoteApproval?: boolean;
+  enabled?: boolean;
+}
+
+export interface PluginActionResp {
+  ok?: boolean;
+  plugin?: CompanionPluginInfo;
+  backend?: BackendInfo;
+}
+
+export interface DeleteSessionResp {
+  ok?: boolean;
+  sessionId?: string;
+}
+
+const dynamicBackendLabels: Map<string, string> = new Map<string, string>();
+
+export function registerBackendLabels(rows: BackendInfo[]): void {
+  for (let i = 0; i < rows.length; i++) {
+    const r: BackendInfo = rows[i];
+    if (r.id !== '' && r.label !== '') {
+      dynamicBackendLabels.set(r.id, r.label);
+    }
+  }
+}
+
+function isValidExternalPrefix(prefix: string): boolean {
+  if (prefix.length < 2 || prefix.length > 32) {
+    return false;
+  }
+  if (prefix === 'dsh' || prefix === 'http' || prefix === 'https' ||
+    prefix === 'file' || prefix === 'ws' || prefix === 'wss') {
+    return false;
+  }
+  const first: number = prefix.charCodeAt(0);
+  if (first < 97 || first > 122) {
+    return false;
+  }
+  for (let i = 1; i < prefix.length; i++) {
+    const ch: number = prefix.charCodeAt(i);
+    const okLower: boolean = ch >= 97 && ch <= 122;
+    const okDigit: boolean = ch >= 48 && ch <= 57;
+    const okSep: boolean = ch === 95 || ch === 45;
+    if (!okLower && !okDigit && !okSep) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function backendIdOfSession(id: string): string {
-  if (id.startsWith('codex:')) {
-    return 'codex';
-  }
-  if (id.startsWith('claude:')) {
-    return 'claude';
-  }
-  if (id.startsWith('opencode:')) {
-    return 'opencode';
-  }
-  if (id.startsWith('antigravity:')) {
-    return 'antigravity';
+  const cut: number = id.indexOf(':');
+  if (cut >= 2 && cut <= 32) {
+    const prefix: string = id.substring(0, cut);
+    if (isValidExternalPrefix(prefix)) {
+      return prefix;
+    }
   }
   return 'dsh';
 }
 
 export function backendLabelOf(id: string): string {
+  const cached: string | undefined = dynamicBackendLabels.get(id);
+  if (cached !== undefined && cached !== '') {
+    return cached;
+  }
   if (id === 'codex') {
     return 'Codex';
   }
@@ -108,7 +216,28 @@ export function backendLabelOf(id: string): string {
   if (id === 'antigravity') {
     return 'Antigravity';
   }
-  return 'DSH';
+  if (id === 'openclaw') {
+    return 'OpenClaw';
+  }
+  if (id === 'deveco') {
+    return 'DevEco Code';
+  }
+  if (id === 'gemini') {
+    return 'Gemini CLI';
+  }
+  if (id === 'qwen') {
+    return 'Qwen Code';
+  }
+  if (id === 'goose') {
+    return 'Goose';
+  }
+  if (id === 'kimi') {
+    return 'Kimi CLI';
+  }
+  if (id === 'dsh' || id === '') {
+    return 'DSH';
+  }
+  return id;
 }
 
 export function defaultBackendCapabilities(backend: string): BackendCapabilities {
@@ -128,25 +257,36 @@ export function defaultBackendCapabilities(backend: string): BackendCapabilities
       compact: true,
       fork: true,
       archivePin: true,
-      webConsole: true
+      webConsole: true,
+      renameSession: true,
+      deleteSession: false
     };
   }
+  const isBuiltinExt: boolean =
+    backend === 'codex' ||
+    backend === 'claude' ||
+    backend === 'opencode' ||
+    backend === 'antigravity' ||
+    backend === 'openclaw' ||
+    backend === 'deveco';
   return {
     listExistingSessions: true,
     historyReplay: true,
     streamDelta: true,
-    approval: backend === 'codex' || backend === 'opencode' || backend === 'antigravity',
+    approval: true,
     abort: true,
-    images: backend === 'codex' || backend === 'opencode' || backend === 'antigravity',
+    images: backend !== 'claude',
     files: false,
-    modelSwitch: backend === 'codex' || backend === 'claude' || backend === 'antigravity',
-    reasoningEffort: backend === 'codex',
+    modelSwitch: isBuiltinExt,
+    reasoningEffort: backend === 'codex' || backend === 'antigravity',
     planMode: false,
     goalMode: false,
-    compact: false,
-    fork: false,
-    archivePin: false,
-    webConsole: false
+    compact: backend === 'codex',
+    fork: backend === 'codex' || backend === 'opencode' || backend === 'deveco',
+    archivePin: isBuiltinExt,
+    webConsole: false,
+    renameSession: isBuiltinExt,
+    deleteSession: isBuiltinExt
   };
 }
 
@@ -330,10 +470,11 @@ export interface QueueTextBody {
   text: string;
 }
 
-/** 宿主队列里一条消息内的图片（只有元信息）。 */
+/** 宿主队列里一条消息内的图片（元信息与可选缩略图）。 */
 export interface QueueImage {
   mediaType: string;
   name?: string;
+  thumb?: string;
 }
 
 export interface QueuedItem {
@@ -456,6 +597,7 @@ export interface ApiInfo {
   plan?: boolean;
   commands?: boolean;
   webConsole?: boolean;
+  remoteDesktop?: boolean;
 }
 
 export interface SessionsResp {
@@ -594,6 +736,7 @@ export interface InfoResp {
   plan?: boolean;
   commands?: boolean;
   webConsole?: boolean;
+  remoteDesktop?: boolean;
 }
 
 export interface RawResult {
@@ -1082,4 +1225,82 @@ export interface AnswerModeBody {
 export interface AnswerModeResp {
   ok?: boolean;
   mode?: string;
+}
+
+export interface RdMonitor {
+  index: number;
+  label: string;
+  primary: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface RdInfoResp {
+  ok?: boolean;
+  enabled?: boolean;
+  code?: string;
+  error?: string;
+  platform?: string;
+  monitors?: RdMonitor[];
+  primary?: number;
+  w?: number;
+  h?: number;
+  secureDesktop?: boolean;
+}
+
+export interface RdFrameResp {
+  ok?: boolean;
+  unchanged?: boolean;
+  code?: string;
+  error?: string;
+  hash?: string;
+  display?: number;
+  w?: number;
+  h?: number;
+  fw?: number;
+  fh?: number;
+  scale?: number;
+  cx?: number;
+  cy?: number;
+  b64?: string;
+  ms?: number;
+}
+
+export interface RdInputBody {
+  mop?: string;
+  display?: number;
+  x?: number;
+  y?: number;
+  delta?: number;
+  keys?: string[];
+  text?: string;
+  paste?: boolean;
+}
+
+export interface RdClipResp {
+  ok?: boolean;
+  text?: string;
+  length?: number;
+  error?: string;
+}
+
+export interface RdWindowItem {
+  hwnd: string;
+  title: string;
+  process: string;
+  active: boolean;
+  minimized: boolean;
+}
+
+export interface RdWindowsResp {
+  ok?: boolean;
+  windows?: RdWindowItem[];
+  error?: string;
+}
+
+export interface RdOkResp {
+  ok?: boolean;
+  error?: string;
 }

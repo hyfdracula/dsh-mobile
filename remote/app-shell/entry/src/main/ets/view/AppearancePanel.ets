@@ -55,6 +55,7 @@ export struct AppearancePanel {
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('flowGlowOn') flowGlowOn: boolean = true;
   @State private iconBusy: boolean = false;
   @State private entered: boolean = true;
   private enterTimer: number = -1;
@@ -80,7 +81,7 @@ export struct AppearancePanel {
   }
 
   aboutToAppear(): void {
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
@@ -123,6 +124,20 @@ export struct AppearancePanel {
     } catch (_e) {
     }
     Toast.ok(norm === MOTION_VIVID ? '已切换为灵动空间动效' : '已切换为经典动效');
+  }
+
+  private async applyFlowGlow(v: boolean): Promise<void> {
+    if (this.flowGlowOn === v) {
+      return;
+    }
+    AppStorage.setOrCreate('flowGlowOn', v);
+    try {
+      const p = await preferences.getPreferences(AppCtx.ability(), PREF_STORE);
+      await p.put('flowGlowOn', v ? '1' : '0');
+      await p.flush();
+    } catch (_e) {
+    }
+    Toast.ok(v ? '已开启输入框思考流光' : '已关闭输入框思考流光');
   }
 
   private async applyIcon(target: string): Promise<void> {
@@ -401,6 +416,65 @@ export struct AppearancePanel {
         })
         .animation(this.entered
           ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('card:motion', 204), this.motionMode)
+          : null)
+
+        // 2.5 思考流光独立开关
+        Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.paintbrush_pointed_circle_fill'),
+            tone: 'cyan',
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('card:glow', 268)
+          })
+          .margin({ right: 12 })
+
+          Column() {
+            this.labelWithHint(
+              '思考流光',
+              'AI 正在思考或执行工具时，底部输入框呈现 25 组合清新流光与旋转棱彩边界；关闭后仅保留简洁静态输入框。'
+            )
+            Text(this.flowGlowOn ? '当前：已开启（25 组合清新流体光效）' : '当前：已关闭（简洁无流光）')
+              .fontSize(Tokens.fsCaption)
+              .fontColor(Tokens.dim2)
+              .margin({ top: 3 })
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.flowGlowOn })
+            .selectedColor(Tokens.accent)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onChange((v: boolean) => {
+              if (v !== this.flowGlowOn) {
+                Haptics.toggle(v);
+                void this.applyFlowGlow(v);
+              }
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(Mat.cardBg(this.hdsOn))
+        .border(Mat.cardBorder(this.hdsOn))
+        .shadow(Mat.rowShadow(this.hdsOn))
+        .borderRadius(Tokens.rRow)
+        .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('card:glow', area);
+        })
+        .animation(null)
+        .opacity(this.entered ? 1 : 0)
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('card:glow', 268), this.motionMode)
+          : null)
+        .scale({
+          x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+          y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+          centerX: '50%',
+          centerY: '50%'
+        })
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('card:glow', 268), this.motionMode)
           : null)
 
         // 3. 应用图标（语义整体单卡）

@@ -40,7 +40,7 @@ export struct AgentPanel {
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
@@ -84,7 +84,7 @@ export struct AgentPanel {
 
   private enginesSummary(): string {
     if (this.cachedList.length === 0) {
-      return '管理 DSH / Codex / Claude / OpenCode / Antigravity';
+      return '管理内置多引擎、增强插件与自定义 ACP 智能体';
     }
     const enabledNames: string[] = [];
     for (let i = 0; i < this.cachedList.length; i++) {
@@ -181,7 +181,7 @@ export struct AgentPanel {
           .letterSpacing(1.4)
         HintLabel({
           title: '',
-          tipText: '点开二级菜单即可查看并启停电脑端安装的 DSH、Codex、Claude Code、OpenCode、Antigravity 等智能体引擎。'
+          tipText: '点开二级菜单即可查看并启停电脑端安装的 DSH、Codex、Claude Code、OpenCode、Antigravity、OpenClaw、DevEco Code 等智能体引擎。'
         })
         .margin({ left: 6 })
       }
@@ -333,7 +333,7 @@ export struct AgentPanel {
             this.onOpenPresets();
           })
         this.entryCard('插件管理', '查看、启停与配置电脑端已安装扩展插件', 'c:plugins', 338,
-          $r('sys.symbol.square_grid_2x2'), 'amber', () => {
+          $r('sys.symbol.puzzle_fill'), 'amber', () => {
             this.onOpenExtras('plugins');
           })
         this.entryCard('自动化任务', '管理电脑端定时任务与后台计划', 'c:sched', 412,

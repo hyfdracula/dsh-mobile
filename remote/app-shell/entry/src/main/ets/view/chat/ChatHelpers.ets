@@ -18,7 +18,13 @@ import {
 import { buildSessionMarkdown } from '../../common/ExportMd';
 import { FilePart, pickFiles, readFile } from '../../common/Files';
 import { fromUris, ImagePart } from '../../common/Images';
-import { Outbox, SeenImage as OutboxSeenImage, StashImage, StashItem } from '../../common/Outbox';
+import {
+  normalizeOutboxCompareText,
+  Outbox,
+  SeenImage as OutboxSeenImage,
+  StashImage,
+  StashItem
+} from '../../common/Outbox';
 import { Saver } from '../../common/Saver';
 import { Toast } from '../../common/Toast';
 import { PendRow } from '../PendingBoard';
@@ -185,8 +191,8 @@ export function clampKeyboardByContainer(
   return rawKb;
 }
 
-/** 按 seq 增量合并或原地更新消息，保证流式推送与软刷新不重排旧项、不漏掉原地增长。 */
-export function mergeMessageList(base: Message[], incoming: Message[]): Message[] {
+/** 按 seq 增量合并或原地更新消息，保证流式推送与软刷新不重排旧项、不漏掉原地增长、且运行态不回退已有正文。 */
+export function mergeMessageList(base: Message[], incoming: Message[], isRunning: boolean = false): Message[] {
   if (incoming.length === 0) return base;
   if (base.length === 0) return incoming.slice();
   const out: Message[] = base.slice();
@@ -195,6 +201,11 @@ export function mergeMessageList(base: Message[], incoming: Message[]): Message[
     let replaced: boolean = false;
     for (let j = out.length - 1; j >= 0; j--) {
       if (out[j].seq === n.seq) {
+        const cur: Message = out[j];
+        if (isRunning && cur.role === n.role && cur.text.length > 0 && n.text.length === 0) {
+          replaced = true;
+          break;
+        }
         out[j] = n;
         replaced = true;
         break;
@@ -257,8 +268,12 @@ export function buildMsgForEachKey(m: Message): string {
     String(thinkLen) + '_' + thinkTail + '_' + String(toolLen) + '_' + toolSig + '_' + turnSig + '_' + String(imgLen);
 }
 
-/** 构造待发送板行列表（本地待发文件 + 宿主排队消息）。 */
-export function buildPendRows(pendFiles: FilePart[], queueItems: QueuedItem[]): PendRow[] {
+/** 构造待发送板行列表（本地待发文件 + 宿主排队消息，保留完整图片缩略图与张数统计）。 */
+export function buildPendRows(
+  pendFiles: FilePart[],
+  queueItems: QueuedItem[],
+  localThumbMap?: Map<string, string[]>
+): PendRow[] {
   const out: PendRow[] = [];
   for (let i = 0; i < pendFiles.length; i++) {
     const it: FilePart = pendFiles[i];
@@ -269,24 +284,52 @@ export function buildPendRows(pendFiles: FilePart[], queueItems: QueuedItem[]): 
       id: '',
       title: it.name,
       sub: '随下一条消息一起发出',
-      thumb: ''
+      thumb: '',
+      thumbs: [],
+      imageCount: 0
     });
   }
   for (let i = 0; i < queueItems.length; i++) {
     const q: QueuedItem = queueItems[i];
-    const hasImg: boolean = q.images !== undefined && q.images.length > 0;
-    let title: string = q.text;
+    const imgs = q.images !== undefined ? q.images : [];
+    const imgCount: number = imgs.length;
+    const thumbs: string[] = [];
+    for (let k = 0; k < imgs.length && thumbs.length < 4; k++) {
+      const th: string | undefined = imgs[k].thumb;
+      if (th !== undefined && th !== '') {
+        thumbs.push(th);
+      }
+    }
+    if (thumbs.length === 0 && localThumbMap !== undefined) {
+      const byId: string[] | undefined = localThumbMap.get(q.id);
+      if (byId !== undefined && byId.length > 0) {
+        for (let k = 0; k < byId.length && thumbs.length < 4; k++) {
+          thumbs.push(byId[k]);
+        }
+      } else {
+        const sigKey: string = 'sig:' + q.text.trim() + '|' + String(imgCount);
+        const bySig: string[] | undefined = localThumbMap.get(sigKey);
+        if (bySig !== undefined && bySig.length > 0) {
+          for (let k = 0; k < bySig.length && thumbs.length < 4; k++) {
+            thumbs.push(bySig[k]);
+          }
+        }
+      }
+    }
+    let title: string = q.text.trim();
     if (title === '') {
-      title = hasImg ? ('图片 ' + String(q.images === undefined ? 0 : q.images.length) + ' 张') : '待发送';
+      title = imgCount > 0 ? ('图片消息 · 共 ' + String(imgCount) + ' 张') : '待发送';
     }
     out.push({
-      key: 'q' + q.id,
+      key: 'q' + q.id + '_' + String(imgCount) + '_' + String(thumbs.length),
       kind: 'queue',
       idx: i,
       id: q.id,
       title: title,
       sub: '',
-      thumb: ''
+      thumb: thumbs.length > 0 ? thumbs[0] : '',
+      thumbs: thumbs,
+      imageCount: imgCount
     });
   }
   return out;
@@ -359,6 +402,69 @@ export async function replayOutboxItems(
   }
 }
 
+/** 提取外部引擎用户气泡中 `[已附带 N 张图片]` 的图片计数（用于无 ImageRef 数组时的 Outbox 核销）。 */
+function parseAttachedImageBadgeCount(rawText: string): number {
+  const m: RegExpMatchArray | null = rawText.match(/\[已附带\s+(\d+)\s+张图片\]/);
+  if (m === null || m.length < 2) {
+    return 0;
+  }
+  const n: number = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 核验刚触发发送异常的消息是否实际已成功落盘到服务端消息流或待发队列：
+ * 用于消除弱网回包丢包 / 隧道瞬断时的“已发出却误报发送失败”假警报。
+ */
+export function hasDeliveredMessageInSnapshot(
+  r: MessagesResult,
+  sentText: string,
+  sentImgCount: number,
+  prevLastSeq: number,
+  sentAt: number
+): boolean {
+  const targetNorm: string = normalizeOutboxCompareText(sentText);
+  // 1. 先查服务端待发队列
+  const q: QueuedItem[] = r.queue === undefined ? [] : r.queue;
+  for (let i = 0; i < q.length; i++) {
+    const item: QueuedItem = q[i];
+    const qNorm: string = normalizeOutboxCompareText(item.text);
+    const qImgs: number = item.images !== undefined ? item.images.length : 0;
+    if (targetNorm !== '') {
+      if (qNorm === targetNorm || (targetNorm.length >= 2 && qNorm.startsWith(targetNorm))) {
+        return true;
+      }
+    } else if (sentImgCount > 0 && qImgs >= sentImgCount && item.at >= sentAt - 15000) {
+      return true;
+    }
+  }
+  // 2. 再查最新新增的用户气泡（seq 严格大于发前最大 seq，或时间窗命中）
+  const msgs: Message[] = r.messages;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m: Message = msgs[i];
+    if (m.role !== 'user') {
+      continue;
+    }
+    const isFresh: boolean = m.seq > prevLastSeq || (m.time > 0 && m.time >= sentAt - 15000);
+    if (!isFresh) {
+      break;
+    }
+    const raw: string = m.text === undefined ? '' : m.text;
+    const mNorm: string = normalizeOutboxCompareText(raw);
+    if (targetNorm !== '') {
+      if (mNorm === targetNorm || (targetNorm.length >= 2 && mNorm.startsWith(targetNorm))) {
+        return true;
+      }
+    } else if (sentImgCount > 0) {
+      const imgCount: number = (m.images !== undefined ? m.images.length : 0) + parseAttachedImageBadgeCount(raw);
+      if (imgCount >= sentImgCount) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Outbox 本地影子与服务端真实消息/队列对账，返回仍需兜底重发的项。 */
 export function reconcileOutboxItems(sessionId: string, r: MessagesResult): StashItem[] {
   try {
@@ -368,9 +474,13 @@ export function reconcileOutboxItems(sessionId: string, r: MessagesResult): Stas
     for (let i = 0; i < r.messages.length; i++) {
       const m: Message = r.messages[i];
       if (m.role === 'user') {
-        seen.push((m.text === undefined ? '' : m.text).trim());
-        if (m.images !== undefined && m.images.length > 0) {
-          seenImgs.push({ at: m.time, count: m.images.length });
+        const raw: string = (m.text === undefined ? '' : m.text).trim();
+        seen.push(raw);
+        const refCount: number = m.images !== undefined ? m.images.length : 0;
+        const badgeCount: number = parseAttachedImageBadgeCount(raw);
+        const totalImgs: number = refCount > badgeCount ? refCount : badgeCount;
+        if (totalImgs > 0) {
+          seenImgs.push({ at: m.time, count: totalImgs });
         }
       }
     }

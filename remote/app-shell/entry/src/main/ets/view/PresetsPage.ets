@@ -1,13 +1,13 @@
 import { HdsNavDestination, HdsNavigationTitleBarOptions } from '@kit.UIDesignKit';
 import { Api, PermRow, PresetRow } from '../common/Api';
-import { PageHeader, TopFade, buildTransparentHdsTitle } from '../common/Chrome';
+import { PageHeader, buildTransparentHdsTitle } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
 import { Motion } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
 import { ChatParam } from '../common/Types';
-import { EmptyState } from '../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState } from '../common/Widgets';
 
 /**
  * Agent 预设与权限策略页：
@@ -175,29 +175,102 @@ export struct PresetsPage {
     }
   }
 
+  private currentPresetName(): string {
+    for (let i = 0; i < this.presets.length; i++) {
+      if (this.presets[i].id === this.currentPreset) {
+        return this.presets[i].name;
+      }
+    }
+    return this.currentPreset !== '' ? this.currentPreset : '默认';
+  }
+
+  private currentPermName(): string {
+    for (let i = 0; i < this.permPresets.length; i++) {
+      if (this.permPresets[i].value === this.currentPerm) {
+        return this.permPresets[i].name;
+      }
+    }
+    return this.currentPerm !== '' ? this.currentPerm : '默认';
+  }
+
+  @Builder
+  scopeOverviewCard() {
+    Row({ space: 12 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph($r('sys.symbol.slider_vertical_3'))
+          .fontSize(20)
+          .fontColor([Tokens.accent])
+      }
+      .width(42)
+      .height(42)
+      .borderRadius(Tokens.rMd)
+      .backgroundColor(Tokens.accentSoft)
+
+      Column({ space: 4 }) {
+        Text(this.isGlobalScope() ? '全局默认策略' : (this.param.title !== '' ? this.param.title : '当前会话策略'))
+          .fontSize(Tokens.fsBodyLg)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Tokens.fg)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 6 }) {
+          Text('预设: ' + this.currentPresetName())
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accent)
+            .backgroundColor(Tokens.accentSoft)
+            .borderRadius(Tokens.rPill)
+            .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('权限: ' + this.currentPermName())
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accent)
+            .backgroundColor(Tokens.accentSoft)
+            .borderRadius(Tokens.rPill)
+            .padding({ left: 8, right: 8, top: 2.5, bottom: 2.5 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .padding(14)
+    .margin({ bottom: 14 })
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(Mat.cardBg(this.hdsOn))
+    .border(Mat.cardBorder(this.hdsOn))
+    .shadow(Mat.cardShadow(this.hdsOn))
+    .borderRadius(Tokens.rCard)
+  }
+
   @Builder
   radioDot(active: boolean) {
     Stack({ alignContent: Alignment.Center }) {
       if (active) {
         Circle()
-          .width(20)
-          .height(20)
-          .fill(Tokens.ok)
+          .width(21)
+          .height(21)
+          .fill(Tokens.accent)
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(12)
           .fontWeight(FontWeight.Bold)
-          .fontColor([Tokens.accentInk])
+          .fontColor(['#FFFFFF'])
       } else {
         Circle()
-          .width(20)
-          .height(20)
+          .width(21)
+          .height(21)
           .fill(Color.Transparent)
           .stroke(Tokens.line)
           .strokeWidth(1.5)
       }
     }
-    .width(20)
-    .height(20)
+    .width(21)
+    .height(21)
     .margin({ right: 12 })
   }
 
@@ -300,12 +373,12 @@ export struct PresetsPage {
       }
     }
     .width('100%')
-    .padding(14)
+    .padding({ left: 15, right: 15, top: 14, bottom: 14 })
     .borderRadius(Tokens.rRow)
     .backgroundColor(p.id === this.currentPreset ? Tokens.accentSoft : Mat.cardBg(this.hdsOn))
     .border(this.isBroken(p)
       ? { width: 1, color: Tokens.err }
-      : (p.id === this.currentPreset ? { width: 1.5, color: Tokens.accent } : Mat.cardBorder(this.hdsOn)))
+      : (p.id === this.currentPreset ? { width: 1, color: Tokens.accent } : Mat.cardBorder(this.hdsOn)))
     .shadow(Mat.rowShadow(this.hdsOn))
     .margin({ bottom: 9 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -341,18 +414,18 @@ export struct PresetsPage {
         Text('当前')
           .fontSize(Tokens.fsCaption)
           .fontWeight(FontWeight.Medium)
-          .fontColor(Tokens.accentInk)
-          .backgroundColor(Tokens.accentStrong)
+          .fontColor('#FFFFFF')
+          .backgroundColor(Tokens.accent)
           .borderRadius(Tokens.rPill)
           .padding({ left: 9, right: 9, top: 3, bottom: 3 })
           .margin({ left: 8 })
       }
     }
     .width('100%')
-    .padding(14)
+    .padding({ left: 15, right: 15, top: 14, bottom: 14 })
     .borderRadius(Tokens.rRow)
     .backgroundColor(p.value === this.currentPerm ? Tokens.accentSoft : Mat.cardBg(this.hdsOn))
-    .border(p.value === this.currentPerm ? { width: 1.5, color: Tokens.accent } : Mat.cardBorder(this.hdsOn))
+    .border(p.value === this.currentPerm ? { width: 1, color: Tokens.accent } : Mat.cardBorder(this.hdsOn))
     .shadow(Mat.rowShadow(this.hdsOn))
     .margin({ bottom: 9 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
@@ -372,8 +445,9 @@ export struct PresetsPage {
         padTop: true,
         immersive: true,
         subPageDepth: 2,
-        rightKind: 'label',
-        rightLabel: '刷新',
+        rightKind: 'glyph',
+        rightGlyph: '\u21bb',
+        rightBusy: this.loading,
         onBack: () => {
           this.stack.pop();
         },
@@ -394,10 +468,25 @@ export struct PresetsPage {
   build() {
     HdsNavDestination() {
       Stack({ alignContent: Alignment.Top }) {
-        Scroll() {
-          Column() {
+        if (this.loading && this.presets.length === 0 && this.permPresets.length === 0) {
+          PageLoadingState({
+            label: '正在读取预设与权限…',
+            fillHeight: true
+          })
+        } else {
+          Scroll() {
             Column() {
-              if (this.err !== '') {
+              Column() {
+                if (this.loading) {
+                  Row() {
+                    InlineLoadingPill({ label: '正在刷新预设与权限…' })
+                  }
+                  .width('100%')
+                  .justifyContent(FlexAlign.Center)
+                  .margin({ bottom: 10 })
+                }
+
+                if (this.err !== '') {
                 Row() {
                   Text(this.err)
                     .fontSize(Tokens.fsFoot)
@@ -432,47 +521,42 @@ export struct PresetsPage {
                   SymbolGlyph($r('sys.symbol.checkmark'))
                     .fontSize(13)
                     .fontWeight(FontWeight.Bold)
-                    .fontColor([Tokens.ok])
+                    .fontColor([Tokens.accent])
                   Text(this.note)
                     .fontSize(Tokens.fsFoot)
-                    .fontColor(Tokens.ok)
+                    .fontColor(Tokens.accent)
                     .lineHeight(18)
                     .layoutWeight(1)
                 }
                 .width('100%')
                 .padding({ left: 12, right: 12, top: 10, bottom: 10 })
                 .margin({ bottom: 12 })
-                .backgroundColor(Tokens.doneBg)
+                .backgroundColor(Tokens.accentSoft)
                 .borderRadius(Tokens.rMd)
                 .alignItems(VerticalAlign.Center)
                 .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
               }
 
-              if (this.loading) {
-                Column() {
-                  LoadingProgress()
-                    .width(28)
-                    .height(28)
-                    .color(Tokens.accent)
-                  Text('正在读取预设与权限…')
-                    .fontSize(Tokens.fsBody)
+                this.scopeOverviewCard()
+
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.slider_vertical_3'))
+                    .fontSize(13)
+                    .fontColor([Tokens.accent])
+                  Text('Agent 预设')
+                    .fontSize(Tokens.fsCaption)
+                    .fontWeight(FontWeight.Medium)
                     .fontColor(Tokens.dim2)
-                    .margin({ top: 10 })
+                    .letterSpacing(1.2)
                 }
                 .width('100%')
-                .padding({ top: 72, bottom: 48 })
-                .alignItems(HorizontalAlign.Center)
-              } else {
-                Text('Agent 预设')
-                  .fontSize(Tokens.fsCaption)
-                  .fontColor(Tokens.dim2)
-                  .letterSpacing(1.4)
-                  .width('100%')
-                  .margin({ left: 6, top: 4, bottom: 8 })
+                .alignItems(VerticalAlign.Center)
+                .margin({ left: 6, top: 4, bottom: 8 })
 
                 if (this.presets.length === 0) {
                   EmptyState({
-                    icon: $r('app.media.ic_gear'),
+                    useSymbol: true,
+                    symbol: $r('sys.symbol.slider_vertical_3'),
                     title: '暂无可用 Agent 预设',
                     hint: '当前电脑端宿主未提供预设目录',
                     action: '重新加载',
@@ -486,16 +570,24 @@ export struct PresetsPage {
                   }, (p: PresetRow) => 'p-' + p.id + '-' + (p.id === this.currentPreset ? '1' : '0') + '-' + p.broken)
                 }
 
-                Text('权限策略')
-                  .fontSize(Tokens.fsCaption)
-                  .fontColor(Tokens.dim2)
-                  .letterSpacing(1.4)
-                  .width('100%')
-                  .margin({ left: 6, top: 18, bottom: 8 })
+                Row({ space: 6 }) {
+                  SymbolGlyph($r('sys.symbol.lock_shield_fill'))
+                    .fontSize(13)
+                    .fontColor([Tokens.accent])
+                  Text('权限策略')
+                    .fontSize(Tokens.fsCaption)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Tokens.dim2)
+                    .letterSpacing(1.2)
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+                .margin({ left: 6, top: 18, bottom: 8 })
 
                 if (this.permPresets.length === 0) {
                   EmptyState({
-                    icon: $r('app.media.ic_pc'),
+                    useSymbol: true,
+                    symbol: $r('sys.symbol.lock_shield_fill'),
                     title: '暂无可用权限策略',
                     hint: '当前电脑端宿主未提供权限目录',
                     action: '重新加载',
@@ -509,27 +601,25 @@ export struct PresetsPage {
                   }, (p: PermRow) => 'q-' + p.value + '-' + (p.value === this.currentPerm ? '1' : '0'))
                 }
               }
+              .width('100%')
+              .constraintSize({ maxWidth: 520 })
+              .alignItems(HorizontalAlign.Start)
             }
             .width('100%')
-            .constraintSize({ maxWidth: 520 })
-            .alignItems(HorizontalAlign.Start)
+            .padding({
+              left: 16,
+              right: 16,
+              top: this.topInset + 64,
+              bottom: this.bottomInset + 40
+            })
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
-          .padding({
-            left: 16,
-            right: 16,
-            top: this.topInset + 64,
-            bottom: this.bottomInset + 40
-          })
-          .alignItems(HorizontalAlign.Center)
+          .height('100%')
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring)
+          .align(Alignment.Top)
         }
-        .width('100%')
-        .height('100%')
-        .scrollBar(BarState.Off)
-        .edgeEffect(EdgeEffect.Spring)
-        .align(Alignment.Top)
-
-        TopFade({ fadeHeight: this.topInset + 68 })
       }
       .width('100%')
       .height('100%')

@@ -73,29 +73,45 @@ export struct RowSwitch {
 }
 
 /**
- * 统一空态：图标 + 一句标题 + 可选说明 + 可选动作。
+ * 统一空态：图标（支持原生 SymbolGlyph 圆形徽章或兼容矢量图）+ 标题 + 可选说明 + 可选动作。
  */
 @Component
 export struct EmptyState {
   icon: Resource = $r('app.media.ic_chat');
+  symbol: Resource = $r('sys.symbol.info_circle');
+  @Prop useSymbol: boolean = false;
   title: string = '';
   hint: string = '';
   action: string = '';
   onAction: () => void = () => {};
+  @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
 
   build() {
     Column() {
-      Image(this.icon)
-        .width(44)
-        .height(44)
-        .fillColor(Tokens.dim2)
-        .objectFit(ImageFit.Contain)
+      if (this.useSymbol) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph(this.symbol)
+            .fontSize(26)
+            .fontColor([Tokens.accent])
+        }
+        .width(56)
+        .height(56)
+        .borderRadius(Tokens.rPill)
+        .backgroundColor(Mat.subCardBg(this.hdsOn))
+        .border(Mat.subCardBorder(this.hdsOn))
+      } else {
+        Image(this.icon)
+          .width(44)
+          .height(44)
+          .fillColor(Tokens.dim2)
+          .objectFit(ImageFit.Contain)
+      }
       Text(this.title)
         .fontSize(Tokens.fsBodyLg)
         .fontWeight(FontWeight.Medium)
         .fontColor(Tokens.fg)
-        .margin({ top: 12 })
+        .margin({ top: 14 })
         .textAlign(TextAlign.Center)
       if (this.hint !== '') {
         Text(this.hint)
@@ -123,6 +139,70 @@ export struct EmptyState {
     .width('100%')
     .padding({ left: 24, right: 24, top: 72, bottom: 40 })
     .alignItems(HorizontalAlign.Center)
+  }
+}
+
+/**
+ * 全站设置与控制台统一页面级加载态：
+ * 32vp 品牌蓝无底色原生 LoadingProgress + 统一样式文案，消除各子页大小、对齐与底色不一的问题。
+ */
+@Component
+export struct PageLoadingState {
+  @Prop label: string = '正在加载…';
+  @Prop fillHeight: boolean = true;
+  @StorageLink('themeDark') themeDark: boolean = true;
+
+  build() {
+    Column({ space: 12 }) {
+      LoadingProgress()
+        .width(32)
+        .height(32)
+        .color(Tokens.accent)
+
+      Text(this.label)
+        .fontSize(Tokens.fsFoot)
+        .fontColor(Tokens.dim2)
+        .textAlign(TextAlign.Center)
+    }
+    .width('100%')
+    .height(this.fillHeight ? '100%' : 'auto')
+    .padding(this.fillHeight ? { left: 24, right: 24 } : { left: 24, right: 24, top: 88, bottom: 56 })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
+  }
+}
+
+/**
+ * 全站统一紧凑加载胶囊：用于已有数据时的后台刷新提示与网页控制台顶部加载浮条。
+ */
+@Component
+export struct InlineLoadingPill {
+  @Prop label: string = '正在刷新…';
+  @Prop floating: boolean = false;
+  @StorageLink('hdsOn') hdsOn: boolean = true;
+  @StorageLink('themeDark') themeDark: boolean = true;
+
+  build() {
+    Row({ space: 7 }) {
+      LoadingProgress()
+        .width(15)
+        .height(15)
+        .color(Tokens.accent)
+      Text(this.label)
+        .fontSize(Tokens.fsCaption)
+        .fontColor(Tokens.dim)
+    }
+    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+    .borderRadius(Tokens.rPill)
+    .backgroundColor(this.floating
+      ? (this.hdsOn ? Color.Transparent : Tokens.popBg)
+      : Mat.subCardBg(this.hdsOn))
+    .backgroundEffect(this.floating ? Mat.glassEffect(this.hdsOn, false) : undefined)
+    .border(this.floating ? Mat.glassRimBorder(this.hdsOn) : Mat.subCardBorder(this.hdsOn))
+    .shadow(this.floating ? Mat.glassFloatShadow(this.hdsOn) : { radius: 0, color: Color.Transparent })
+    .alignItems(VerticalAlign.Center)
+    .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
   }
 }
 
@@ -305,7 +385,7 @@ export struct ConnectionStageCard {
       .margin({ top: 12 })
       .alignItems(HorizontalAlign.Start)
 
-      if (this.detail !== '') {
+      if (this.detail !== '' && !(this.errorText !== '' && this.detail.startsWith('正在'))) {
         Text(this.detail)
           .fontSize(Tokens.fsFoot)
           .fontColor(Tokens.dim2)

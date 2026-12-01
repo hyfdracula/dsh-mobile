@@ -1,5 +1,5 @@
 import { inputMethod } from '@kit.IMEKit';
-import { HdsNavDestination, HdsNavigationTitleBarOptions, hdsEffect } from '@kit.UIDesignKit';
+import { HdsNavDestination, HdsNavigationTitleBarOptions } from '@kit.UIDesignKit';
 import window from '@ohos.window';
 import {
   AgentRef,
@@ -63,7 +63,6 @@ import { BigEditorOverlay } from './chat/BigEditorOverlay';
 import { ChatBubbleItem } from './chat/ChatBubbleItem';
 import {
   ChatEmptyWelcome,
-  ChatTopBackdrop,
   ComposerSendCluster,
   ContextPill,
   HeaderCirclePill,
@@ -86,6 +85,7 @@ import {
   fetchResolvedModelState,
   forkSessionNow,
   formatLinkBadge,
+  hasDeliveredMessageInSnapshot,
   mergeMessageList,
   modelLabelOf,
   pickLocalFileParts,
@@ -99,14 +99,14 @@ import {
   resolveLinkState,
   saveSessionMarkdown,
   stashOfflineSend,
-  toggleSessionPinState,
-  toStashImages
+  toggleSessionPinState
 } from './chat/ChatHelpers';
 import { ChatSearchOverlay } from './chat/ChatSearchOverlay';
 import { ChatStatsSheet } from './chat/ChatStatsSheet';
 import { ChatMenuPopup, RenameSessionSheet } from './chat/ChatTopMenu';
 import { FeedbackQuickSheet } from './chat/FeedbackQuickSheet';
 import { GoalSheet } from './chat/GoalSheet';
+import { MessageMapSheet } from './chat/MessageMapSheet';
 import { MessageSelectSheet } from './chat/MessageSelectSheet';
 import { ModelPickerSheet } from './chat/ModelPickerSheet';
 import { PermPickerSheet } from './chat/PermPickerSheet';
@@ -123,6 +123,7 @@ export struct ChatPage {
   @StorageLink('bottomInset') bottomInset: number = 20;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('flowGlowOn') flowGlowOn: boolean = true;
   @StorageLink('enterSend') enterSend: boolean = true;
   @StorageLink('compactHistory') @Watch('onCompactHistoryChange') compactHistory: boolean = false;
   @StorageLink('textScale') textScale: number = 1;
@@ -135,7 +136,13 @@ export struct ChatPage {
   @StorageLink('wideScreen') wideScreen: boolean = false;
 
   @State private kbH: number = 0;
-  @State private listKbPad: number = 0;
+  @State private kbVisualLift: number = 0;
+  @State private kbSlot0: number = 0;
+  @State private kbSlot1: number = 0;
+  @State private kbSlot2: number = 0;
+  @State private kbSlot3: number = 0;
+  @State private kbSlotFab: number = 0;
+  private tailMarkerY: number = 0;
   private kwWin: window.Window | null = null;
   private kwCb: ((h: number) => void) | null = null;
   private kwRep: number = 0;
@@ -147,13 +154,8 @@ export struct ChatPage {
   private pageGlobalY: number = 0;
   private kbToken: number = 0;
   private kbHeld: boolean = false;
-  private kbScrollTimer: number = -1;
-  private kbDismissTimer: number = -1;
-  private kbSettleTimer: number = -1;
-  private kbScrolling: boolean = false;
-  private kbAnchorY: number = -1;
-  private kbAnchorBasePad: number = 0;
   private kbLatestVp: number = -1;
+  private dismissedTaskSig: string = '';
 
   @State private msgs: Message[] = [];
   @State private total: number = 0;
@@ -165,7 +167,19 @@ export struct ChatPage {
   private seenSeqs: Set<number> = new Set<number>();
   private mdCache: Map<string, MdBlock[]> = new Map<string, MdBlock[]>();
   private scroller: Scroller = new Scroller();
+  private draftAreaCtrl: TextAreaController = new TextAreaController();
+  private draftScrolledOnRestore: boolean = false;
+  private draftScrollTimer: number = -1;
+  private lastVisibleSeq: number = 0;
+  private initListIdx: number = 0;
+  @State private listReady: boolean = false;
+  private listReadyTimer: number = -1;
+  private runningHoldTimer: number = -1;
+  private localQueueThumbs: Map<string, string[]> = new Map<string, string[]>();
   @State private atBottom: boolean = true;
+  @State private mapOn: boolean = false;
+  @State private fullCached: boolean = false;
+  @State private cachingAll: boolean = false;
 
   @State private draft: string = '';
   @State @Watch('onSendingChange') private sending: boolean = false;
@@ -226,10 +240,14 @@ export struct ChatPage {
   @State private renaming: boolean = false;
   @State private searchOn: boolean = false;
   @State private bigEditOn: boolean = false;
+  @State private composerExpanded: boolean = false;
+  @State private expandDragY: number = 0;
+  @State private expandIconTrigger: number = 0;
   @State private queueEditId: string = '';
   @State private editBuf: string = '';
   @State private attachOn: boolean = false;
   @State private inputH: number = 0;
+  @State private composerH: number = 104;
   @State private bottomStackH: number = 0;
   @State private backendCaps: BackendCapabilities = defaultBackendCapabilities('dsh');
   @State private msgMenuOn: boolean = false;
@@ -237,12 +255,9 @@ export struct ChatPage {
   @State private asks: PendingAsk[] = [];
   @State private tasks: TaskStep[] = [];
   @State private extrasMode: string = '';
+  @State private rdFullscreen: boolean = false;
+  @State private rdFsExitTick: number = 0;
   @State private webConsoleOn: boolean = false;
-  @State private composerPressed: boolean = false;
-  @State private composerTouchXPct: number = 50;
-  @State private composerTouchYPct: number = 50;
-  private composerW: number = 340;
-  private composerH: number = 104;
 
   @State private err: string = '';
   @State private errCard: string = '';
@@ -265,7 +280,7 @@ export struct ChatPage {
   aboutToAppear(): void {
     this.alive = true;
     this.gen++;
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.hdrEntered = false;
       this.hdrTimer = setTimeout(() => {
         this.hdrTimer = -1;
@@ -276,14 +291,37 @@ export struct ChatPage {
     }
     this.initialMaxSeq = Number.MAX_SAFE_INTEGER;
     this.seenSeqs.clear();
+    this.dismissedTaskSig = Drafts.getDismissedTaskSig(this.param.id);
     this.tasks = [];
     this.ctx = null;
     this.stats = null;
     this.pinKeyboard();
     this.titleNow = this.param.title;
     Marks.clear(this.param.id);
-    Unread.markRead(this.param.id);
+    Unread.markRead(this.param.id, undefined, this.titleNow);
     this.draft = Drafts.get(this.param.id);
+    this.draftScrolledOnRestore = false;
+    this.pendImgs = Drafts.getImages(this.param.id);
+    this.pendFiles = Drafts.getFiles(this.param.id);
+    this.atBottom = true;
+    this.lastVisibleSeq = 0;
+    // 首屏同步预水合本地缓存，配合 List(initialIndex) + 置底遮罩，首次与再次进入直接落底零顶闪
+    const bootSnap: ChatSnapshot | null = ChatCache.read(this.param.id);
+    if (bootSnap !== null && bootSnap.messages.length > 0) {
+      this.msgs = bootSnap.messages;
+      this.total = bootSnap.total;
+      this.running = bootSnap.running && (Date.now() - bootSnap.at < 12000);
+      this.fullCached = bootSnap.fullCached === true;
+      this.hasMore = bootSnap.messages.length < bootSnap.total;
+      this.cached = true;
+      this.loading = false;
+      this.lastVisibleSeq = bootSnap.messages[bootSnap.messages.length - 1].seq;
+      this.initListIdx = this.computeBottomListIndex();
+      this.listReady = false;
+    } else {
+      this.initListIdx = 0;
+      this.listReady = false;
+    }
     AppStorage.setOrCreate('openSession', this.param.id);
     AppStorage.setOrCreate('pendingOpenSession', '');
     this.curModelId = this.param.model ?? '';
@@ -305,6 +343,7 @@ export struct ChatPage {
 
   aboutToDisappear(): void {
     Drafts.set(this.param.id, this.draft);
+    Drafts.setAttachments(this.param.id, this.pendImgs, this.pendFiles);
     Drafts.flush();
     this.unpinKeyboard();
     AppStorage.setOrCreate('openSession', '');
@@ -313,6 +352,18 @@ export struct ChatPage {
     if (this.hdrTimer >= 0) {
       clearTimeout(this.hdrTimer);
       this.hdrTimer = -1;
+    }
+    if (this.listReadyTimer >= 0) {
+      clearTimeout(this.listReadyTimer);
+      this.listReadyTimer = -1;
+    }
+    if (this.draftScrollTimer >= 0) {
+      clearTimeout(this.draftScrollTimer);
+      this.draftScrollTimer = -1;
+    }
+    if (this.runningHoldTimer >= 0) {
+      clearTimeout(this.runningHoldTimer);
+      this.runningHoldTimer = -1;
     }
     if (this.retryTimer !== 0) {
       clearTimeout(this.retryTimer);
@@ -328,7 +379,7 @@ export struct ChatPage {
     if (this.appFg === true) {
       this.acquireKbPin();
       this.refreshWinHeight();
-      Unread.markRead(this.param.id);
+      Unread.markRead(this.param.id, undefined, this.titleNow);
       void this.refreshSoft();
       this.startRealtimeStream();
     } else {
@@ -339,12 +390,246 @@ export struct ChatPage {
 
   private markReadIfForeground(): void {
     if (this.alive && this.appFg === true) {
-      Unread.markRead(this.param.id);
+      Unread.markRead(this.param.id, undefined, this.titleNow);
     }
   }
 
   private isComposerFlowActive(): boolean {
-    return (this.running || this.sending) && Motion.isVivid(this.motionMode);
+    return this.running && this.flowGlowOn;
+  }
+
+  /** 将长草稿输入框光标与视口滚动至最后一行，避免重进后只看见第一行。 */
+  private scrollDraftToEnd(delayMs: number = 60): void {
+    if (this.draft.length === 0) {
+      return;
+    }
+    if (this.draftScrollTimer >= 0) {
+      clearTimeout(this.draftScrollTimer);
+      this.draftScrollTimer = -1;
+    }
+    const len: number = this.draft.length;
+    this.draftScrollTimer = setTimeout(() => {
+      this.draftScrollTimer = -1;
+      if (!this.alive || this.draft.length === 0) {
+        return;
+      }
+      try {
+        this.draftAreaCtrl.caretPosition(len);
+      } catch (_e) {}
+    }, delayMs);
+  }
+
+  /** 将当前会话最新的运行态/已完成态即时同步回 SessionList 内存缓存，避免列表页标签滞后。 */
+  private syncSessionStatusToListCache(runningNow: boolean, lastTurn?: string): void {
+    const rows: SessionRow[] = this.api.cachedSessions();
+    let changed: boolean = false;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].id === this.param.id) {
+        if (rows[i].running !== runningNow) {
+          rows[i].running = runningNow;
+          changed = true;
+        }
+        if (!runningNow && lastTurn !== undefined && lastTurn !== '' && rows[i].lastTurnStatus !== lastTurn) {
+          rows[i].lastTurnStatus = lastTurn;
+          changed = true;
+        }
+        break;
+      }
+    }
+    if (!runningNow) {
+      const k: string = lastTurn !== undefined ? lastTurn.trim() : '';
+      const isIntr: boolean = k === 'interrupted' || k === 'aborted' || k === 'cancelled' || k === 'error';
+      if (changed) {
+        Marks.set(this.param.id, isIntr ? 'interrupted' : 'done');
+      }
+    }
+    if (changed) {
+      AppStorage.setOrCreate('listDirty', Date.now());
+    }
+  }
+
+  /**
+   * 稳态运行状态更新（防气泡底栏与正在思考占位条反复出现消失导致跳变）：
+   * 若尾部消息尚未落定 turn 结束态且无报错，短暂 2.4s 缓冲防步骤间隙抖动；
+   * 若已确认回合完成或出错，则立即落地。
+   */
+  private applyLiveRunning(nextRunning: boolean, tailMsg?: Message, hasErr: boolean = false, lastTurn?: string): void {
+    if (nextRunning) {
+      if (this.runningHoldTimer >= 0) {
+        clearTimeout(this.runningHoldTimer);
+        this.runningHoldTimer = -1;
+      }
+      if (!this.running) {
+        this.running = true;
+        this.syncSessionStatusToListCache(true);
+      }
+      return;
+    }
+    if (!this.running) {
+      this.syncSessionStatusToListCache(false, lastTurn);
+      return;
+    }
+    const confirmedDone: boolean = hasErr
+      || (tailMsg !== undefined && tailMsg.turn !== undefined)
+      || (lastTurn !== undefined && lastTurn !== '' && (tailMsg === undefined || tailMsg.text.trim() !== ''));
+    if (confirmedDone) {
+      if (this.runningHoldTimer >= 0) {
+        clearTimeout(this.runningHoldTimer);
+        this.runningHoldTimer = -1;
+      }
+      this.running = false;
+      this.syncSessionStatusToListCache(false, lastTurn);
+      return;
+    }
+    if (this.runningHoldTimer < 0) {
+      this.runningHoldTimer = setTimeout(() => {
+        this.runningHoldTimer = -1;
+        if (this.alive && this.running) {
+          this.running = false;
+          this.syncSessionStatusToListCache(false, lastTurn);
+        }
+      }, 2400);
+    }
+  }
+
+  /** 当尾部助手气泡已在 TrajectoryCard 里展示实时思考/工具进度且尚未出正文时，不重复叠放第二条 TypingBubble。 */
+  private shouldShowTypingBubble(): boolean {
+    if (!this.running) {
+      return false;
+    }
+    if (this.msgs.length === 0) {
+      return true;
+    }
+    const tail: Message = this.msgs[this.msgs.length - 1];
+    if (tail.role !== 'assistant') {
+      return true;
+    }
+    const hasTraj: boolean = (tail.thinking !== undefined && tail.thinking.trim() !== '') ||
+      (tail.tools !== undefined && tail.tools.length > 0);
+    if (hasTraj && tail.text.trim() === '') {
+      return false;
+    }
+    return true;
+  }
+
+  /** 计算底部占位 ListItem 索引，供首次进页直接落底（零顶闪）。 */
+  private computeBottomListIndex(): number {
+    if (this.msgs.length === 0) {
+      return 0;
+    }
+    let idx: number = 1;
+    if (this.hasMore) {
+      idx += 1;
+    }
+    idx += this.msgs.length;
+    if (this.shouldShowTypingBubble()) {
+      idx += 1;
+    }
+    if (this.errCard !== '') {
+      idx += 1;
+    }
+    return idx;
+  }
+
+  /** 首帧贴底落位并在布局稳定后淡入展示，消除首次进页闪现顶部再跳底部的抖动。 */
+  private revealAtBottomNow(): void {
+    if (!this.alive) {
+      return;
+    }
+    if (this.msgs.length === 0) {
+      this.listReady = true;
+      return;
+    }
+    const lastIdx: number = this.computeBottomListIndex();
+    try {
+      this.scroller.scrollToIndex(lastIdx, false, ScrollAlign.END);
+      this.scroller.scrollEdge(Edge.Bottom);
+    } catch (_e) {}
+    if (this.listReadyTimer >= 0) {
+      clearTimeout(this.listReadyTimer);
+    }
+    this.listReadyTimer = setTimeout(() => {
+      this.listReadyTimer = -1;
+      if (!this.alive) {
+        return;
+      }
+      try {
+        this.scroller.scrollToIndex(this.computeBottomListIndex(), false, ScrollAlign.END);
+        this.scroller.scrollEdge(Edge.Bottom);
+      } catch (_e) {}
+      this.atBottom = true;
+      this.listReady = true;
+    }, 32);
+  }
+
+  /** 返回与会话列表同序（置顶优先，其后按 updatedAt 降序）的未归档可切换会话列表。 */
+  private orderedSwitchSessions(): SessionRow[] {
+    const raw: SessionRow[] = this.api.cachedSessions();
+    const list: SessionRow[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i].archived !== true) {
+        list.push(raw[i]);
+      }
+    }
+    list.sort((a: SessionRow, b: SessionRow): number => {
+      const pa: number = a.pinned === true ? 1 : 0;
+      const pb: number = b.pinned === true ? 1 : 0;
+      if (pa !== pb) {
+        return pb - pa;
+      }
+      const ta: number = a.updatedAt !== undefined ? a.updatedAt : 0;
+      const tb: number = b.updatedAt !== undefined ? b.updatedAt : 0;
+      return tb - ta;
+    });
+    return list;
+  }
+
+  private adjacentSession(dir: number): SessionRow | null {
+    const list: SessionRow[] = this.orderedSwitchSessions();
+    let idx: number = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === this.param.id) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return null;
+    }
+    const nextIdx: number = idx + dir;
+    if (nextIdx < 0 || nextIdx >= list.length) {
+      return null;
+    }
+    return list[nextIdx];
+  }
+
+  private adjacentSessionTitle(dir: number): string {
+    const row: SessionRow | null = this.adjacentSession(dir);
+    if (row === null) {
+      return '';
+    }
+    return row.title !== '' ? row.title : '会话';
+  }
+
+  /** 顶部标题胶囊左右轻扫切换相邻会话（原地替换路由栈顶，不堆积历史页）。 */
+  private switchToAdjacentSession(dir: number): void {
+    const target: SessionRow | null = this.adjacentSession(dir);
+    if (target === null) {
+      return;
+    }
+    this.hideKb();
+    Drafts.set(this.param.id, this.draft);
+    Drafts.setAttachments(this.param.id, this.pendImgs, this.pendFiles);
+    Drafts.flush();
+    Unread.markRead(target.id, undefined, target.title);
+    AppStorage.setOrCreate('themeSuppressUntil', Date.now() + 260);
+    const nextParam: ChatParam = {
+      id: target.id,
+      title: target.title !== '' ? target.title : '会话',
+      model: target.model !== undefined ? target.model.model : undefined,
+      effort: target.model !== undefined ? target.model.reasoningEffort : undefined
+    };
+    this.stack.replacePathByName('chat', nextParam, false);
   }
 
   private syncFlowVariant(): void {
@@ -429,12 +714,80 @@ export struct ChatPage {
     return out;
   }
 
-  private applyTasks(next: TaskStep[] | undefined): void {
+  private allTasksDone(list: TaskStep[]): boolean {
+    if (list.length === 0) {
+      return false;
+    }
+    let hasDone: boolean = false;
+    for (let i = 0; i < list.length; i++) {
+      const st: string = list[i].status;
+      if (st === 'done') {
+        hasDone = true;
+      } else if (st !== 'skipped') {
+        return false;
+      }
+    }
+    return hasDone || list.length > 0;
+  }
+
+  private setTasksAnimated(next: TaskStep[]): void {
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.tasks = next;
+      });
+    } catch (_e) {
+      this.tasks = next;
+    }
+  }
+
+  private setPlanAnimated(nextActive: boolean): void {
+    if (this.planActive === nextActive) {
+      return;
+    }
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.planActive = nextActive;
+      });
+    } catch (_e) {
+      this.planActive = nextActive;
+    }
+  }
+
+  /** 用户右滑清除任务步骤卡片：记住当前签名并持久化，直到出现新任务或进度变更才重新展示。 */
+  private dismissTasksNow(): void {
+    if (this.tasks.length === 0) {
+      return;
+    }
+    const sig: string = this.tasksSignature(this.tasks);
+    this.dismissedTaskSig = sig;
+    Drafts.setDismissedTaskSig(this.param.id, sig);
+    this.setTasksAnimated([]);
+  }
+
+  private applyTasks(next: TaskStep[] | undefined, _isInitial: boolean = false): void {
     if (next === undefined) {
       return;
     }
-    if (this.tasksSignature(this.tasks) !== this.tasksSignature(next)) {
-      this.tasks = next;
+    if (next.length === 0) {
+      if (this.tasks.length > 0) {
+        this.setTasksAnimated([]);
+      }
+      return;
+    }
+    const sig: string = this.tasksSignature(next);
+    if (sig === this.dismissedTaskSig) {
+      if (this.tasks.length > 0) {
+        this.tasks = [];
+      }
+      return;
+    }
+    // 任务内容或状态有更新时，清除旧的手动右滑记录，正常展示最新任务（已完成任务默认保留，由用户右滑手动清除）
+    if (this.dismissedTaskSig !== '') {
+      this.dismissedTaskSig = '';
+      Drafts.setDismissedTaskSig(this.param.id, '');
+    }
+    if (this.tasksSignature(this.tasks) !== sig) {
+      this.setTasksAnimated(next);
     }
   }
 
@@ -452,7 +805,7 @@ export struct ChatPage {
     void this.load(true);
   }
 
-  // ---------- 键盘避让（U5 / M2） ----------
+  // ---------- 键盘避让与气泡无限次物理耦合（U5 / M2） ----------
 
   private acquireKbPin(): void {
     if (this.kbToken === 0) {
@@ -477,23 +830,15 @@ export struct ChatPage {
     }
   }
 
-  private clearKbTimers(): void {
-    if (this.kbScrollTimer >= 0) {
-      clearTimeout(this.kbScrollTimer);
-      this.kbScrollTimer = -1;
-    }
-    if (this.kbDismissTimer >= 0) {
-      clearTimeout(this.kbDismissTimer);
-      this.kbDismissTimer = -1;
-    }
-    if (this.kbSettleTimer >= 0) {
-      clearTimeout(this.kbSettleTimer);
-      this.kbSettleTimer = -1;
-    }
-    this.kbScrolling = false;
-    this.kbAnchorY = -1;
-    this.kbAnchorBasePad = 0;
+  private clearKbState(): void {
     this.kbLatestVp = -1;
+    this.kbH = 0;
+    this.kbVisualLift = 0;
+    this.kbSlot0 = 0;
+    this.kbSlot1 = 0;
+    this.kbSlot2 = 0;
+    this.kbSlot3 = 0;
+    this.kbSlotFab = 0;
   }
 
   private refreshWinHeight(): void {
@@ -510,6 +855,46 @@ export struct ChatPage {
 
   private padForKb(kb: number): number {
     return kb > 0 ? (kb + 10) : Math.max(20, this.bottomInset + 6);
+  }
+
+  private kbDeltaOf(kb: number): number {
+    return kb > 0 ? Math.max(0, this.padForKb(kb) - this.padForKb(0)) : 0;
+  }
+
+  /**
+   * 计算指定键盘高度下聊天气泡列表应当跟随抬升的 GPU 物理位移（vp）：
+   * - 键盘收起时恒归 0，无论连续开合多少次均零累积漂移、零锚点丢失；
+   * - 长对话（可滚）与输入框 1:1 完全耦合；
+   * - 短对话按末尾消息真实底边坐标精确抬升至输入框上方，避免把单条顶部消息顶出状态栏。
+   */
+  private computeTargetBubbleLift(nextKb: number): number {
+    const kbDelta: number = this.kbDeltaOf(nextKb);
+    if (kbDelta <= 0.5) {
+      return 0;
+    }
+    if (this.msgs.length === 0 && !this.running) {
+      return Math.round(kbDelta * 0.42);
+    }
+    let scrollY: number = 0;
+    try {
+      scrollY = this.scroller.currentOffset()?.yOffset ?? 0;
+    } catch (_e) {
+      scrollY = 0;
+    }
+    if (scrollY > 2) {
+      return kbDelta;
+    }
+    const dockH: number = this.restingDockHeight();
+    const effPageH: number = this.pageH > 200 ? this.pageH : (this.winH > 200 ? this.winH : 820);
+    const raisedTop: number = effPageH - dockH - this.padForKb(nextKb) - 8;
+    if (this.tailMarkerY <= 0) {
+      return this.msgs.length >= 3 ? kbDelta : 0;
+    }
+    const overlap: number = this.tailMarkerY - raisedTop;
+    if (overlap <= 0) {
+      return 0;
+    }
+    return Math.min(kbDelta, overlap);
   }
 
   private pinKeyboard(): void {
@@ -554,122 +939,52 @@ export struct ChatPage {
       this.kwRep, this.kwAvoid, this.kwAvoidSeen, this.winH, this.kbLatestVp
     );
     const next: number = clampKeyboardByContainer(rawNext, this.winH, this.pageH, this.pageGlobalY);
-    if (Math.abs(next - this.kbH) <= 0.5) {
-      if (this.kbDismissTimer < 0 && Math.abs(this.listKbPad - next) > 0.5) {
-        this.listKbPad = next;
-      }
+    const targetDelta: number = this.kbDeltaOf(next);
+    const targetBubbleLift: number = this.computeTargetBubbleLift(next);
+
+    if (Math.abs(next - this.kbH) <= 0.5 && Math.abs(targetBubbleLift - this.kbVisualLift) <= 0.5) {
       return;
     }
 
-    const prevKb: number = this.kbH;
-    const rising: boolean = next > prevKb;
+    const rising: boolean = next > this.kbH;
+    // 按运动方向做依次排排队（one by one）错拍弹簧耦合：
+    // 上推时上层先行避让、下层紧随推进；回落时下层先行归位、上层依次轻落，全程零重叠、任意帧可中断反向
+    const dFab: number = rising ? 0 : 72;
+    const dBubble: number = rising ? 10 : 58;
+    const dSlot3: number = rising ? 18 : 48;
+    const dSlot2: number = rising ? 34 : 32;
+    const dSlot1: number = rising ? 48 : 16;
+    const dSlot0: number = rising ? 60 : 0;
 
-    if (this.kbDismissTimer >= 0) {
-      clearTimeout(this.kbDismissTimer);
-      this.kbDismissTimer = -1;
-    }
-    if (this.kbScrollTimer >= 0) {
-      clearTimeout(this.kbScrollTimer);
-      this.kbScrollTimer = -1;
-    }
-
-    if (rising) {
-      // 首次从 0 弹起且位于底部时，锁定一次绝对基准锚点（kbAnchorY / kbAnchorBasePad）；
-      // 连续反复点击输入法时始终复用同一绝对目标，杜绝相对累加漂移把页面越拉越低
-      if (prevKb <= 0.5 && this.kbAnchorY < 0 && this.atBottom) {
-        this.kbAnchorBasePad = this.padForKb(this.listKbPad);
-        this.kbAnchorY = Math.max(0, this.scroller.currentOffset()?.yOffset ?? 0);
-      }
-      this.listKbPad = next;
-      try {
-        this.getUIContext().animateTo(Motion.kbComposerAnim(this.motionMode), () => {
-          this.kbH = next;
-        });
-      } catch (_e) {
+    try {
+      const ui: UIContext = this.getUIContext();
+      ui.animateTo(Motion.kbSlotAnim(dFab, this.motionMode), () => {
+        this.kbSlotFab = targetDelta;
+      });
+      ui.animateTo(Motion.kbSlotAnim(dBubble, this.motionMode), () => {
+        this.kbVisualLift = targetBubbleLift;
+      });
+      ui.animateTo(Motion.kbSlotAnim(dSlot3, this.motionMode), () => {
+        this.kbSlot3 = targetDelta;
+      });
+      ui.animateTo(Motion.kbSlotAnim(dSlot2, this.motionMode), () => {
+        this.kbSlot2 = targetDelta;
+      });
+      ui.animateTo(Motion.kbSlotAnim(dSlot1, this.motionMode), () => {
+        this.kbSlot1 = targetDelta;
+      });
+      ui.animateTo(Motion.kbSlotAnim(dSlot0, this.motionMode), () => {
         this.kbH = next;
-      }
-
-      if (this.kbAnchorY >= 0) {
-        const targetY: number = Math.max(0, this.kbAnchorY + (this.padForKb(next) - this.kbAnchorBasePad));
-        this.kbScrolling = true;
-        this.kbScrollTimer = setTimeout(() => {
-          this.kbScrollTimer = -1;
-          if (!this.alive || this.kbAnchorY < 0) return;
-          try {
-            this.scroller.scrollTo({
-              xOffset: 0,
-              yOffset: targetY,
-              animation: {
-                duration: 580,
-                curve: Motion.kbListFollowCurve(this.motionMode),
-                canOverScroll: false
-              }
-            });
-          } catch (_e) {
-            this.scroller.scrollEdge(Edge.Bottom);
-          }
-        }, Motion.KB_LIST_LAG_RISE_MS);
-
-        if (this.kbSettleTimer >= 0) {
-          clearTimeout(this.kbSettleTimer);
-        }
-        this.kbSettleTimer = setTimeout(() => {
-          this.kbSettleTimer = -1;
-          this.kbScrolling = false;
-        }, 640);
-      }
-    } else {
-      try {
-        this.getUIContext().animateTo(Motion.kbComposerAnim(this.motionMode), () => {
-          this.kbH = next;
-        });
-      } catch (_e) {
-        this.kbH = next;
-      }
-
-      if (this.kbSettleTimer >= 0) {
-        clearTimeout(this.kbSettleTimer);
-        this.kbSettleTimer = -1;
-      }
-
-      if (this.kbAnchorY >= 0) {
-        const targetY: number = next > 0
-          ? Math.max(0, this.kbAnchorY + (this.padForKb(next) - this.kbAnchorBasePad))
-          : Math.max(0, this.kbAnchorY);
-        this.kbScrolling = true;
-        this.kbScrollTimer = setTimeout(() => {
-          this.kbScrollTimer = -1;
-          if (!this.alive || this.kbAnchorY < 0) return;
-          try {
-            this.scroller.scrollTo({
-              xOffset: 0,
-              yOffset: targetY,
-              animation: {
-                duration: 540,
-                curve: Motion.kbListFollowCurve(this.motionMode),
-                canOverScroll: false
-              }
-            });
-          } catch (_e) {}
-        }, Motion.KB_LIST_LAG_DISMISS_MS);
-
-        this.kbDismissTimer = setTimeout(() => {
-          this.kbDismissTimer = -1;
-          if (!this.alive) return;
-          this.listKbPad = next;
-          this.kbScrolling = false;
-          if (next <= 0.5) {
-            this.kbAnchorY = -1;
-            this.kbAnchorBasePad = 0;
-          }
-          try {
-            this.atBottom = this.scroller.isAtEnd();
-          } catch (_e) {}
-        }, 600);
-      } else {
-        this.listKbPad = next;
-        this.kbScrolling = false;
-      }
+        this.kbSlot0 = targetDelta;
+      });
+    } catch (_e) {
+      this.kbH = next;
+      this.kbSlot0 = targetDelta;
+      this.kbSlot1 = targetDelta;
+      this.kbSlot2 = targetDelta;
+      this.kbSlot3 = targetDelta;
+      this.kbSlotFab = targetDelta;
+      this.kbVisualLift = targetBubbleLift;
     }
   }
 
@@ -680,15 +995,13 @@ export struct ChatPage {
     if (this.kwWin !== null && this.kwAvoidCb !== null) {
       try { this.kwWin.off('avoidAreaChange', this.kwAvoidCb); } catch (e) {}
     }
-    this.clearKbTimers();
     this.kwWin = null;
     this.kwCb = null;
     this.kwAvoidCb = null;
     this.kwRep = 0;
     this.kwAvoid = 0;
     this.kwAvoidSeen = false;
-    this.kbH = 0;
-    this.listKbPad = 0;
+    this.clearKbState();
     this.releaseKbPin();
   }
 
@@ -739,27 +1052,31 @@ export struct ChatPage {
   private handleStreamUpdate(u: StreamUpdate): void {
     if (!this.alive) return;
     const wasBottom: boolean = this.atBottom;
-    if (u.running !== undefined) this.running = u.running === true;
     if (u.context !== undefined && u.context !== null) this.ctx = u.context;
     if (u.stats !== undefined && u.stats !== null) this.stats = u.stats;
-    if (u.plan !== undefined) this.planActive = u.plan.active === true;
+    if (u.plan !== undefined) this.setPlanAnimated(u.plan.active === true);
     if (u.queue !== undefined) this.applyQueue(u.queue);
     if (u.questions !== undefined) {
       this.asks = u.questions.active === undefined ? [] : u.questions.active;
     }
-    this.applyTasks(u.tasks);
+    this.applyTasks(u.tasks, false);
     if (u.messages !== undefined && u.messages.length > 0) {
-      const merged: Message[] = mergeMessageList(this.msgs, u.messages);
+      const incomingRunning: boolean = u.running !== undefined ? (u.running === true) : this.running;
+      const merged: Message[] = mergeMessageList(this.msgs, u.messages, incomingRunning);
       this.msgs = merged;
       this.total = u.total > 0 ? u.total : Math.max(this.total, merged.length);
       this.hasMore = this.msgs.length < this.total;
+      if (u.running !== undefined) {
+        const tailM: Message | undefined = merged.length > 0 ? merged[merged.length - 1] : undefined;
+        this.applyLiveRunning(u.running === true, tailM, u.lastErr !== undefined && u.lastErr !== null, u.lastTurn);
+      }
       const imgIds: string[] = collectImageIds(u.messages);
       if (imgIds.length > 0) {
         this.api.signAttachments(imgIds).then(() => {
           if (this.alive) this.msgs = this.msgs.slice();
         }).catch(() => {});
       }
-      ChatCache.write(this.param.id, this.msgs, this.total, this.running, u.lastTurn ?? '');
+      ChatCache.write(this.param.id, this.msgs, this.total, this.running, u.lastTurn ?? '', this.titleNow);
       const synRes: MessagesResult = {
         total: this.total,
         messages: this.msgs,
@@ -777,9 +1094,15 @@ export struct ChatPage {
           if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
         }, 40);
       }
-    } else if (u.total > 0 && u.total !== this.total) {
-      this.total = u.total;
-      this.hasMore = this.msgs.length < this.total;
+    } else {
+      if (u.running !== undefined) {
+        const tailM: Message | undefined = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1] : undefined;
+        this.applyLiveRunning(u.running === true, tailM, u.lastErr !== undefined && u.lastErr !== null, u.lastTurn);
+      }
+      if (u.total > 0 && u.total !== this.total) {
+        this.total = u.total;
+        this.hasMore = this.msgs.length < this.total;
+      }
     }
     if (u.lastErr !== undefined) {
       this.takeLastErr(u.lastErr);
@@ -823,20 +1146,21 @@ export struct ChatPage {
     try {
       const r: MessagesResult = await this.api.messagesSince(this.param.id, sinceSeq, this.compactHistory);
       if (!this.alive || g !== this.gen || this.sseActive) return;
-      this.running = r.running === true;
       this.takeLastErr(r.lastErr);
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
-      this.applyTasks(r.tasks);
+      this.applyTasks(r.tasks, false);
       if (r.context !== undefined && r.context !== null) this.ctx = r.context;
       if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
-      if (r.plan !== undefined) this.planActive = r.plan.active === true;
+      if (r.plan !== undefined) this.setPlanAnimated(r.plan.active === true);
       if (this.err !== '') this.err = '';
       if (r.total !== this.total || r.messages.length > 0) {
-        const merged: Message[] = mergeMessageList(this.msgs, r.messages);
+        const merged: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true);
         const nextTailKey: string = merged.length > 0 ? buildMsgForEachKey(merged[merged.length - 1]) : '';
         const changed: boolean = r.total !== this.total || merged.length !== this.msgs.length || nextTailKey !== prevTailKey;
+        const tailM: Message | undefined = merged.length > 0 ? merged[merged.length - 1] : undefined;
+        this.applyLiveRunning(r.running === true, tailM, r.lastErr !== undefined && r.lastErr !== null, r.lastTurn);
         if (changed) {
           await this.api.signAttachments(collectImageIds(r.messages));
           if (!this.alive || g !== this.gen) return;
@@ -844,7 +1168,7 @@ export struct ChatPage {
           this.total = r.total > 0 ? r.total : merged.length;
           this.hasMore = this.msgs.length < this.total;
           if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
-          ChatCache.write(this.param.id, this.msgs, this.total, this.running, r.lastTurn ?? '');
+          ChatCache.write(this.param.id, this.msgs, this.total, this.running, r.lastTurn ?? '', this.titleNow);
           this.rescue = reconcileOutboxItems(this.param.id, r);
           this.markReadIfForeground();
           if (this.atBottom) {
@@ -853,6 +1177,9 @@ export struct ChatPage {
             }, 80);
           }
         }
+      } else {
+        const tailM: Message | undefined = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1] : undefined;
+        this.applyLiveRunning(r.running === true, tailM, r.lastErr !== undefined && r.lastErr !== null, r.lastTurn);
       }
     } catch (e) {
     }
@@ -868,11 +1195,15 @@ export struct ChatPage {
       if (snap !== null) {
         this.msgs = snap.messages;
         this.total = snap.total;
-        this.running = snap.running;
+        // 缓存超过 12 秒不盲信旧 running=true，避免进入已结束会话时闪现「进行中」
+        this.running = snap.running && (Date.now() - snap.at < 12000);
+        this.fullCached = snap.fullCached === true;
         this.hasMore = snap.messages.length < snap.total;
         this.cached = true;
         this.loading = false;
-        if (this.atBottom) {
+        if (!this.listReady) {
+          this.revealAtBottomNow();
+        } else if (this.atBottom) {
           setTimeout(() => {
             if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
           }, 30);
@@ -890,26 +1221,40 @@ export struct ChatPage {
       if (startStreamAfter || this.initialMaxSeq === Number.MAX_SAFE_INTEGER) {
         this.initialMaxSeq = r.messages.length > 0 ? r.messages[r.messages.length - 1].seq : 0;
       }
-      this.msgs = r.messages;
-      this.total = r.total;
+      // 若本地已缓存了更多早期历史，保留已加载的早期消息并与最新返回按 seq 无缝合并，不丢缓存
+      const nextMsgs: Message[] = (this.msgs.length > r.messages.length && r.messages.length > 0 &&
+        this.msgs[0].seq < r.messages[0].seq)
+        ? mergeMessageList(this.msgs, r.messages, r.running === true)
+        : r.messages;
+      this.msgs = nextMsgs;
+      this.total = r.total > nextMsgs.length ? r.total : nextMsgs.length;
       this.stats = r.stats ?? null;
       this.ctx = r.context === undefined ? null : r.context;
-      this.running = r.running === true;
-      if (r.plan !== undefined) this.planActive = r.plan.active === true;
+      const tailM: Message | undefined = nextMsgs.length > 0 ? nextMsgs[nextMsgs.length - 1] : undefined;
+      if (startStreamAfter) {
+        this.running = r.running === true;
+        this.syncSessionStatusToListCache(this.running, r.lastTurn);
+      } else {
+        this.applyLiveRunning(r.running === true, tailM, r.lastErr !== undefined && r.lastErr !== null, r.lastTurn);
+      }
+      if (r.plan !== undefined) this.setPlanAnimated(r.plan.active === true);
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
-      this.applyTasks(r.tasks === undefined ? [] : r.tasks);
-      this.hasMore = r.messages.length < r.total;
+      this.applyTasks(r.tasks === undefined ? [] : r.tasks, startStreamAfter);
+      this.hasMore = nextMsgs.length < this.total;
+      this.fullCached = !this.hasMore && nextMsgs.length > 0;
       this.err = '';
       this.takeLastErr(r.lastErr);
       this.cached = false;
-      ChatCache.write(this.param.id, r.messages, r.total, r.running === true, r.lastTurn ?? '');
+      ChatCache.write(this.param.id, nextMsgs, this.total, r.running === true, r.lastTurn ?? '', this.titleNow);
       this.rescue = reconcileOutboxItems(this.param.id, r);
       this.markReadIfForeground();
-      const afterTail: string = r.messages.length === 0 ? '' :
-        String(r.messages[r.messages.length - 1].seq) + ':' + String(r.messages[r.messages.length - 1].text.length);
-      if (wasBottom && afterTail !== beforeTail) {
+      const afterTail: string = nextMsgs.length === 0 ? '' :
+        String(nextMsgs[nextMsgs.length - 1].seq) + ':' + String(nextMsgs[nextMsgs.length - 1].text.length);
+      if (!this.listReady) {
+        this.revealAtBottomNow();
+      } else if (wasBottom && afterTail !== beforeTail) {
         setTimeout(() => {
           if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
         }, 80);
@@ -935,9 +1280,15 @@ export struct ChatPage {
         this.err = msg;
         this.showErrCard('', msg, Date.now());
       }
+      if (!this.listReady) {
+        this.listReady = true;
+      }
       if (!this.sseActive && this.poller === 0) this.startFallbackPoll();
     } finally {
       this.loading = false;
+      if (!this.listReady && this.msgs.length === 0) {
+        this.listReady = true;
+      }
     }
   }
 
@@ -959,22 +1310,24 @@ export struct ChatPage {
       }
       await this.api.signAttachments(collectImageIds(r.messages));
       if (!this.alive || g !== this.gen) return;
-      const out: Message[] = mergeMessageList(this.msgs, r.messages);
+      const out: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true);
       this.msgs = out;
-      this.total = r.total;
+      this.total = r.total > out.length ? r.total : out.length;
       this.stats = r.stats ?? null;
       this.ctx = r.context === undefined ? null : r.context;
-      this.running = r.running === true;
-      if (r.plan !== undefined) this.planActive = r.plan.active === true;
+      const tailM: Message | undefined = out.length > 0 ? out[out.length - 1] : undefined;
+      this.applyLiveRunning(r.running === true, tailM, r.lastErr !== undefined && r.lastErr !== null, r.lastTurn);
+      if (r.plan !== undefined) this.setPlanAnimated(r.plan.active === true);
       this.applyQueue(r.queue === undefined ? [] : r.queue);
       const qs: AskState | undefined = r.questions;
       this.asks = qs === undefined || qs.active === undefined ? [] : qs.active;
-      this.applyTasks(r.tasks === undefined ? [] : r.tasks);
-      this.hasMore = out.length < r.total;
+      this.applyTasks(r.tasks === undefined ? [] : r.tasks, false);
+      this.hasMore = out.length < this.total;
+      this.fullCached = !this.hasMore && out.length > 0;
       this.err = '';
       this.takeLastErr(r.lastErr);
       this.cached = false;
-      ChatCache.write(this.param.id, out, r.total, r.running === true, r.lastTurn ?? '');
+      ChatCache.write(this.param.id, out, this.total, r.running === true, r.lastTurn ?? '', this.titleNow);
       this.rescue = reconcileOutboxItems(this.param.id, r);
       this.markReadIfForeground();
     } catch (e) {
@@ -1001,7 +1354,10 @@ export struct ChatPage {
         await this.api.signAttachments(collectImageIds(r.messages));
         if (!this.alive || g !== this.gen) return;
         this.msgs = r.messages.concat(this.msgs);
-        this.hasMore = this.msgs.length < r.total;
+        this.total = r.total > this.msgs.length ? r.total : this.msgs.length;
+        this.hasMore = this.msgs.length < this.total;
+        this.fullCached = !this.hasMore && this.msgs.length > 0;
+        ChatCache.write(this.param.id, this.msgs, this.total, this.running, '', this.titleNow, this.fullCached);
       }
       this.err = '';
     } catch (e) {
@@ -1010,6 +1366,71 @@ export struct ChatPage {
       }
     } finally {
       this.loadingMore = false;
+    }
+  }
+
+  /** 单条会话全量历史离线下载与缓存（#17）：分页拉齐本会话全部消息并永久写入本地快照。 */
+  private async downloadFullSessionCache(): Promise<void> {
+    if (this.cachingAll) {
+      return;
+    }
+    this.cachingAll = true;
+    const g: number = this.gen;
+    try {
+      let acc: Message[] = this.msgs.slice();
+      if (acc.length === 0) {
+        this.cmdBusyText = '正在拉取最新消息…';
+        const first: MessagesResult = await this.api.messages(this.param.id, 200, false);
+        if (!this.alive || g !== this.gen) return;
+        acc = first.messages.slice();
+        this.total = first.total > acc.length ? first.total : acc.length;
+      }
+      let pages: number = 0;
+      const maxPages: number = 40;
+      while (acc.length > 0 && pages < maxPages) {
+        const oldestSeq: number = acc[0].seq;
+        if (oldestSeq <= 1) {
+          break;
+        }
+        const totalHint: number = this.total > acc.length ? this.total : acc.length;
+        this.cmdBusyText = '正在缓存历史消息（已拉取 ' + String(acc.length) + ' / ' + String(totalHint) + ' 条）…';
+        const r: MessagesResult = await this.api.messagesBefore(this.param.id, oldestSeq, 200, false);
+        if (!this.alive || g !== this.gen) return;
+        if (r.messages.length === 0) {
+          break;
+        }
+        if (r.total > this.total) {
+          this.total = r.total;
+        }
+        const prevLen: number = acc.length;
+        acc = mergeMessageList(r.messages, acc, false);
+        if (acc.length === prevLen) {
+          break;
+        }
+        pages++;
+        if (r.messages.length < 200 && acc.length >= this.total) {
+          break;
+        }
+      }
+      if (!this.alive || g !== this.gen) return;
+      await this.api.signAttachments(collectImageIds(acc));
+      if (!this.alive || g !== this.gen) return;
+      this.msgs = acc;
+      this.total = acc.length;
+      this.hasMore = false;
+      this.fullCached = true;
+      ChatCache.write(this.param.id, acc, acc.length, this.running, '', this.titleNow, true);
+      Haptics.success();
+      Toast.ok('已离线缓存全部 ' + String(acc.length) + ' 条消息');
+    } catch (e) {
+      if (this.alive && g === this.gen) {
+        Toast.err('下载全部缓存失败：' + (e as Error).message);
+      }
+    } finally {
+      this.cachingAll = false;
+      if (this.cmdBusyText.indexOf('缓存') >= 0 || this.cmdBusyText.indexOf('拉取最新') >= 0) {
+        this.cmdBusyText = '';
+      }
     }
   }
 
@@ -1039,7 +1460,7 @@ export struct ChatPage {
         if (rows[i].id === this.param.id) {
           this.pinned = rows[i].pinned === true;
           const pl: PlanState | undefined = rows[i].plan;
-          if (pl !== undefined) this.planActive = pl.active === true;
+          if (pl !== undefined) this.setPlanAnimated(pl.active === true);
           const a = rows[i].agents;
           if (a !== undefined && a.subagents.length > 0) this.agents = a.subagents;
           break;
@@ -1054,7 +1475,7 @@ export struct ChatPage {
     try {
       const st: PlanState = await this.api.plan(this.param.id);
       if (this.alive && g === this.gen) {
-        this.planActive = st.active === true;
+        this.setPlanAnimated(st.active === true);
       }
     } catch (e) {
     }
@@ -1067,7 +1488,7 @@ export struct ChatPage {
     try {
       const st: PlanState = await this.api.setPlan(this.param.id, nextActive);
       if (!this.alive || g !== this.gen) return;
-      this.planActive = st.active === true;
+      this.setPlanAnimated(st.active === true);
       Toast.ok(this.planActive ? '已开启计划模式' : '已退出计划模式');
     } catch (e) {
       Toast.err('切换计划模式失败：' + (e as Error).message);
@@ -1130,8 +1551,9 @@ export struct ChatPage {
     }
     if (!this.groupsLoaded || this.groups.length === 0) {
       this.groupsLoaded = false;
-      void this.loadModels();
     }
+    // 每次打开模型面板都静默同步一次服务端当前模型与推理强度，防止桌面切换或重入后高亮过期
+    void this.loadModels();
   }
 
   private async pickModel(groupId: string, modelId: string, effort: string, effortOnly: boolean): Promise<void> {
@@ -1471,9 +1893,33 @@ export struct ChatPage {
     return this.pendImgs.length > 0 || this.pendFiles.length > 0;
   }
 
+  private queueSignature(list: QueuedItem[]): string {
+    let out: string = '';
+    for (let i = 0; i < list.length; i++) {
+      out += list[i].id + ':' + list[i].text + '|';
+    }
+    return out;
+  }
+
   private applyQueue(list: QueuedItem[]): void {
-    this.queueItems = list;
-    if (this.pendFiles.length + list.length === 0) this.pendH = 0;
+    const changed: boolean = this.queueSignature(this.queueItems) !== this.queueSignature(list);
+    if (!changed) {
+      if (this.pendFiles.length + list.length === 0 && this.pendH !== 0) {
+        this.pendH = 0;
+      }
+      return;
+    }
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.queueItems = list;
+        if (this.pendFiles.length + list.length === 0) {
+          this.pendH = 0;
+        }
+      });
+    } catch (_e) {
+      this.queueItems = list;
+      if (this.pendFiles.length + list.length === 0) this.pendH = 0;
+    }
   }
 
   private pendCardHeight(): number {
@@ -1485,6 +1931,7 @@ export struct ChatPage {
     const outcome: ReorderOutcome | null = reorderPendList(this.pendFiles, this.queueItems, from, to);
     if (outcome === null) return;
     this.pendFiles = outcome.files;
+    Drafts.setFiles(this.param.id, outcome.files);
     Haptics.tap();
     if (!outcome.queueChanged) return;
     this.api.queueReorder(this.param.id, outcome.queueIds)
@@ -1548,14 +1995,30 @@ export struct ChatPage {
 
   private dropImg(i: number): void {
     if (i < 0 || i >= this.pendImgs.length) return;
-    this.pendImgs = this.pendImgs.filter((_: ImagePart, k: number) => k !== i);
+    const next: ImagePart[] = this.pendImgs.filter((_: ImagePart, k: number) => k !== i);
+    Drafts.setImages(this.param.id, next);
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.pendImgs = next;
+      });
+    } catch (_e) {
+      this.pendImgs = next;
+    }
   }
 
   private dropFile(i: number): void {
     if (i < 0 || i >= this.pendFiles.length) return;
     const next: FilePart[] = this.pendFiles.filter((_: FilePart, k: number) => k !== i);
-    this.pendFiles = next;
-    if (next.length + this.queueItems.length === 0) this.pendH = 0;
+    Drafts.setFiles(this.param.id, next);
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.pendFiles = next;
+        if (next.length + this.queueItems.length === 0) this.pendH = 0;
+      });
+    } catch (_e) {
+      this.pendFiles = next;
+      if (next.length + this.queueItems.length === 0) this.pendH = 0;
+    }
   }
 
   private async doQueueDrop(q: QueuedItem): Promise<void> {
@@ -1654,22 +2117,21 @@ export struct ChatPage {
   private async send(steerNow: boolean = false): Promise<void> {
     const text: string = this.draft.trim();
     if ((text === '' && !this.hasPend()) || this.sending) return;
+    if (this.composerExpanded) {
+      this.setComposerExpanded(false);
+    }
     this.attachOn = false;
     this.slashOpened = false;
     const runningNow: boolean = this.running;
-    if (runningNow && this.sessionBackend() !== 'dsh') {
-      Toast.info('当前引擎正在回复，请等待完成或先点击停止');
-      return;
-    }
     const mode: string = steerNow ? 'steer' : 'queue';
     const idem: string = this.pendingKey !== '' ? this.pendingKey : Api.newIdemKey();
     this.pendingKey = idem;
-    const route: string = (this.pendImgs.length > 0 || this.pendFiles.length > 0) ? 'outbox' : 'send';
     if (!Net.isOnline()) {
       if (!stashOfflineSend(this.param.id, text, this.pendImgs, this.pendFiles, idem)) return;
       this.rescue = Outbox.mine(this.param.id);
       this.draft = '';
       Drafts.set(this.param.id, '');
+      Drafts.clearAttachments(this.param.id);
       this.pendImgs = [];
       this.pendFiles = [];
       this.pendH = 0;
@@ -1677,23 +2139,41 @@ export struct ChatPage {
     }
     Haptics.soft();
     this.sending = true;
-    const imgs: ImagePart[] = this.pendImgs;
-    const files: FilePart[] = this.pendFiles;
-    this.draft = '';
-    Drafts.set(this.param.id, '');
+    const imgs: ImagePart[] = this.pendImgs.slice();
+    const files: FilePart[] = this.pendFiles.slice();
+    const sentDraft: string = this.draft;
+    const sendStartedAt: number = Date.now();
+    const prevLastSeq: number = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1].seq : 0;
     try {
       await dispatchOnlineSend(this.api, this.param.id, text, imgs, files, mode, idem, runningNow);
-      this.pendImgs = [];
-      this.pendFiles = [];
-      if (this.queueItems.length === 0) this.pendH = 0;
-      this.pendingKey = '';
-      if (this.kbSettleTimer >= 0) {
-        clearTimeout(this.kbSettleTimer);
-        this.kbSettleTimer = -1;
+      if (runningNow && !steerNow) {
+        if (imgs.length > 0) {
+          const thumbs: string[] = [];
+          for (let k = 0; k < imgs.length && thumbs.length < 4; k++) {
+            thumbs.push('data:' + imgs[k].mediaType + ';base64,' + imgs[k].data);
+          }
+          this.localQueueThumbs.set('sig:' + text.trim() + '|' + String(imgs.length), thumbs);
+        }
+        Toast.ok(imgs.length > 0 ? ('已加入待发送队列（含 ' + String(imgs.length) + ' 张图）') : '已加入待发送队列');
       }
-      this.kbScrolling = false;
-      this.kbAnchorY = -1;
-      this.kbAnchorBasePad = 0;
+      // 仅在服务端明确受理成功后才清空草稿与附件，防止弱网/超时失败导致用户辛辛苦苦码好的文字丢失
+      if (this.draft === sentDraft || this.draft.trim() === text) {
+        this.draft = '';
+        Drafts.set(this.param.id, '');
+      }
+      Drafts.clearAttachments(this.param.id);
+      try {
+        this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+          this.pendImgs = [];
+          this.pendFiles = [];
+          if (this.queueItems.length === 0) this.pendH = 0;
+        });
+      } catch (_e) {
+        this.pendImgs = [];
+        this.pendFiles = [];
+        if (this.queueItems.length === 0) this.pendH = 0;
+      }
+      this.pendingKey = '';
       this.atBottom = true;
       await this.refreshSoft();
       setTimeout(() => {
@@ -1702,25 +2182,80 @@ export struct ChatPage {
         if (this.kbH > 0) {
           setTimeout(() => {
             if (!this.alive || this.kbH <= 0) return;
-            const yNow: number = this.scroller.currentOffset()?.yOffset ?? 0;
-            const basePad: number = this.padForKb(0);
-            const kbDelta: number = this.padForKb(this.kbH) - basePad;
-            this.kbAnchorBasePad = basePad;
-            this.kbAnchorY = Math.max(0, yNow - kbDelta);
-          }, 80);
+            const nextLift: number = this.computeTargetBubbleLift(this.kbH);
+            try {
+              this.getUIContext().animateTo(Motion.kbSlotAnim(12, this.motionMode), () => {
+                this.kbVisualLift = nextLift;
+              });
+            } catch (_e) {
+              this.kbVisualLift = nextLift;
+            }
+          }, 50);
         }
-      }, 60);
+      }, 48);
     } catch (e) {
-      this.err = (e as Error).message;
-      this.retryText = text;
-      this.showErrCard('', this.err, Date.now());
-      if (text !== '' || imgs.length > 0) {
-        if (Outbox.remember(this.param.id, text, toStashImages(imgs), idem, route)) {
-          this.rescue = Outbox.mine(this.param.id);
-        } else {
-          Toast.err('消息没能存到手机本地，请检查存储空间后再重试');
+      const errMsg: string = (e as Error).message ?? '';
+      // 回包丢包/超时二次对账：若服务端消息流或队列已真实收到本条消息，则静默按发送成功落盘，杜绝“已发出却误报失败”
+      const isHardReject: boolean = errMsg.indexOf('HTTP 400') >= 0 || errMsg.indexOf('HTTP 401') >= 0 ||
+        errMsg.indexOf('HTTP 403') >= 0 || errMsg.indexOf('HTTP 413') >= 0 ||
+        errMsg.startsWith('这台电脑拒绝') || errMsg.startsWith('还没连上');
+      let confirmedDelivered: boolean = false;
+      if (!isHardReject && Net.isOnline() && this.alive) {
+        try {
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(resolve, 550);
+          });
+          if (this.alive) {
+            const check: MessagesResult = await this.api.messages(this.param.id, 12, this.compactHistory);
+            if (hasDeliveredMessageInSnapshot(check, text, imgs.length, prevLastSeq, sendStartedAt)) {
+              confirmedDelivered = true;
+            }
+          }
+        } catch (_verifyErr) {
         }
       }
+      if (confirmedDelivered) {
+        if (this.draft === sentDraft || this.draft.trim() === text) {
+          this.draft = '';
+          Drafts.set(this.param.id, '');
+        }
+        Drafts.clearAttachments(this.param.id);
+        try {
+          this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+            this.pendImgs = [];
+            this.pendFiles = [];
+            if (this.queueItems.length === 0) this.pendH = 0;
+          });
+        } catch (_e2) {
+          this.pendImgs = [];
+          this.pendFiles = [];
+          if (this.queueItems.length === 0) this.pendH = 0;
+        }
+        this.pendingKey = '';
+        this.atBottom = true;
+        Toast.ok('已发送');
+        await this.refreshSoft();
+        setTimeout(() => {
+          if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
+        }, 48);
+        return;
+      }
+      this.err = errMsg;
+      this.retryText = text;
+      // 发送失败时严格保留输入框文字、待发图片/文件与幂等键，同时刷新本地草稿持久化，零丢失可直接点重发
+      if (this.draft.trim() === '' && text !== '') {
+        this.draft = sentDraft !== '' ? sentDraft : text;
+      }
+      Drafts.set(this.param.id, this.draft);
+      if (this.pendImgs.length === 0 && imgs.length > 0) {
+        this.pendImgs = imgs;
+      }
+      if (this.pendFiles.length === 0 && files.length > 0) {
+        this.pendFiles = files;
+      }
+      Drafts.setAttachments(this.param.id, this.pendImgs, this.pendFiles);
+      this.showErrCard('', this.err, Date.now());
+      Toast.err('发送失败，文字与附件已保留，可直接重试');
     } finally {
       this.sending = false;
     }
@@ -1743,7 +2278,15 @@ export struct ChatPage {
       if (room <= 0) { Toast.ok('一次最多 9 个附件'); return; }
       const parts: ImagePart[] = await pickImages(room);
       if (parts.length > 0) {
-        this.pendImgs = this.pendImgs.concat(parts);
+        const next: ImagePart[] = this.pendImgs.concat(parts);
+        Drafts.setImages(this.param.id, next);
+        try {
+          this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+            this.pendImgs = next;
+          });
+        } catch (_e) {
+          this.pendImgs = next;
+        }
         Haptics.tap();
         this.err = '';
       }
@@ -1760,7 +2303,15 @@ export struct ChatPage {
       const parts: FilePart[] | null = await pickLocalFileParts(room);
       if (parts === null) return;
       if (parts.length === 0) { this.err = '选中的文件为空或超过 8 MB'; return; }
-      this.pendFiles = this.pendFiles.concat(parts);
+      const next: FilePart[] = this.pendFiles.concat(parts);
+      Drafts.setFiles(this.param.id, next);
+      try {
+        this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+          this.pendFiles = next;
+        });
+      } catch (_e) {
+        this.pendFiles = next;
+      }
       Haptics.tap();
       this.err = '';
     } catch (e) {
@@ -1776,7 +2327,15 @@ export struct ChatPage {
       const parts: ImagePart[] | null = await captureCameraParts(AppCtx.ability());
       if (parts === null) return;
       if (parts.length === 0) { this.err = '拍到的照片读不出来'; return; }
-      this.pendImgs = this.pendImgs.concat(parts);
+      const next: ImagePart[] = this.pendImgs.concat(parts);
+      Drafts.setImages(this.param.id, next);
+      try {
+        this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+          this.pendImgs = next;
+        });
+      } catch (_e) {
+        this.pendImgs = next;
+      }
       Haptics.tap();
       this.err = '';
     } catch (e) {
@@ -1844,9 +2403,12 @@ export struct ChatPage {
       if (this.msgs[i].seq === m.seq) { idx = i; break; }
     }
     this.searchOn = false;
+    this.mapOn = false;
+    this.lastVisibleSeq = m.seq;
+    this.atBottom = idx >= this.msgs.length - 1;
     const off: number = this.hasMore ? 2 : 1;
     setTimeout(() => {
-      try { this.scroller.scrollToIndex(idx + off); } catch (e) {}
+      try { this.scroller.scrollToIndex(idx + off, true, ScrollAlign.CENTER); } catch (e) {}
     }, 120);
   }
 
@@ -1890,11 +2452,22 @@ export struct ChatPage {
     return this.sessionBackend() !== 'dsh';
   }
 
+  private headerEffortLabel(): string {
+    const e: string = this.curEffort.trim().toLowerCase();
+    if (e === '') return '';
+    if (e === 'xhigh' || e === 'extra' || e === 'max') return 'Extra';
+    if (e === 'high') return 'High';
+    if (e === 'medium' || e === 'med') return 'Med';
+    if (e === 'low') return 'Low';
+    return this.curEffort.trim();
+  }
+
   private headerSubtitle(): string {
     const linkTag: string = formatLinkBadge(this.online, this.linkMode, this.linkEncrypted);
     const engineTag: string = this.isExternalBackend() ? (backendLabelOf(this.sessionBackend()) + ' · ') : '';
     if (this.curModel !== '') {
-      return this.curModel + ' · ' + engineTag + linkTag;
+      // 有模型名时直接呈现模型名，思考强度由独立不截断微标呈现，彻底解决长模型名挤掉推理强度的问题
+      return this.curModel;
     }
     if (this.loading) {
       return '拉取中… · ' + engineTag + linkTag;
@@ -1910,12 +2483,98 @@ export struct ChatPage {
     return this.padForKb(this.kbH);
   }
 
-  /** 列表底部真实占位高度：由 listKbPad 独立控制，配合软键盘弹收做惯性错拍跟推 */
+  /**
+   * 底部输入区在任务步骤卡与排队抽屉处于折叠静息态时的确定性占位高度：
+   * 注意 `this.inputH` 已完整包含输入框内部待发图片条（PendingImages）的高度，绝不重复叠加 74vp，
+   * 保证导入图片时最下气泡底边与输入框上沿严丝合缝贴合。
+   */
+  private restingDockHeight(): number {
+    let h: number = this.inputH > 0 ? this.inputH : 108;
+    if (this.planActive) {
+      h += 42;
+    }
+    if (this.cmdBusyText !== '' && !this.attachOn) {
+      h += 38;
+    }
+    if (this.tasks.length > 0 && !this.attachOn) {
+      h += 46;
+    }
+    if (this.pendFiles.length + this.queueItems.length > 0) {
+      h += 46;
+    }
+    if (this.rescue.length > 0) {
+      h += 54;
+    }
+    return h;
+  }
+
+  /** 列表底部真实占位高度：固定采用静息底部安全边距与折叠态停靠高度，展开/收起抽屉与键盘开合全程零重排跳变 */
   private listBottomSpacerHeight(): number {
-    const dockH: number = this.bottomStackH > 0
-      ? this.bottomStackH
-      : ((this.inputH > 0 ? this.inputH : 108) + this.pendH);
-    return dockH + this.padForKb(this.listKbPad) + 6;
+    return this.restingDockHeight() + this.padForKb(0) + 6;
+  }
+
+  /** 原地展开编辑态的自适应 TextArea 高度：自动避让顶栏、键盘、待发图片与快捷指令面板 */
+  private expandedTextAreaHeight(): number {
+    const vh: number = this.pageH > 260 ? this.pageH : 780;
+    const kbGap: number = this.kbH > 0 ? this.kbH : 0;
+    const topReserve: number = this.topInset + 72;
+    const bottomReserve: number = this.padForKb(0) + kbGap + 14;
+    const extraH: number = (this.pendImgs.length > 0 ? 74 : 0) + (this.attachOn ? 186 : 0);
+    const chromeH: number = 50 + 48 + 14 + extraH;
+    const maxAvail: number = Math.max(128, vh - topReserve - bottomReserve - chromeH);
+    if (kbGap > 0) {
+      return Math.min(maxAvail, 360);
+    }
+    return Math.min(maxAvail, Math.max(240, Math.round(vh * 0.54)));
+  }
+
+  private draftStatsText(): string {
+    if (this.draft.length === 0) {
+      return '回车换行';
+    }
+    const lines: number = this.draft.split('\n').length;
+    return String(this.draft.length) + ' 字 · ' + String(lines) + ' 行';
+  }
+
+  private setComposerExpanded(next: boolean): void {
+    if (this.composerExpanded === next && this.expandDragY === 0) {
+      return;
+    }
+    if (next) {
+      Haptics.tap();
+    } else {
+      Haptics.soft();
+    }
+    this.expandIconTrigger += 1;
+    try {
+      this.getUIContext().animateTo({ duration: Motion.emph, curve: Motion.std }, () => {
+        this.composerExpanded = next;
+        this.expandDragY = 0;
+      });
+    } catch (_e) {
+      this.composerExpanded = next;
+      this.expandDragY = 0;
+    }
+  }
+
+  private clearDraftFromExpanded(): void {
+    if (this.draft === '') {
+      return;
+    }
+    if (this.draft.length > 40) {
+      Haptics.warn();
+      AppCtx.confirm('清空当前输入', '已输入 ' + String(this.draft.length) + ' 字，确定要清空吗？', '清空', () => {
+        this.draft = '';
+        this.pendingKey = '';
+        Drafts.set(this.param.id, '');
+        Toast.ok('已清空');
+      }, true);
+      return;
+    }
+    Haptics.soft();
+    this.draft = '';
+    this.pendingKey = '';
+    Drafts.set(this.param.id, '');
   }
 
   private ctxUsed(): number {
@@ -1941,6 +2600,10 @@ export struct ChatPage {
     if (this.mdCache.size > 160) this.mdCache.clear();
     this.mdCache.set(key, blocks);
     return blocks;
+  }
+
+  private historyMsgs(): Message[] {
+    return this.msgs.length > 1 ? this.msgs.slice(0, this.msgs.length - 1) : [];
   }
 
   private shouldAnimateBubble(m: Message): boolean {
@@ -2080,19 +2743,52 @@ export struct ChatPage {
   }
 
   @Builder
+  private messageMapSheetBuilder() {
+    MessageMapSheet({
+      msgs: this.msgs,
+      total: this.total,
+      currentSeq: this.lastVisibleSeq,
+      hasMore: this.hasMore,
+      onJump: (m: Message): void => { this.jumpToMessage(m); },
+      onManage: (m: Message): void => {
+        this.mapOn = false;
+        this.menuMsg = m;
+        setTimeout(() => {
+          if (this.alive) this.msgMenuOn = true;
+        }, 160);
+      },
+      onLoadAll: (): void => {
+        this.mapOn = false;
+        void this.downloadFullSessionCache();
+      },
+      onClose: (): void => { this.mapOn = false; }
+    })
+  }
+
+  @Builder
   private chatMenuBuilder() {
     ChatMenuPopup({
       pinned: this.pinned,
+      fullCached: this.fullCached,
       backendId: this.sessionBackend(),
       caps: this.sessionCaps(),
       onOpenExtras: (mode: string): void => { this.openExtras(mode); },
       onStartRename: (): void => { this.hideKb(); this.renaming = true; },
       onTogglePin: (): void => { void this.togglePinSession(); },
       onForkSession: (): void => { void this.forkWholeSession(); },
+      onOpenMap: (): void => {
+        this.hideKb();
+        Haptics.tap();
+        this.mapOn = true;
+      },
       onOpenSearch: (): void => {
         this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
           this.searchOn = true;
         });
+      },
+      onDownloadAll: (): void => {
+        this.hideKb();
+        void this.downloadFullSessionCache();
       },
       onExportMd: (): void => { void this.exportMd(); },
       onOpenPresets: (): void => { this.openPresetsPage(); },
@@ -2113,90 +2809,6 @@ export struct ChatPage {
       this.bigImgGeoId = '';
       this.bigImg = url;
     }
-  }
-
-  private buildComposerEffect(): VisualEffect {
-    if (!this.hdsOn) {
-      const offLight: hdsEffect.PointLightEffect = {
-        sourceType: hdsEffect.PointLightSourceType.NONE,
-        illuminatedType: hdsEffect.PointLightIlluminatedType.NONE
-      };
-      return new hdsEffect.HdsEffectBuilder()
-        .pointLight(offLight)
-        .pressShadow(hdsEffect.PressShadowType.NONE)
-        .buildEffect();
-    }
-    const lightOpts: hdsEffect.PointLightOptions = {
-      color: this.themeDark ? '#CCFFFFFF' : '#FFFFFFFF',
-      intensity: this.composerPressed ? 1.45 : 0.92,
-      height: 46,
-      bloom: this.composerPressed ? 0.85 : 0.42
-    };
-    const lightEff: hdsEffect.PointLightEffect = {
-      sourceType: hdsEffect.PointLightSourceType.BRIGHT,
-      illuminatedType: hdsEffect.PointLightIlluminatedType.DEFAULT_FEATHERING_BORDER,
-      options: lightOpts
-    };
-    return new hdsEffect.HdsEffectBuilder()
-      .pointLight(lightEff)
-      .pressShadow(hdsEffect.PressShadowType.BLEND_GRADIENT)
-      .buildEffect();
-  }
-
-  @Builder
-  private composerGlowOverlay() {
-    Stack() {
-      // 1. 沉浸光感非均一折射高光与顶边晶体棱线
-      if (this.hdsOn) {
-        Row()
-          .width('100%')
-          .height('100%')
-          .linearGradient({
-            angle: 155,
-            colors: this.themeDark
-              ? [['#1AFFFFFF', 0.0], ['#06FFFFFF', 0.32], ['#00FFFFFF', 0.66], ['#0D94B8FF', 1.0]]
-              : [['#38FFFFFF', 0.0], ['#10FFFFFF', 0.34], ['#00FFFFFF', 0.68], ['#0F3B6EF6', 1.0]]
-          })
-          .hitTestBehavior(HitTestMode.None)
-
-        Row()
-          .width('86%')
-          .height(1)
-          .linearGradient({
-            angle: 90,
-            colors: [
-              ['#00FFFFFF', 0.0],
-              [this.themeDark ? '#4DFFFFFF' : '#CCFFFFFF', 0.5],
-              ['#00FFFFFF', 1.0]
-            ]
-          })
-          .position({ x: '7%', y: 0 })
-          .hitTestBehavior(HitTestMode.None)
-
-        // 2. 点击跟手径向高光晕染
-        Row()
-          .width('100%')
-          .height('100%')
-          .radialGradient({
-            center: [String(this.composerTouchXPct) + '%', String(this.composerTouchYPct) + '%'],
-            radius: 150,
-            colors: this.themeDark
-              ? [['#42FFFFFF', 0.0], ['#1CA6C8FF', 0.42], ['#00FFFFFF', 1.0]]
-              : [['#85FFFFFF', 0.0], ['#303B6EF6', 0.42], ['#00FFFFFF', 1.0]]
-          })
-          .opacity(this.composerPressed ? 1 : 0)
-          .animation(Motion.flagshipSnappy())
-          .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 3. AI 待回复多风格液态水波纹（仅挂载在输入框上）
-      if (this.isComposerFlowActive()) {
-        AiFlowGlow({ radius: Tokens.rCard, glowOpacity: 0.62, variant: this.flowVariant })
-      }
-    }
-    .width('100%')
-    .height('100%')
-    .hitTestBehavior(HitTestMode.None)
   }
 
   /** HDS 标题栏内容：放回 HdsNavDestination.titleBar 以激活 HarmonyOS 6 真实沉浸光感材质，并保持四控件单行水平居中对齐 */
@@ -2220,12 +2832,18 @@ export struct ChatPage {
           HeaderTitleCapsule({
             title: this.titleNow !== '' ? this.titleNow : '会话',
             subtitle: this.headerSubtitle(),
+            effortLabel: this.headerEffortLabel(),
             linkState: resolveLinkState(this.online, this.linkMode),
             immersive: this.immersiveOn(),
+            prevSessionTitle: this.adjacentSessionTitle(-1),
+            nextSessionTitle: this.adjacentSessionTitle(1),
             onTap: (): void => {
               if (!this.sessionCaps().modelSwitch) return;
               this.hideKb();
               this.openModels();
+            },
+            onSwitchSession: (dir: number): void => {
+              this.switchToAdjacentSession(dir);
             }
           })
             .layoutWeight(1)
@@ -2315,8 +2933,8 @@ export struct ChatPage {
           .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
         }
 
-        // 消息流列表（L4 宽屏/折叠屏居中限宽 760vp）
-        List({ space: 0, scroller: this.scroller }) {
+        // 消息流列表（L4 宽屏/折叠屏居中限宽 760vp；首帧以 initialIndex 直达底部，零顶闪）
+        List({ space: 0, initialIndex: this.initListIdx, scroller: this.scroller }) {
           ListItem() { Row().width('100%').height(this.listTopSpacerHeight()) }
 
           if (this.hasMore) {
@@ -2344,7 +2962,7 @@ export struct ChatPage {
             }
           }
 
-          ForEach(this.msgs, (m: Message, i: number) => {
+          ForEach(this.historyMsgs(), (m: Message, i: number) => {
             ListItem() {
               Column() {
                 Column() {
@@ -2360,7 +2978,7 @@ export struct ChatPage {
                   ChatBubbleItem({
                     msg: m,
                     blocks: m.text !== '' ? this.blocksOf(m) : [],
-                    isStreaming: this.isTailStreaming(m),
+                    isStreaming: false,
                     canFork: this.sessionCaps().fork,
                     api: this.api,
                     onPreviewImage: (url: string, geoId: string): void => { this.openBigImg(url, geoId); },
@@ -2383,7 +3001,46 @@ export struct ChatPage {
               : TransitionEffect.IDENTITY)
           }, (m: Message) => buildMsgForEachKey(m))
 
-          if (this.running) {
+          // 活跃尾部气泡独立驻留 ListItem：流式更新原地刷新属性，彻底消除 ForEach 销毁重建导致的底部跳变与上方气泡闪现
+          if (this.msgs.length > 0) {
+            ListItem() {
+              Column() {
+                Column() {
+                  if (this.showDayHeader(this.msgs.length - 1, this.msgs[this.msgs.length - 1])) {
+                    Text(dayLabel(this.msgs[this.msgs.length - 1].time))
+                      .fontSize(Tokens.fsCaption)
+                      .fontColor(Tokens.dim2)
+                      .backgroundColor(Tokens.chip)
+                      .borderRadius(Tokens.rPill)
+                      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                      .margin({ top: 10, bottom: 8 })
+                  }
+                  ChatBubbleItem({
+                    msg: this.msgs[this.msgs.length - 1],
+                    blocks: this.msgs[this.msgs.length - 1].text !== ''
+                      ? this.blocksOf(this.msgs[this.msgs.length - 1])
+                      : [],
+                    isStreaming: this.isTailStreaming(this.msgs[this.msgs.length - 1]),
+                    canFork: this.sessionCaps().fork,
+                    api: this.api,
+                    onPreviewImage: (url: string, geoId: string): void => { this.openBigImg(url, geoId); },
+                    onFork: (target: Message): void => { void this.forkAt(target); },
+                    onLongPress: (target: Message): void => {
+                      this.menuMsg = target;
+                      this.msgMenuOn = true;
+                    }
+                  })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .constraintSize({ maxWidth: this.wideScreen ? 760 : 9999 })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Center)
+            }
+          }
+
+          if (this.shouldShowTypingBubble()) {
             ListItem() {
               Column() {
                 Column() {
@@ -2425,36 +3082,100 @@ export struct ChatPage {
             }
           }
 
-          ListItem() { Row().width('100%').height(this.listBottomSpacerHeight()) }
+          ListItem() {
+            Row().width('100%').height(this.listBottomSpacerHeight())
+          }
+          .onAreaChange((_oldVal: Area, newVal: Area) => {
+            const py: number = Number(newVal.position.y);
+            if (Number.isFinite(py) && py > 0) {
+              this.tailMarkerY = py;
+              if (this.kbH > 0 && this.atBottom) {
+                const nextLift: number = this.computeTargetBubbleLift(this.kbH);
+                if (Math.abs(nextLift - this.kbVisualLift) > 1.5) {
+                  try {
+                    this.getUIContext().animateTo(Motion.kbSlotAnim(14, this.motionMode), () => {
+                      this.kbVisualLift = nextLift;
+                    });
+                  } catch (_e) {
+                    this.kbVisualLift = nextLift;
+                  }
+                }
+              }
+            }
+          })
         }
         .width('100%')
         .height('100%')
         .padding({ left: 14, right: 14 })
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
-        .onDidScroll(() => {
-          if (!this.kbScrolling) {
-            try { this.atBottom = this.scroller.isAtEnd(); } catch (e) {}
+        .animation(null)
+        .opacity(this.listReady ? 1 : 0)
+        .animation({ duration: 90, curve: Motion.std })
+        .onAppear(() => {
+          if (!this.listReady && this.msgs.length > 0) {
+            this.revealAtBottomNow();
           }
         })
-        .onTouch((e: TouchEvent) => {
-          if (e.type === TouchType.Down) {
-            this.kbScrolling = false;
-            this.kbAnchorY = -1;
-            this.kbAnchorBasePad = 0;
+        .translate({ y: -this.kbVisualLift })
+        .onScrollFrameBegin((offset: number, _state: ScrollState) => {
+          if (this.kbH > 0) {
+            let curY: number = 0;
+            try {
+              curY = this.scroller.currentOffset()?.yOffset ?? 0;
+            } catch (_e) {
+              curY = 0;
+            }
+            if (offset < 0 && curY <= 0.5 && this.kbVisualLift > 0) {
+              const nextLift: number = Math.max(0, this.kbVisualLift + offset);
+              const consumed: number = nextLift - this.kbVisualLift;
+              this.kbVisualLift = nextLift;
+              return { offsetRemain: offset - consumed };
+            }
+            if (offset > 0 && this.scroller.isAtEnd()) {
+              const maxLift: number = this.computeTargetBubbleLift(this.kbH);
+              if (this.kbVisualLift < maxLift) {
+                const nextLift: number = Math.min(maxLift, this.kbVisualLift + offset);
+                const consumed: number = nextLift - this.kbVisualLift;
+                this.kbVisualLift = nextLift;
+                return { offsetRemain: offset - consumed };
+              }
+            }
           }
+          return { offsetRemain: offset };
+        })
+        .onScrollIndex((start: number, end: number) => {
+          if (this.msgs.length === 0) return;
+          const off: number = this.hasMore ? 2 : 1;
+          const mid: number = Math.floor((start + end) / 2) - off;
+          const clamped: number = Math.max(0, Math.min(this.msgs.length - 1, mid));
+          this.lastVisibleSeq = this.msgs[clamped].seq;
+        })
+        .onDidScroll(() => {
+          try {
+            const atEnd: boolean = this.scroller.isAtEnd();
+            if (this.kbH > 0) {
+              const maxLift: number = this.computeTargetBubbleLift(this.kbH);
+              this.atBottom = atEnd && (maxLift <= 1 || this.kbVisualLift >= maxLift - 4);
+            } else {
+              this.atBottom = atEnd;
+            }
+          } catch (e) {}
         })
         .hitTestBehavior(HitTestMode.Transparent)
 
-        // 顶部柔和渐隐/非沉浸回退衬板（四枚顶栏控件已归位至 HdsNavDestination.titleBar 以启用真实沉浸光感）
-        if (!this.bigEditOn && this.extrasMode === '' && !this.searchOn && !this.webConsoleOn) {
-          ChatTopBackdrop({
-            immersive: this.immersiveOn(),
-            topInset: this.topInset
-          })
+        if (this.composerExpanded) {
+          Row()
+            .width('100%')
+            .height('100%')
+            .backgroundColor(this.themeDark ? '#78000000' : '#3A000000')
+            .transition(TransitionEffect.OPACITY.animation({ duration: Motion.move, curve: Motion.std }))
+            .onClick(() => {
+              this.setComposerExpanded(false);
+            })
         }
 
-        // 底部输入总成（L4 居中限宽 760vp）
+        // 底部输入总成（L4 居中限宽 760vp，各层级按 kbSlot0..3 依次排排队物理耦合）
         Stack({ alignContent: Alignment.Bottom }) {
           Row()
             .width('100%')
@@ -2476,97 +3197,239 @@ export struct ChatPage {
 
           Column() {
             Column() {
-              if (this.err !== '') {
-                Text(this.err)
-                  .fontSize(Tokens.fsFoot)
-                  .fontColor(Tokens.err)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%')
-                  .padding({ left: 4, bottom: 6 })
-              }
+              if (!this.composerExpanded) {
+                Column() {
+                  if (this.err !== '') {
+                    Text(this.err)
+                      .fontSize(Tokens.fsFoot)
+                      .fontColor(Tokens.err)
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                      .padding({ left: 4, bottom: 6 })
+                  }
 
-              if (this.asks.length > 0) {
-                Column({ space: 6 }) {
-                  ForEach(this.asks, (a: PendingAsk) => {
-                    AskQuestionCard({
-                      ask: a,
-                      onSubmit: (callId: string, answers: AskAnswer[]): void => {
-                        void this.submitAskAnswers(callId, answers);
+                  if (this.asks.length > 0) {
+                    Column({ space: 6 }) {
+                      ForEach(this.asks, (a: PendingAsk) => {
+                        AskQuestionCard({
+                          ask: a,
+                          onSubmit: (callId: string, answers: AskAnswer[]): void => {
+                            void this.submitAskAnswers(callId, answers);
+                          }
+                        })
+                      }, (a: PendingAsk) => a.callId + '_' + String(a.questions.length))
+                    }
+                    .width('100%')
+                    .margin({ bottom: 8 })
+                  }
+
+                  if (this.rescue.length > 0) {
+                    OutboxRescueCard({
+                      count: this.rescue.length,
+                      firstText: this.rescue[0].text,
+                      busy: this.rescueBusy,
+                      onResend: (): void => { void this.resendRescue(); },
+                      onDismiss: (): void => { this.dismissRescue(); }
+                    })
+                  }
+
+                  if (this.pendFiles.length + this.queueItems.length > 0) {
+                    PendingBoard({
+                      rows: buildPendRows(this.pendFiles, this.queueItems, this.localQueueThumbs),
+                      cardH: this.pendCardHeight(),
+                      onFire: (r: PendRow): void => { this.fireRow(r); },
+                      onEdit: (r: PendRow): void => {
+                        const q: QueuedItem | null = this.queueById(r.id);
+                        if (q !== null) this.doQueueEdit(q);
+                      },
+                      onRemove: (r: PendRow): void => { this.dropRow(r); },
+                      onMove: (from: number, to: number): void => { this.pendMove(from, to); },
+                      onHeight: (h: number): void => {
+                        if (Math.abs(h - this.pendH) > 1) {
+                          this.pendH = h;
+                        }
+                      },
+                      onPreviewImage: (url: string): void => {
+                        this.openBigImg(url, '');
                       }
                     })
-                  }, (a: PendingAsk) => a.callId + '_' + String(a.questions.length))
-                }
-                .width('100%')
-                .margin({ bottom: 8 })
-              }
-
-              if (this.rescue.length > 0) {
-                OutboxRescueCard({
-                  count: this.rescue.length,
-                  firstText: this.rescue[0].text,
-                  busy: this.rescueBusy,
-                  onResend: (): void => { void this.resendRescue(); },
-                  onDismiss: (): void => { this.dismissRescue(); }
-                })
-              }
-
-              if (this.pendFiles.length + this.queueItems.length > 0) {
-                PendingBoard({
-                  rows: buildPendRows(this.pendFiles, this.queueItems),
-                  cardH: this.pendCardHeight(),
-                  onFire: (r: PendRow): void => { this.fireRow(r); },
-                  onEdit: (r: PendRow): void => {
-                    const q: QueuedItem | null = this.queueById(r.id);
-                    if (q !== null) this.doQueueEdit(q);
-                  },
-                  onRemove: (r: PendRow): void => { this.dropRow(r); },
-                  onMove: (from: number, to: number): void => { this.pendMove(from, to); },
-                  onHeight: (h: number): void => {
-                    if (Math.abs(h - this.pendH) > 1) {
-                      this.pendH = h;
-                      if (h > 0 && this.atBottom) {
-                        setTimeout(() => {
-                          if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
-                        }, 40);
-                      }
-                    }
                   }
-                })
-              }
-
-              if (this.tasks.length > 0 && !this.attachOn) {
-                TaskStepsCard({
-                  tasks: this.tasks,
-                  running: this.running
-                })
-              }
-
-              if (this.planActive) {
-                PlanModeBanner({
-                  busy: this.planBusy,
-                  onClose: (): void => { void this.togglePlanMode(false); }
-                })
-              }
-
-              if (this.cmdBusyText !== '' && !this.attachOn) {
-                Row({ space: 8 }) {
-                  LoadingProgress().width(14).height(14).color(Tokens.accent)
-                  Text(this.cmdBusyText)
-                    .fontSize(Tokens.fsCaption)
-                    .fontColor(Tokens.accent)
-                    .layoutWeight(1)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .width('100%')
-                .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-                .margin({ bottom: 8 })
-                .borderRadius(Tokens.rMd)
-                .backgroundColor(Tokens.accentSoft)
+                .translate({ y: -this.kbSlot3 })
+
+                Column() {
+                  if (this.tasks.length > 0 && !this.attachOn) {
+                    TaskStepsCard({
+                      tasks: this.tasks,
+                      running: this.running,
+                      onDismiss: (): void => { this.dismissTasksNow(); }
+                    })
+                  }
+                }
+                .width('100%')
+                .translate({ y: -this.kbSlot2 })
+
+                Column() {
+                  if (this.planActive) {
+                    PlanModeBanner({
+                      busy: this.planBusy,
+                      onClose: (): void => { void this.togglePlanMode(false); }
+                    })
+                  }
+
+                  if (this.cmdBusyText !== '' && !this.attachOn) {
+                    Row({ space: 8 }) {
+                      LoadingProgress().width(14).height(14).color(Tokens.accent)
+                      Text(this.cmdBusyText)
+                        .fontSize(Tokens.fsCaption)
+                        .fontColor(Tokens.accent)
+                        .layoutWeight(1)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .width('100%')
+                    .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                    .margin({ bottom: 8 })
+                    .borderRadius(Tokens.rMd)
+                    .backgroundColor(Tokens.accentSoft)
+                    .transition(Motion.panelTransition(this.motionMode))
+                  }
+                }
+                .width('100%')
+                .translate({ y: -this.kbSlot1 })
               }
 
-              Column() {
+              Stack({ alignContent: Alignment.TopStart }) {
+                // 底层：零高度溢出容器承接 Canvas 流光，绝不参与 Stack 高度撑开，彻底消除反复点「+」时的高度反馈环与空白错位
+                Column() {
+                  if (this.isComposerFlowActive()) {
+                    AiFlowGlow({
+                      boxH: this.composerH,
+                      radius: Tokens.rCard,
+                      glowOpacity: 0.78,
+                      variant: this.flowVariant
+                    })
+                  }
+                }
+                .width('100%')
+                .height(0)
+                .clip(false)
+                .hitTestBehavior(HitTestMode.None)
+
+                // 顶部细腻晶体棱线
+                if (this.hdsOn) {
+                  Row()
+                    .width('86%')
+                    .height(1)
+                    .linearGradient({
+                      angle: 90,
+                      colors: [
+                        ['#00FFFFFF', 0.0],
+                        [this.themeDark ? '#42FFFFFF' : '#B8FFFFFF', 0.5],
+                        ['#00FFFFFF', 1.0]
+                      ]
+                    })
+                    .position({ x: '7%', y: 0 })
+                    .hitTestBehavior(HitTestMode.None)
+                }
+
+                Column() {
+                  if (this.composerExpanded) {
+                  Column() {
+                    Row()
+                      .width(36)
+                      .height(4)
+                      .borderRadius(Tokens.rPill)
+                      .backgroundColor(Tokens.line)
+                      .margin({ top: 2, bottom: 6 })
+
+                    Row({ space: 8 }) {
+                      Text('长文编辑')
+                        .fontSize(Tokens.fsBody)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Tokens.fg)
+
+                      Text(this.draftStatsText())
+                        .fontSize(Tokens.fsCaption)
+                        .fontFamily('monospace')
+                        .fontColor(Tokens.dim2)
+                        .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                        .borderRadius(Tokens.rPill)
+                        .backgroundColor(Mat.subCardBg(this.hdsOn))
+
+                      Blank()
+
+                      if (this.draft !== '') {
+                        Text('清空')
+                          .fontSize(Tokens.fsCaption)
+                          .fontColor(Tokens.dim)
+                          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                          .borderRadius(Tokens.rPill)
+                          .backgroundColor(Mat.subCardBg(this.hdsOn))
+                          .border(Mat.subCardBorder(this.hdsOn))
+                          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                          .onClick(() => {
+                            this.clearDraftFromExpanded();
+                          })
+                      }
+
+                      Stack({ alignContent: Alignment.Center }) {
+                        SymbolGlyph($r('sys.symbol.arrow_down_right_and_arrow_up_left'))
+                          .fontSize(15)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor([Tokens.dim])
+                          .symbolEffect(Motion.replaceEffect(), this.expandIconTrigger)
+                      }
+                      .width(30)
+                      .height(30)
+                      .borderRadius(Tokens.rPill)
+                      .backgroundColor(Mat.subCardBg(this.hdsOn))
+                      .border(Mat.subCardBorder(this.hdsOn))
+                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+                      .accessibilityText('收起编辑')
+                      .onClick(() => {
+                        this.setComposerExpanded(false);
+                      })
+                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 12, bottom: 8 })
+                    .alignItems(VerticalAlign.Center)
+
+                    Row()
+                      .width('100%')
+                      .height(0.5)
+                      .backgroundColor(Tokens.lineSoft)
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Center)
+                  .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
+                  .gesture(
+                    PanGesture({ direction: PanDirection.Vertical, distance: 4 })
+                      .onActionUpdate((e: GestureEvent) => {
+                        if (e.offsetY > 0) {
+                          this.expandDragY = Math.min(180, e.offsetY);
+                        } else {
+                          this.expandDragY = 0;
+                        }
+                      })
+                      .onActionEnd((e: GestureEvent) => {
+                        if (e.offsetY > 52 || e.velocityY > 450) {
+                          this.setComposerExpanded(false);
+                        } else {
+                          try {
+                            this.getUIContext().animateTo({ duration: Motion.move, curve: Motion.std }, () => {
+                              this.expandDragY = 0;
+                            });
+                          } catch (_err) {
+                            this.expandDragY = 0;
+                          }
+                        }
+                      })
+                  )
+                }
+
                 if (this.pendImgs.length > 0) {
                   PendingImages({
                     images: this.pendImgs,
@@ -2607,17 +3470,30 @@ export struct ChatPage {
                 }
 
                 Row() {
-                  TextArea({ placeholder: '发消息，或输入 / 呼出指令…', text: this.draft })
+                  TextArea({
+                    placeholder: this.composerExpanded ? '支持多行长文与结构化指令，回车换行…' : '发消息，或输入 / 呼出指令…',
+                    text: this.draft,
+                    controller: this.draftAreaCtrl
+                  })
                     .placeholderColor(Tokens.dim2)
                     .fontColor(Tokens.fg)
                     .fontSize(Tokens.fsBodyLg)
-                    .lineHeight(21)
-                    .padding({ left: 12, right: 4, top: 12, bottom: 12 })
+                    .lineHeight(this.composerExpanded ? 23 : 21)
+                    .padding(this.composerExpanded
+                      ? { left: 14, right: 14, top: 10, bottom: 10 }
+                      : { left: 12, right: 4, top: 12, bottom: 12 })
                     .backgroundColor(Color.Transparent)
                     .layoutWeight(1)
-                    .constraintSize({ minHeight: 46, maxHeight: 87 })
+                    .constraintSize(this.composerExpanded
+                      ? { minHeight: this.expandedTextAreaHeight(), maxHeight: this.expandedTextAreaHeight() }
+                      : { minHeight: 46, maxHeight: 96 })
                     .barState(BarState.Auto)
-                    .enterKeyType(this.enterSend ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
+                    .enterKeyType(this.enterSend && !this.composerExpanded ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
+                    .onAppear(() => {
+                      if (this.draft.length > 0 && !this.draftScrolledOnRestore) {
+                        this.scrollDraftToEnd(80);
+                      }
+                    })
                     .onChange((v: string) => {
                       const prev: string = this.draft;
                       this.draft = v;
@@ -2626,7 +3502,7 @@ export struct ChatPage {
                       if (prev === '' && v === '/') {
                         this.slashOpened = true;
                         void this.loadHostCommands();
-                        this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
+                        this.getUIContext().animateTo({ duration: 190, curve: Motion.std }, () => {
                           this.attachOn = true;
                         });
                       } else if (this.slashOpened && (!v.startsWith('/') || v.indexOf(' ') >= 0 || v.indexOf('\n') >= 0)) {
@@ -2637,27 +3513,37 @@ export struct ChatPage {
                     .onFocus(() => {
                       this.acquireKbPin();
                       this.refreshWinHeight();
+                      if (this.draft.length > 0 && !this.draftScrolledOnRestore) {
+                        this.draftScrolledOnRestore = true;
+                        this.scrollDraftToEnd(50);
+                      }
                     })
                     .onSubmit(() => {
-                      if (this.enterSend) void this.send();
+                      if (this.enterSend && !this.composerExpanded) void this.send();
                     })
 
-                  Row() {
-                    Image($r('app.media.ic_expand')).width(18).height(18).fillColor(Tokens.dim).draggable(false)
+                  if (!this.composerExpanded) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                        .fontSize(16)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor([Tokens.dim])
+                        .symbolEffect(Motion.replaceEffect(), this.expandIconTrigger)
+                    }
+                    .width(36)
+                    .height(36)
+                    .borderRadius(Tokens.rPill)
+                    .margin({ left: 2, right: 6, top: 5 })
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+                    .accessibilityText('展开编辑')
+                    .onClick(() => {
+                      this.setComposerExpanded(true);
+                    })
                   }
-                  .width(40)
-                  .height(40)
-                  .justifyContent(FlexAlign.Center)
-                  .margin({ left: 2, right: 6 })
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-                  .accessibilityText('展开编辑')
-                  .onClick(() => {
-                    Haptics.tap();
-                    this.queueEditId = '';
-                    this.bigEditOn = true;
-                  })
                 }
                 .width('100%')
+                .alignItems(VerticalAlign.Top)
+                .flexShrink(0)
 
                 Row() {
                   if (this.sessionCaps().goalMode || this.ctx !== null) {
@@ -2715,12 +3601,13 @@ export struct ChatPage {
                     hasContent: this.draft.trim() !== '' || this.hasPend(),
                     attachOn: this.attachOn,
                     onToggleAttach: (): void => {
-                      if (!this.attachOn) {
+                      const nextOn: boolean = !this.attachOn;
+                      if (nextOn) {
                         void this.loadHostCommands();
                       }
                       this.slashOpened = false;
-                      this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
-                        this.attachOn = !this.attachOn;
+                      this.getUIContext().animateTo({ duration: 190, curve: Motion.std }, () => {
+                        this.attachOn = nextOn;
                       });
                     },
                     onSendNormal: (): void => { void this.send(false); },
@@ -2735,61 +3622,61 @@ export struct ChatPage {
               }
               .width('100%')
               .padding({ top: 6, bottom: 6 })
-              .backgroundColor(this.hdsOn ? Color.Transparent : Tokens.surface)
-              .backgroundEffect(Mat.composerGlassEffect(this.hdsOn, this.attachOn || this.pendImgs.length > 0))
-              .visualEffect(this.buildComposerEffect())
-              .borderRadius(Tokens.rCard)
-              .border(Mat.glassRimBorder(this.hdsOn))
-              .shadow(Mat.glassFloatShadow(this.hdsOn))
-              .overlay(this.composerGlowOverlay())
-              .clip(true)
-              .onTouch((e: TouchEvent) => {
-                if (!this.hdsOn) {
-                  return;
-                }
-                if (e.touches !== undefined && e.touches.length > 0) {
-                  const w: number = this.composerW > 40 ? this.composerW : 340;
-                  const h: number = this.composerH > 30 ? this.composerH : 104;
-                  const xp: number = Math.round(Math.max(5, Math.min(95, (e.touches[0].x / w) * 100)));
-                  const yp: number = Math.round(Math.max(5, Math.min(95, (e.touches[0].y / h) * 100)));
-                  this.composerTouchXPct = xp;
-                  this.composerTouchYPct = yp;
-                }
-                if (e.type === TouchType.Down) {
-                  this.composerPressed = true;
-                } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
-                  this.composerPressed = false;
-                }
-              })
-              .onAreaChange((oldValue: Area, newValue: Area) => {
-                const w: number = Number(newValue.width);
+              .onAreaChange((_oldValue: Area, newValue: Area) => {
                 const h: number = Number(newValue.height);
-                if (w > 40) this.composerW = w;
-                if (h > 0 && Math.abs(h - this.inputH) > 1) this.inputH = h;
-                if (h > 0) this.composerH = h;
+                if (h > 0 && Math.abs(h - this.composerH) > 0.5) {
+                  this.composerH = h;
+                }
+                // 展开附加菜单或长文编辑时不覆盖静息态 inputH，防止列表底部留白与沉底球高度跳变
+                if (!this.composerExpanded && !this.attachOn && h > 0 && Math.abs(h - this.inputH) > 1) {
+                  this.inputH = h;
+                }
               })
+            }
+            .width('100%')
+            .backgroundColor(this.hdsOn ? Color.Transparent : Tokens.surface)
+            .backgroundEffect(Mat.composerGlassEffect(this.hdsOn, this.composerExpanded || this.attachOn || this.pendImgs.length > 0))
+            .borderRadius(Tokens.rCard)
+            .border(Mat.glassRimBorder(this.hdsOn))
+            .shadow(Mat.glassFloatShadow(this.hdsOn))
+            .clip(true)
+            .translate({ y: -this.kbSlot0 + (this.composerExpanded ? this.expandDragY : 0) })
             }
             .width('100%')
             .constraintSize({ maxWidth: this.wideScreen ? 760 : 9999 })
             .onAreaChange((_oldVal: Area, newVal: Area) => {
               const h: number = Number(newVal.height);
-              if (h > 0 && Math.abs(h - this.bottomStackH) > 1) this.bottomStackH = h;
+              if (!this.composerExpanded && h > 0 && Math.abs(h - this.bottomStackH) > 1) {
+                this.bottomStackH = h;
+              }
             })
           }
           .width('100%')
           .alignItems(HorizontalAlign.Center)
-          .padding({ left: 16, right: 16, top: 12, bottom: this.inputBottomPad() })
+          .padding({ left: 16, right: 16, top: 12, bottom: this.padForKb(0) })
         }
         .width('100%')
         .height('100%')
         .hitTestBehavior(HitTestMode.Transparent)
 
-        if (!this.atBottom) {
+        if (!this.atBottom && !this.composerExpanded) {
           ScrollBottomFab({
-            bottomOffset: this.inputBottomPad() + (this.bottomStackH > 0 ? this.bottomStackH : this.inputH) + 12,
+            baseBottom: this.padForKb(0) + 12,
+            liftY: this.kbSlotFab + (this.bottomStackH > 0 ? this.bottomStackH : (this.inputH > 0 ? this.inputH : 104)),
             onTap: (): void => {
+              Haptics.mapJump();
               this.scroller.scrollEdge(Edge.Bottom);
               this.atBottom = true;
+              if (this.kbH > 0) {
+                const nextLift: number = this.computeTargetBubbleLift(this.kbH);
+                try {
+                  this.getUIContext().animateTo(Motion.kbSlotAnim(10, this.motionMode), () => {
+                    this.kbVisualLift = nextLift;
+                  });
+                } catch (_e) {
+                  this.kbVisualLift = nextLift;
+                }
+              }
             }
           })
         }
@@ -2798,8 +3685,15 @@ export struct ChatPage {
           ExtrasPanel({
             mode: this.extrasMode,
             sessionId: this.param.id,
+            exitRdTick: this.rdFsExitTick,
             api: this.api,
-            onExit: (): void => { this.extrasMode = ''; }
+            onRdFullscreen: (v: boolean): void => {
+              this.rdFullscreen = v;
+            },
+            onExit: (): void => {
+              this.rdFullscreen = false;
+              this.extrasMode = '';
+            }
           })
         }
 
@@ -2898,6 +3792,13 @@ export struct ChatPage {
           .hitTestBehavior(HitTestMode.None)
           .bindSheet($$this.fbQuickOn, this.feedbackSheetBuilder(),
             Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => { this.fbQuickOn = false; }))
+
+        Row()
+          .width(0)
+          .height(0)
+          .hitTestBehavior(HitTestMode.None)
+          .bindSheet($$this.mapOn, this.messageMapSheetBuilder(),
+            Mat.sheetOpts(this.hdsOn, '86%', () => { this.mapOn = false; }))
       }
       .width('100%')
       .height('100%')
@@ -2918,17 +3819,29 @@ export struct ChatPage {
         }
       })
     }
-    .hideTitleBar(this.bigEditOn || this.extrasMode !== '' || this.searchOn || this.webConsoleOn)
+    .hideTitleBar(this.extrasMode !== '' || this.searchOn || this.webConsoleOn)
     .titleBar(this.hdsTitle())
     .padding({ top: 0 })
     .onBackPressed(() => {
       if (this.webConsoleOn) { this.webConsoleOn = false; return true; }
-      if (this.extrasMode !== '') { this.extrasMode = ''; return true; }
+      if (this.extrasMode !== '') {
+        if (this.extrasMode === 'rd' && this.rdFullscreen) {
+          this.rdFsExitTick += 1;
+          return true;
+        }
+        this.rdFullscreen = false;
+        this.extrasMode = '';
+        return true;
+      }
       if (this.searchOn) { this.searchOn = false; return true; }
       if (this.bigEditOn) {
         this.bigEditOn = false;
         this.queueEditId = '';
         this.editBuf = '';
+        return true;
+      }
+      if (this.composerExpanded) {
+        this.setComposerExpanded(false);
         return true;
       }
       if (this.attachOn) { this.attachOn = false; this.slashOpened = false; return true; }
@@ -2937,6 +3850,7 @@ export struct ChatPage {
       if (this.permOn) { this.permOn = false; return true; }
       if (this.fbQuickOn) { this.fbQuickOn = false; return true; }
       if (this.goalOn) { this.goalOn = false; return true; }
+      if (this.mapOn) { this.mapOn = false; return true; }
       if (this.msgMenuOn) { this.msgMenuOn = false; return true; }
       if (this.modelOn || this.statsOn) {
         this.modelOn = false;
@@ -2957,9 +3871,7 @@ export struct ChatPage {
       }
     })
     .onHidden(() => {
-      this.clearKbTimers();
-      this.kbH = 0;
-      this.listKbPad = 0;
+      this.clearKbState();
       this.releaseKbPin();
     })
   }

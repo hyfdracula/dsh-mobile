@@ -42,8 +42,10 @@ export function friendlyError(code: number, text: string, path: string): string 
     }
   }
   if (code >= 500) {
-    return html ? '连不上电脑（隧道 HTTP ' + String(code) + '），稍后自动重试'
-      : '电脑端出错（HTTP ' + String(code) + '）';
+    if (html || code === 502 || code === 503 || code === 504 || code === 520 || code === 522 || code === 524 || code === 530) {
+      return '连不上电脑（隧道 HTTP ' + String(code) + '），稍后自动重试';
+    }
+    return '电脑端出错（HTTP ' + String(code) + '）';
   }
   const tail: string = html ? '' : body.slice(0, 80);
   return '请求失败（HTTP ' + String(code) + '）' + (tail !== '' ? '：' + tail : '');

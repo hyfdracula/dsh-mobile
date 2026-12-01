@@ -9,7 +9,7 @@ const STORE: string = 'dsh_mobile_outbox';
 const KEY: string = 'rows';
 const FILE_NAME: string = 'outbox.json';
 const MAX_ROWS: number = 40;
-const MAX_BYTES: number = 6 * 1024 * 1024;
+const MAX_BYTES: number = 24 * 1024 * 1024;
 
 export interface StashImage {
   mediaType: string;
@@ -29,6 +29,23 @@ export interface StashItem {
   t: number;
   key?: string;
   kind?: string;
+}
+
+/** 归一化消息正文用于 Outbox 与服务端转录对账（剥离移动端注入头与 `[已附带 N 张图片/个文件]` 尾标）。 */
+export function normalizeOutboxCompareText(raw: string): string {
+  let s: string = raw.trim();
+  if (s === '') {
+    return '';
+  }
+  s = s.replace(/^\[Agent Mobile 手机消息\]\s*/g, '');
+  const attachIdx: number = s.indexOf('\n[Agent Mobile 附件]');
+  if (attachIdx >= 0) {
+    s = s.substring(0, attachIdx);
+  }
+  s = s.replace(/\s*\[已附带\s+\d+\s+张图片\]\s*$/g, '');
+  s = s.replace(/\s*\[已附带\s+\d+\s+个文件\]\s*$/g, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  return s;
 }
 
 class OutboxStore {
@@ -97,15 +114,22 @@ class OutboxStore {
     AppStorage.setOrCreate('outboxVer', this.ver);
   }
 
-  private save(): boolean {
+  private save(keepLatest: boolean = false): boolean {
     while (this.rows.length > MAX_ROWS) {
       this.rows.shift();
     }
     let bytes: number = 0;
-    for (let i = this.rows.length - 1; i >= 0; i--) {
-      bytes += JSON.stringify(this.rows[i]).length;
-      if (bytes > MAX_BYTES) {
+    const latestIdx: number = this.rows.length - 1;
+    for (let i = latestIdx; i >= 0; i--) {
+      const rowSize: number = JSON.stringify(this.rows[i]).length;
+      if (bytes + rowSize > MAX_BYTES) {
+        if (keepLatest && i === latestIdx) {
+          this.rows.pop();
+          return false;
+        }
         this.rows.splice(i, 1);
+      } else {
+        bytes += rowSize;
       }
     }
     const payload: string = JSON.stringify(this.rows);
@@ -154,8 +178,9 @@ class OutboxStore {
       return true;
     }
     this.rows.push({ s: sessionId, text: body, images: images, t: Date.now(), key: key, kind: kind });
+    const ok: boolean = this.save(true);
     this.bump();
-    return this.save();
+    return ok;
   }
 
   mine(sessionId: string): StashItem[] {
@@ -181,9 +206,17 @@ class OutboxStore {
         continue;
       }
       let hit: number = -1;
-      if (r.text !== '') {
+      const rNorm: string = normalizeOutboxCompareText(r.text);
+      if (rNorm !== '') {
         for (let k = 0; k < seenTexts.length; k++) {
-          if (!used[k] && seenTexts[k] !== '' && seenTexts[k] === r.text) {
+          if (used[k]) {
+            continue;
+          }
+          const sNorm: string = normalizeOutboxCompareText(seenTexts[k]);
+          if (sNorm === '') {
+            continue;
+          }
+          if (sNorm === rNorm || (rNorm.length >= 2 && sNorm.startsWith(rNorm))) {
             hit = k;
             break;
           }

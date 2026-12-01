@@ -308,18 +308,55 @@ export class AcpClient {
     }
   }
 
-  async setModel(sessionId: string, modelId: string): Promise<boolean> {
+  async setConfigOption(sessionId: string, configId: string, value: string): Promise<boolean> {
     await this.initialize()
     try {
-      await this.request('session/set_model', { sessionId, modelId }, 15_000)
+      await this.request('session/set_config_option', { sessionId, configId, value }, 15_000)
       return true
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
-      if (msg.includes('not found') || msg.includes('unsupported') || msg.includes('-32601')) {
+      if (msg.includes('not found') || msg.includes('unsupported') || msg.includes('-32601') || msg.includes('invalid')) {
         return false
       }
       throw err
     }
+  }
+
+  async setModel(sessionId: string, modelId: string, baseModel?: string, thoughtLevel?: string): Promise<boolean> {
+    await this.initialize()
+    let primaryOk = false
+    try {
+      await this.request('session/set_model', { sessionId, modelId }, 15_000)
+      primaryOk = true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase()
+      if (!(msg.includes('not found') || msg.includes('unsupported') || msg.includes('-32601'))) {
+        if (!baseModel) throw err
+      }
+    }
+    // 部分 ACP 服务端（如 Antigravity）同时维护 configOptions（model + thought_level），同步下发确保生效
+    let cfgOk = false
+    if (baseModel && baseModel.trim() !== '') {
+      try {
+        cfgOk = await this.setConfigOption(sessionId, 'model', baseModel.trim())
+      } catch {
+        // ignore best-effort config option sync error
+      }
+      if (thoughtLevel && thoughtLevel.trim() !== '') {
+        try {
+          await this.setConfigOption(sessionId, 'thought_level', thoughtLevel.trim())
+        } catch {
+          // ignore unsupported thought_level
+        }
+      }
+    } else if (!primaryOk) {
+      try {
+        cfgOk = await this.setConfigOption(sessionId, 'model', modelId)
+      } catch {
+        // ignore
+      }
+    }
+    return primaryOk || cfgOk
   }
 
   async newSession(cwd: string): Promise<{ sessionId: string; raw: Record<string, unknown> }> {

@@ -53,7 +53,7 @@ export struct NotifyPanel {
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
@@ -560,48 +560,66 @@ export struct NotifyPanel {
           .width('100%')
 
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-          Text(this.relayLoading ? '刷新中…' : '刷新状态')
-            .fontSize(Tokens.fsFoot)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Tokens.fg)
+          Row({ space: 5 }) {
+            if (this.relayLoading) {
+              LoadingProgress().width(13).height(13).color(Tokens.accent)
+            }
+            Text(this.relayLoading ? '刷新中…' : '刷新状态')
+              .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+          }
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(Tokens.surface2)
+          .borderRadius(Tokens.rPill)
+          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .margin({ right: 8, top: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
+            Haptics.tap();
+            void this.refreshPushChannel(true, true);
+          })
+
+          Row({ space: 5 }) {
+            if (this.testPushBusy) {
+              LoadingProgress().width(13).height(13).color(Tokens.accent)
+            }
+            Text(this.testPushBusy ? '发送中…' : '测试后台推送')
+              .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+          }
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(Tokens.accentSoft)
+          .borderRadius(Tokens.rPill)
+          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .margin({ right: 8, top: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
+            Haptics.tap();
+            void this.runTestPush();
+          })
+
+          if (this.pushState === 'ready') {
+            Row({ space: 5 }) {
+              if (this.rotateBusy) {
+                LoadingProgress().width(13).height(13).color(Tokens.accent)
+              }
+              Text(this.rotateBusy ? '重置中…' : '重置凭据')
+                .fontSize(Tokens.fsFoot)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.dim)
+            }
+            .alignItems(VerticalAlign.Center)
             .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rPill)
             .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-            .margin({ right: 8, top: 2 })
+            .margin({ top: 2 })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               Haptics.tap();
-              void this.refreshPushChannel(true, true);
+              void this.runRotateBinding();
             })
-
-          Text(this.testPushBusy ? '发送中…' : '测试后台推送')
-            .fontSize(Tokens.fsFoot)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Tokens.accent)
-            .backgroundColor(Tokens.accentSoft)
-            .borderRadius(Tokens.rPill)
-            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-            .margin({ right: 8, top: 2 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-            .onClick(() => {
-              Haptics.tap();
-              void this.runTestPush();
-            })
-
-          if (this.pushState === 'ready') {
-            Text(this.rotateBusy ? '重置中…' : '重置凭据')
-              .fontSize(Tokens.fsFoot)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Tokens.dim)
-              .backgroundColor(Tokens.surface2)
-              .borderRadius(Tokens.rPill)
-              .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-              .margin({ top: 2 })
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-              .onClick(() => {
-                Haptics.tap();
-                void this.runRotateBinding();
-              })
           } else {
             Text('复制诊断')
               .fontSize(Tokens.fsFoot)

@@ -47,9 +47,16 @@ function hash32(s: string): string {
   return (h >>> 0).toString(36);
 }
 
-/** 对非代码片段执行行内 TeX 转换，避免把反引号内的 `$HOME` 误转成公式。 */
-function mathOutsideCode(raw: string): string {
-  if (raw.indexOf('$') < 0 && raw.indexOf('\\(') < 0) {
+/** 对非代码片段执行 HTML 换行/实体净化与行内 TeX 转换，避免把反引号内的 `$HOME` 或 `<tag>` 误转。 */
+function preprocessPlainOutsideCode(raw: string): string {
+  const needsWork: boolean =
+    raw.indexOf('$') >= 0 ||
+    raw.indexOf('\\(') >= 0 ||
+    raw.indexOf('<br') >= 0 ||
+    raw.indexOf('<BR') >= 0 ||
+    raw.indexOf('<truncated ') >= 0 ||
+    raw.indexOf('&') >= 0;
+  if (!needsWork) {
     return raw;
   }
   let out: string = '';
@@ -60,6 +67,16 @@ function mathOutsideCode(raw: string): string {
       return;
     }
     let chunk: string = raw.slice(plainStart, end);
+    chunk = chunk.replace(/<br\s*\/?>/gi, '\n');
+    chunk = chunk.replace(/<truncated\s+\d+\s+bytes>/gi, '…');
+    if (chunk.indexOf('&') >= 0) {
+      chunk = chunk
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&amp;/gi, '&');
+    }
     chunk = chunk.replace(/\\\((.+?)\\\)/g, (all: string, body: string): string => {
       return looksLikeTex(body) ? texToText(body) : all;
     });
@@ -373,6 +390,26 @@ function scanInline(
       }
     }
 
+    // GFM 自动链接 <https://...> / <http://...> / <mailto:...>
+    if (ch === '<' && href === '') {
+      const closeGt: number = text.indexOf('>', i + 1);
+      if (closeGt > i + 4 && closeGt - i <= 512) {
+        const inner: string = text.slice(i + 1, closeGt);
+        if (inner.indexOf(' ') < 0 && inner.indexOf('\n') < 0 && inner.indexOf('<') < 0) {
+          if (inner.startsWith('https://') || inner.startsWith('http://')) {
+            pushSeg(out, inner, bold, false, italic, strike, inner);
+            i = closeGt + 1;
+            continue;
+          }
+          if (inner.startsWith('mailto:') && inner.length > 7) {
+            pushSeg(out, inner.slice(7), bold, false, italic, strike, inner);
+            i = closeGt + 1;
+            continue;
+          }
+        }
+      }
+    }
+
     // 裸链接 http(s)://...
     if (ch === 'h' && href === '' && (text.startsWith('https://', i) || text.startsWith('http://', i))) {
       const url: string = parseBareUrl(text, i);
@@ -449,7 +486,7 @@ function scanInline(
 }
 
 export function parseInline(text: string): MdSeg[] {
-  const prepared: string = mathOutsideCode(text);
+  const prepared: string = preprocessPlainOutsideCode(text);
   const out: MdSeg[] = [];
   scanInline(prepared, out, false, false, false, '', 0);
   return out;

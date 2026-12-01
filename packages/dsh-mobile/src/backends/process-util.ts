@@ -85,6 +85,14 @@ function parseWindowsCmdShim(cmdFile: string): ResolvedCli | null {
         return { command: resolveNodeExecutable(), prefixArgs: [target], displayPath: target }
       }
     }
+    // 兼容无 `.js` 后缀的 npm Node 可执行脚本 shim（如 `@deveco/deveco-code/bin/deveco`）
+    const nodeBinMatch = /"%_prog%"\s+"%dp0%\\([^"]+)"/i.exec(raw)
+    if (nodeBinMatch) {
+      const target = resolve(dp0, nodeBinMatch[1])
+      if (existsSync(target) && statSync(target).isFile()) {
+        return { command: resolveNodeExecutable(), prefixArgs: [target], displayPath: target }
+      }
+    }
   } catch {
     // ignore
   }
@@ -107,10 +115,18 @@ export function resolveCliCommand(name: string, force = false): ResolvedCli | nu
   }
   if (isWin && process.env.LOCALAPPDATA) {
     searchDirs.push(join(process.env.LOCALAPPDATA, 'agy', 'bin'))
+    searchDirs.push(join(process.env.LOCALAPPDATA, 'openclaw', 'bin'))
   }
   if (isWin && process.env.USERPROFILE) {
     searchDirs.push(join(process.env.USERPROFILE, '.local', 'bin'))
     searchDirs.push(join(process.env.USERPROFILE, '.antigravity', 'bin'))
+    searchDirs.push(join(process.env.USERPROFILE, '.openclaw', 'bin'))
+    searchDirs.push(join(process.env.USERPROFILE, '.cache', 'deveco', 'bin'))
+  }
+  if (!isWin) {
+    searchDirs.push(join(homedir(), '.local', 'bin'))
+    searchDirs.push(join(homedir(), '.openclaw', 'bin'))
+    searchDirs.push(join(homedir(), '.cache', 'deveco', 'bin'))
   }
   const pathEnv = process.env.PATH || process.env.Path || ''
   for (const d of pathEnv.split(delimiter)) {
@@ -150,6 +166,32 @@ export function resolveCliCommand(name: string, force = false): ResolvedCli | nu
 
   cliCache.set(name, null)
   return null
+}
+
+/**
+ * 解析用户自定义 ACP 引擎命令：
+ * - 若为纯命令名（如 `gemini`、`qwen`、`goose`），走 `resolveCliCommand` 查 PATH 与 npm shim；
+ * - 若为本机真实存在的绝对文件路径（`.exe` / 二进制 / `.cmd` / `.mjs` / `.js`），直接以 `shell: false` 绑定。
+ */
+export function resolveCustomExecutable(rawCommand: string, force = false): ResolvedCli | null {
+  const trimmed = rawCommand.trim()
+  if (!trimmed || trimmed.includes('\0')) return null
+  if (/^[a-z0-9._-]+$/i.test(trimmed)) {
+    return resolveCliCommand(trimmed, force)
+  }
+  try {
+    const abs = resolve(trimmed)
+    if (!existsSync(abs) || !statSync(abs).isFile()) return null
+    if (process.platform === 'win32' && /\.cmd$/i.test(abs)) {
+      return parseWindowsCmdShim(abs)
+    }
+    if (/\.(?:m?js|cjs)$/i.test(abs)) {
+      return { command: resolveNodeExecutable(), prefixArgs: [abs], displayPath: abs }
+    }
+    return { command: abs, prefixArgs: [], displayPath: abs }
+  } catch {
+    return null
+  }
 }
 
 /** 以非 shell 方式安全拉起已解析的白名单 CLI。 */

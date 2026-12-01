@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
+import { backendLabelOf } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
-import { PageHeader, TopFade } from '../common/Chrome';
+import { CachedSessionEntry, ChatCache } from '../common/Cache';
+import { PageHeader } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
 import {
   Bucket,
@@ -17,7 +19,7 @@ import { Toast } from '../common/Toast';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
-import { EmptyState } from '../common/Widgets';
+import { EmptyState, PageLoadingState } from '../common/Widgets';
 
 const RING_WIDTH: number = 18;
 const RING_SIZE: number = 172;
@@ -38,6 +40,7 @@ export struct StoragePage {
   onExit: () => void = () => {};
 
   @State private buckets: Bucket[] = [];
+  @State private cachedSessions: CachedSessionEntry[] = [];
   @State private cacheBytes: number = 0;
   @State private prefsBytes: number = 0;
   @State private prefsCount: number = 0;
@@ -120,12 +123,14 @@ export struct StoragePage {
       const ctx: common.UIAbilityContext = AppCtx.ability();
       const summary: StorageSummary = scanStorageSummary(ctx);
       this.buckets = summary.buckets;
+      this.cachedSessions = ChatCache.listEntries();
       this.cacheBytes = summary.cacheBytes;
       this.prefsBytes = summary.prefsBytes;
       this.prefsCount = summary.prefsItems.length;
       this.device = deviceSpace(ctx);
     } catch (e) {
       this.buckets = [];
+      this.cachedSessions = [];
       this.cacheBytes = 0;
       this.prefsBytes = 0;
       this.prefsCount = 0;
@@ -321,6 +326,26 @@ export struct StoragePage {
     }, 20);
   }
 
+  private confirmDeleteSessionCache(entry: CachedSessionEntry): void {
+    if (this.clearing) {
+      return;
+    }
+    Haptics.tap();
+    AppCtx.confirm(
+      '删除单条对话缓存',
+      '将清理「' + entry.title + '」在本机的 ' + String(entry.msgCount) + ' 条缓存消息（释放 ' +
+        sizeText(entry.bytes) + '）。电脑端原始历史不会受任何影响。',
+      '删除缓存',
+      () => {
+        const freed: number = ChatCache.removeFile(entry.filePath);
+        Haptics.success();
+        this.performScan();
+        Toast.ok(freed > 0 ? '已释放 ' + sizeText(freed) : '已删除该对话缓存');
+      },
+      true
+    );
+  }
+
   private deviceUsedBytes(): number {
     if (this.device.total <= 0) {
       return 0;
@@ -436,7 +461,8 @@ export struct StoragePage {
 
       if (this.detailRows().length === 0) {
         EmptyState({
-          icon: $r('app.media.ic_set_disk'),
+          useSymbol: true,
+          symbol: $r('sys.symbol.externaldrive_fill'),
           title: '这一分类当前为空',
           hint: '没有占用本地存储空间的缓存文件'
         })
@@ -726,6 +752,95 @@ export struct StoragePage {
   }
 
   @Builder
+  sessionCacheListCard() {
+    if (this.cachedSessions.length === 0) {
+      Column() {
+        Text('暂未缓存任何对话历史，浏览过的对话或在聊天页右上角「下载全部历史缓存」后会显示在这里。')
+          .fontSize(Tokens.fsFoot)
+          .fontColor(Tokens.dim2)
+          .lineHeight(18)
+          .width('100%')
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor(Mat.cardBg(this.hdsOn))
+      .borderRadius(Tokens.rRow)
+      .border(Mat.cardBorder(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
+    } else {
+      Column({ space: 9 }) {
+        ForEach(this.cachedSessions, (entry: CachedSessionEntry) => {
+          Row({ space: 10 }) {
+            Column({ space: 4 }) {
+              Row({ space: 6 }) {
+                Text(entry.title)
+                  .fontSize(Tokens.fsBody)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Tokens.fg)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (entry.fullCached) {
+                  Text('完整离线')
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Tokens.accent)
+                    .backgroundColor(Tokens.accentSoft)
+                    .borderRadius(Tokens.rPill)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .flexShrink(0)
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              Row({ space: 6 }) {
+                Text(backendLabelOf(entry.backend))
+                  .fontSize(10.5)
+                  .fontColor(Tokens.accent)
+                  .backgroundColor(Tokens.accentSoft)
+                  .borderRadius(Tokens.rPill)
+                  .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                Text(String(entry.msgCount) + ' 条消息 · ' + sizeText(entry.bytes))
+                  .fontSize(Tokens.fsCaption)
+                  .fontFamily('monospace')
+                  .fontColor(Tokens.dim2)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Text('删除')
+              .fontSize(Tokens.fsCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.err)
+              .backgroundColor(Tokens.intrBg)
+              .borderRadius(Tokens.rPill)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+              .onClick(() => {
+                this.confirmDeleteSessionCache(entry);
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 12, top: 11, bottom: 11 })
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(Mat.cardBg(this.hdsOn))
+          .borderRadius(Tokens.rRow)
+          .border(Mat.cardBorder(this.hdsOn))
+          .shadow(Mat.rowShadow(this.hdsOn))
+        }, (entry: CachedSessionEntry) => entry.filePath + ':' + String(entry.bytes) + ':' + String(entry.msgCount))
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
   prefsProtectedCard() {
     Column() {
       Row() {
@@ -866,19 +981,10 @@ export struct StoragePage {
   build() {
     Stack({ alignContent: Alignment.Top }) {
       if (this.loading) {
-        Column({ space: 12 }) {
-          LoadingProgress()
-            .width(30)
-            .height(30)
-            .color(Tokens.accent)
-          Text('正在统计本机存储空间…')
-            .fontSize(Tokens.fsBody)
-            .fontColor(Tokens.dim2)
-        }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
+        PageLoadingState({
+          label: '正在统计本机存储空间…',
+          fillHeight: true
+        })
       } else {
         Scroll() {
           Column() {
@@ -889,7 +995,15 @@ export struct StoragePage {
               this.sectionLabel('可清理分类明细', 16, 'hdr:detail', 318)
               this.bucketDetailCard()
 
-              this.sectionLabel('应用配置与凭据', 16, 'hdr:prefs', 382 + this.buckets.length * 88)
+              this.sectionLabel(
+                '按会话管理缓存（共 ' + String(this.cachedSessions.length) + ' 条对话）',
+                16,
+                'hdr:sessions',
+                362 + this.buckets.length * 88
+              )
+              this.sessionCacheListCard()
+
+              this.sectionLabel('应用配置与凭据', 16, 'hdr:prefs', 430 + this.buckets.length * 88)
               this.prefsProtectedCard()
 
               this.sectionLabel('设备存储', 16, 'hdr:device', 512 + this.buckets.length * 88)
@@ -938,7 +1052,6 @@ export struct StoragePage {
         .align(Alignment.Top)
       }
 
-      TopFade({ fadeHeight: this.topInset + 68 })
       Column() {
         PageHeader({
           title: '存储空间',
@@ -946,6 +1059,7 @@ export struct StoragePage {
           subPageDepth: 2,
           rightKind: 'glyph',
           rightGlyph: '\u21bb',
+          rightBusy: this.loading,
           onBack: () => {
             this.onExit();
           },

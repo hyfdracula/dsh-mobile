@@ -18,6 +18,7 @@ export struct TrajectoryCard {
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @State private expanded: boolean = false;
+  @State private thinkingOpen: boolean = false;
   @State private chevronTrigger: number = -1;
 
   private hasThinking(): boolean {
@@ -175,32 +176,71 @@ export struct TrajectoryCard {
       .alignItems(VerticalAlign.Center)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
-        Haptics.tap();
+        Haptics.cardExpand();
         if (Motion.isVivid(this.motionMode)) {
           this.chevronTrigger += 1;
         }
-        this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
+        this.getUIContext().animateTo({ duration: Motion.move, curve: Motion.std }, () => {
           this.expanded = !this.expanded;
+          if (!this.expanded) {
+            this.thinkingOpen = false;
+          }
         });
       })
 
-      // 展开内容：思考摘要 + 工具调用列表
+      // 展开内容：思考正文默认折叠（按钮按需展开）+ 工具调用列表
       if (this.expanded) {
         Column({ space: 8 }) {
           if (this.hasThinking()) {
-            Row() {
-              Text(this.thinking.trim())
-                .fontSize(12.5 * this.textScale)
-                .lineHeight(19 * this.textScale)
-                .fontColor(Tokens.dim)
-                .fontStyle(FontStyle.Italic)
-                .layoutWeight(1)
-                .copyOption(CopyOptions.LocalDevice)
+            Column({ space: 6 }) {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.lightbulb'))
+                  .fontSize(12.5)
+                  .fontColor([this.thinkingOpen ? Tokens.accent : Tokens.dim])
+                Text(this.thinkingOpen ? '收起思考正文' : '展开思考正文')
+                  .fontSize(12 * this.textScale)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.thinkingOpen ? Tokens.accent : Tokens.fg)
+                Text('· ' + String(this.thinking.trim().length) + ' 字')
+                  .fontSize(11 * this.textScale)
+                  .fontColor(Tokens.dim2)
+                Blank()
+                SymbolGlyph(this.thinkingOpen ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+                  .fontSize(11.5)
+                  .fontColor([Tokens.dim2])
+              }
+              .width('100%')
+              .padding({ left: 9, right: 9, top: 6, bottom: 6 })
+              .borderRadius(Tokens.rSm)
+              .backgroundColor(this.thinkingOpen ? Tokens.accentSoft : Tokens.surface3)
+              .alignItems(VerticalAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+              .onClick(() => {
+                Haptics.cardExpand();
+                this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+                  this.thinkingOpen = !this.thinkingOpen;
+                });
+              })
+
+              if (this.thinkingOpen) {
+                Row() {
+                  Text(this.thinking.trim())
+                    .fontSize(12.5 * this.textScale)
+                    .lineHeight(19 * this.textScale)
+                    .fontColor(Tokens.dim)
+                    .fontStyle(FontStyle.Italic)
+                    .layoutWeight(1)
+                    .copyOption(CopyOptions.LocalDevice)
+                }
+                .width('100%')
+                .padding({ left: 9, top: 2, bottom: 2 })
+                .border({ width: { left: 2 }, color: Tokens.accent })
+                .alignItems(VerticalAlign.Top)
+                .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
+              }
             }
             .width('100%')
-            .padding({ left: 9, top: 2, bottom: 2 })
-            .border({ width: { left: 2 }, color: Tokens.line })
-            .alignItems(VerticalAlign.Top)
+            .alignItems(HorizontalAlign.Start)
           }
 
           if (this.tools.length > 0) {

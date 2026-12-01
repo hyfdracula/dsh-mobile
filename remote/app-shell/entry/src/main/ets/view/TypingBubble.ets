@@ -1,12 +1,11 @@
 import { AppIcon, ICON_DARK } from '../common/AppIcon';
-import { Motion, MOTION_VIVID } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
 
 /**
- * 「正在回复」的平滑相位呼吸圆点气泡（M1 / M4）。
- *
- * 父级仅在 running === true 时推进 active（0/1/2），停止生成后立即清零定时器；
- * 三颗圆点按相位差联动透明度、缩放与轻微起伏，使用统一 Motion 曲线过渡。
+ * 「正在回复」的低功耗三态高亮圆点气泡：
+ * - 父级仅在 running === true 时按 280ms 节拍推进 active（0/1/2），停止生成后立即清零定时器；
+ * - 故意采用硬切三态高亮（不挂连续弹簧属性动画），避免 Render Service 将其判定为持续高帧动画
+ *   而把 LTPO 屏幕档位从 60Hz 拉升至 72Hz/90Hz。
  */
 @Component
 export struct TypingBubble {
@@ -16,7 +15,6 @@ export struct TypingBubble {
   @Prop statusText: string = '';
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
-  @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   private dotOpacity(i: number): number {
     if (this.active === i) {
@@ -51,7 +49,6 @@ export struct TypingBubble {
       .opacity(this.dotOpacity(i))
       .scale({ x: this.dotScale(i), y: this.dotScale(i) })
       .translate({ y: this.dotOffsetY(i) })
-      .animation(Motion.moveOpts(this.motionMode))
   }
 
   build() {

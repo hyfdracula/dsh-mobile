@@ -2,10 +2,12 @@ import { ApiTransport } from '../ApiTransport';
 import { FilePart } from '../Files';
 import { ImagePart } from '../Images';
 import {
+  AcpAgentTemplate,
   AnswerBody,
   ArchiveResp,
   AskAnswer,
   BackendInfo,
+  BackendsBundle,
   BackendsResp,
   BackendToggleBody,
   BackendToggleResp,
@@ -14,6 +16,10 @@ import {
   CommandsResp,
   CreateBody,
   CreateResp,
+  CustomBackendBody,
+  CustomBackendDeleteResp,
+  CustomBackendResp,
+  DeleteSessionResp,
   ExportSignBody,
   ExportSignRawResp,
   ExportSignResp,
@@ -29,11 +35,14 @@ import {
   PlanBody,
   PlanResp,
   PlanState,
+  PluginActionResp,
+  PluginConfigBody,
   PreviewRow,
   PreviewsResp,
   QueueOrderBody,
   QueueOrderResp,
   QueueTextBody,
+  registerBackendLabels,
   RenameBody,
   SendBody,
   SessionRow,
@@ -74,16 +83,79 @@ export class SessionApi {
     }
   }
 
-  static async backends(t: ApiTransport, refresh: boolean = false): Promise<BackendInfo[]> {
+  static async backendsBundle(t: ApiTransport, refresh: boolean = false): Promise<BackendsBundle> {
     const q: string = refresh ? '/api/backends?refresh=1' : '/api/backends';
     const r: BackendsResp = await t.call<BackendsResp>(q, 'GET');
-    return r.backends ?? [];
+    const rows: BackendInfo[] = r.backends ?? [];
+    const templates: AcpAgentTemplate[] = r.templates ?? [];
+    registerBackendLabels(rows);
+    const out: BackendsBundle = { backends: rows, templates: templates };
+    return out;
+  }
+
+  static async backends(t: ApiTransport, refresh: boolean = false): Promise<BackendInfo[]> {
+    const bundle: BackendsBundle = await SessionApi.backendsBundle(t, refresh);
+    return bundle.backends;
   }
 
   static async toggleBackend(t: ApiTransport, id: string, enabled: boolean): Promise<BackendInfo | null> {
     const body: BackendToggleBody = { enabled: enabled };
     const r: BackendToggleResp = await t.call<BackendToggleResp>(
       '/api/backends/' + encodeURIComponent(id) + '/toggle',
+      'POST',
+      JSON.stringify(body)
+    );
+    if (r.backend !== undefined) {
+      registerBackendLabels([r.backend]);
+      return r.backend;
+    }
+    return null;
+  }
+
+  static async upsertCustomBackend(t: ApiTransport, body: CustomBackendBody): Promise<BackendInfo | null> {
+    const r: CustomBackendResp = await t.call<CustomBackendResp>(
+      '/api/backends/custom',
+      'POST',
+      JSON.stringify(body)
+    );
+    if (r.backend !== undefined) {
+      registerBackendLabels([r.backend]);
+      return r.backend;
+    }
+    return null;
+  }
+
+  static async deleteCustomBackend(t: ApiTransport, id: string): Promise<boolean> {
+    const r: CustomBackendDeleteResp = await t.call<CustomBackendDeleteResp>(
+      '/api/backends/custom/' + encodeURIComponent(id) + '/delete',
+      'POST',
+      '{}'
+    );
+    return r.ok === true;
+  }
+
+  static async installBackendPlugin(t: ApiTransport, id: string): Promise<BackendInfo | null> {
+    const r: PluginActionResp = await t.call<PluginActionResp>(
+      '/api/backends/' + encodeURIComponent(id) + '/plugin/install',
+      'POST',
+      '{}'
+    );
+    return r.backend !== undefined ? r.backend : null;
+  }
+
+  static async uninstallBackendPlugin(t: ApiTransport, id: string): Promise<BackendInfo | null> {
+    const r: PluginActionResp = await t.call<PluginActionResp>(
+      '/api/backends/' + encodeURIComponent(id) + '/plugin/uninstall',
+      'POST',
+      '{}'
+    );
+    return r.backend !== undefined ? r.backend : null;
+  }
+
+  static async configBackendPlugin(t: ApiTransport, id: string, remoteApproval: boolean): Promise<BackendInfo | null> {
+    const body: PluginConfigBody = { remoteApproval: remoteApproval };
+    const r: PluginActionResp = await t.call<PluginActionResp>(
+      '/api/backends/' + encodeURIComponent(id) + '/plugin/config',
       'POST',
       JSON.stringify(body)
     );
@@ -183,8 +255,9 @@ export class SessionApi {
     if (mode === 'steer' || mode === 'queue') {
       body.mode = mode;
     }
+    // 放宽发消息读超时（35s 额外余量），避免外部引擎桌面投递或冷启降级时被客户端提前判定超时
     await t.call<object>('/api/sessions/' + encodeURIComponent(id) + '/send', 'POST',
-      JSON.stringify(body), idem);
+      JSON.stringify(body), idem, undefined, 35000);
   }
 
   static async sendOutbox(t: ApiTransport, id: string, text: string, images: ImagePart[], files: FilePart[],
@@ -193,8 +266,11 @@ export class SessionApi {
     if (mode === 'steer' || mode === 'queue') {
       body.mode = mode;
     }
+    const serialized: string = JSON.stringify(body);
+    // 附件上传按体积动态放宽读超时（45s ~ 180s），避免移动网络上传多图/文件被 26s 默认超时误杀
+    const extraMs: number = Math.min(180000, Math.max(45000, 45000 + Math.ceil(serialized.length / 80000) * 1000));
     const r: OutboxResp = await t.call<OutboxResp>('/api/sessions/' + encodeURIComponent(id) + '/outbox', 'POST',
-      JSON.stringify(body), idem);
+      serialized, idem, undefined, extraMs);
     return r.parts === undefined ? 0 : r.parts;
   }
 
@@ -233,6 +309,12 @@ export class SessionApi {
     const body: PinBody = { pinned: pinned };
     const r: PinResp = await t.call<PinResp>(
       '/api/sessions/' + encodeURIComponent(id) + '/pin', 'POST', JSON.stringify(body));
+    return r.ok === true;
+  }
+
+  static async deleteSession(t: ApiTransport, id: string): Promise<boolean> {
+    const r: DeleteSessionResp = await t.call<DeleteSessionResp>(
+      '/api/sessions/' + encodeURIComponent(id) + '/delete', 'POST', '{}');
     return r.ok === true;
   }
 

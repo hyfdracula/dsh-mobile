@@ -1,5 +1,4 @@
 import { AgentRef } from '../../common/Api';
-import { TopFade } from '../../common/Chrome';
 import { Haptics } from '../../common/Haptics';
 import { Mat } from '../../common/Mat';
 import { Motion, MOTION_VIVID } from '../../common/Motion';
@@ -72,12 +71,22 @@ export struct HeaderCirclePill {
 export struct HeaderTitleCapsule {
   @Prop title: string = '';
   @Prop subtitle: string = '';
+  /** 独立推理强度微标（如 Extra / High / Med / Low），长模型名截断时始终完整可见 */
+  @Prop effortLabel: string = '';
   /** 'lan' | 'wan' | 'offline' */
   @Prop linkState: string = 'lan';
   @Prop immersive: boolean = true;
+  /** 左右轻扫切换相邻会话时的预览标题 */
+  @Prop prevSessionTitle: string = '';
+  @Prop nextSessionTitle: string = '';
   onTap: () => void = () => {};
+  /** dir: -1 切换上一条会话，+1 切换下一条会话 */
+  onSwitchSession: (dir: number) => void = () => {};
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @State private dragX: number = 0;
+  private swipeArmed: boolean = false;
+  private justSwipedAt: number = 0;
 
   private useImmersive(): boolean {
     return this.immersive && this.hdsOn && Mat.isImmersiveReady();
@@ -93,6 +102,36 @@ export struct HeaderTitleCapsule {
     return Tokens.accent;
   }
 
+  private dragPreviewHint(): string {
+    if (this.dragX >= 8) {
+      return this.prevSessionTitle !== '' ? ('上一会话 · ' + this.prevSessionTitle) : '已是首条会话';
+    }
+    if (this.dragX <= -8) {
+      return this.nextSessionTitle !== '' ? ('下一会话 · ' + this.nextSessionTitle) : '已是末条会话';
+    }
+    return '';
+  }
+
+  private dragTargetAvailable(dir: number): boolean {
+    if (dir < 0) {
+      return this.prevSessionTitle !== '';
+    }
+    if (dir > 0) {
+      return this.nextSessionTitle !== '';
+    }
+    return false;
+  }
+
+  private springBackDrag(): void {
+    try {
+      this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+        this.dragX = 0;
+      });
+    } catch (_e) {
+      this.dragX = 0;
+    }
+  }
+
   build() {
     Column() {
       Text(this.title !== '' ? this.title : '会话')
@@ -102,21 +141,46 @@ export struct HeaderTitleCapsule {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .lineHeight(20)
-      if (this.subtitle !== '') {
+      if (this.dragPreviewHint() !== '') {
+        Text(this.dragPreviewHint())
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Math.abs(this.dragX) >= 20 && this.dragTargetAvailable(this.dragX > 0 ? -1 : 1)
+            ? Tokens.accent
+            : Tokens.dim)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .lineHeight(15)
+          .margin({ top: 1.5 })
+      } else if (this.subtitle !== '') {
         Row({ space: 5 }) {
           Circle()
             .width(6)
             .height(6)
             .fill(this.dotColor())
+            .flexShrink(0)
           Text(this.subtitle)
             .fontSize(11.5)
             .fontColor(this.linkState === 'offline' ? Tokens.err : Tokens.dim)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .lineHeight(15)
+            .flexShrink(1)
+          if (this.effortLabel !== '') {
+            Text(this.effortLabel)
+              .fontSize(9.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+              .backgroundColor(Tokens.accentSoft)
+              .borderRadius(Tokens.rPill)
+              .padding({ left: 5.5, right: 5.5, top: 1, bottom: 1 })
+              .maxLines(1)
+              .flexShrink(0)
+          }
         }
         .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.Center)
+        .constraintSize({ maxWidth: '100%' })
         .margin({ top: 1.5 })
       }
     }
@@ -125,6 +189,7 @@ export struct HeaderTitleCapsule {
     .padding({ left: 16, right: 16 })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
+    .translate({ x: this.dragX * 0.45 })
     .backgroundColor(!this.hdsOn
       ? Tokens.surface
       : (this.useImmersive() ? Color.Transparent : (this.themeDark ? '#4D161C28' : '#59FFFFFF')))
@@ -139,27 +204,50 @@ export struct HeaderTitleCapsule {
       ? { radius: 0, color: Color.Transparent }
       : { radius: 12, color: Tokens.accentGlow, offsetY: 2 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .gesture(
+      PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
+        .onActionStart(() => {
+          this.swipeArmed = false;
+        })
+        .onActionUpdate((ev: GestureEvent) => {
+          if (ev === undefined) return;
+          const dir: number = ev.offsetX > 0 ? -1 : 1;
+          const hasTarget: boolean = this.dragTargetAvailable(dir);
+          const factor: number = hasTarget ? 0.42 : 0.16;
+          const maxShift: number = hasTarget ? 36 : 14;
+          const clamped: number = Math.max(-maxShift, Math.min(maxShift, ev.offsetX * factor));
+          this.dragX = clamped;
+          const reached: boolean = hasTarget && Math.abs(clamped) >= 20;
+          if (reached && !this.swipeArmed) {
+            this.swipeArmed = true;
+            Haptics.swipeTick();
+          } else if (!reached && this.swipeArmed) {
+            this.swipeArmed = false;
+          }
+        })
+        .onActionEnd(() => {
+          const dir: number = this.dragX > 0 ? -1 : (this.dragX < 0 ? 1 : 0);
+          const fire: boolean = dir !== 0 && Math.abs(this.dragX) >= 20 && this.dragTargetAvailable(dir);
+          this.swipeArmed = false;
+          this.justSwipedAt = Date.now();
+          this.springBackDrag();
+          if (fire) {
+            Haptics.tabSwitch();
+            this.onSwitchSession(dir);
+          }
+        })
+        .onActionCancel(() => {
+          this.swipeArmed = false;
+          this.springBackDrag();
+        })
+    )
     .onClick(() => {
+      if (Date.now() - this.justSwipedAt < 260) {
+        return;
+      }
       Haptics.tap();
       this.onTap();
     })
-  }
-}
-
-@Component
-export struct ChatTopBackdrop {
-  @Prop immersive: boolean = true;
-  @Prop topInset: number = 40;
-  @StorageLink('hdsOn') hdsOn: boolean = true;
-  @StorageLink('themeDark') themeDark: boolean = true;
-
-  build() {
-    Column() {
-      TopFade({ fadeHeight: this.hdsOn ? (this.topInset + 18) : (this.topInset + 70) })
-    }
-    .width('100%')
-    .hitTestBehavior(HitTestMode.None)
-    .position({ x: 0, y: 0 })
   }
 }
 
@@ -239,12 +327,15 @@ export struct PlanModeBanner {
         })
     }
     .width('100%')
-    .height(32)
+    .height(34)
     .padding({ left: 12, right: 6 })
     .margin({ bottom: 8 })
     .borderRadius(Tokens.rMd)
-    .backgroundColor(this.hdsOn ? Tokens.accentSoft : Tokens.surface)
-    .border({ width: this.hdsOn ? 0.5 : 1, color: this.hdsOn ? Tokens.accentGlass : Tokens.accent })
+    .backgroundColor(this.hdsOn ? Color.Transparent : Tokens.surface)
+    .backgroundEffect(Mat.glassEffect(this.hdsOn, true))
+    .border({ width: this.hdsOn ? 0.8 : 1, color: this.hdsOn ? Tokens.accentGlass : Tokens.accent })
+    .shadow(Mat.glassFloatShadow(this.hdsOn))
+    .clip(true)
     .alignItems(VerticalAlign.Center)
     .transition(Motion.panelTransition(this.motionMode))
   }
@@ -252,7 +343,8 @@ export struct PlanModeBanner {
 
 @Component
 export struct ScrollBottomFab {
-  @Prop bottomOffset: number = 120;
+  @Prop baseBottom: number = 26;
+  @Prop liftY: number = 0;
   onTap: () => void = () => {};
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
@@ -278,7 +370,9 @@ export struct ScrollBottomFab {
     .backgroundEffect(Mat.glassEffect(this.hdsOn, false))
     .border(Mat.glassRimBorder(this.hdsOn))
     .shadow(Mat.glassFloatShadow(this.hdsOn))
-    .position({ right: 18, bottom: this.bottomOffset })
+    .position({ right: 18, bottom: this.baseBottom })
+    .translate({ y: -this.liftY })
+    .animation(Motion.kbSlotAnim(34, this.motionMode))
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
     .transition(Motion.fabTransition(this.motionMode))
     .onClick(() => {
@@ -415,6 +509,73 @@ export struct ContextPill {
   }
 }
 
+/** 发送中三点轮回浮动波浪指示器（替代静态圆圈三点）。 */
+@Component
+struct SendingDot {
+  @Prop delayMs: number = 0;
+  @Prop dotColor: string = '#FFFFFF';
+  @State private liftY: number = 1.5;
+  @State private op: number = 0.45;
+  private startTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.startTimer >= 0) {
+      clearTimeout(this.startTimer);
+      this.startTimer = -1;
+    }
+  }
+
+  private startBounce(): void {
+    this.liftY = 1.8;
+    this.op = 0.42;
+    if (this.startTimer >= 0) {
+      clearTimeout(this.startTimer);
+    }
+    this.startTimer = setTimeout(() => {
+      this.startTimer = -1;
+      try {
+        this.getUIContext().animateTo({
+          duration: 460,
+          iterations: -1,
+          curve: Curve.EaseInOut,
+          playMode: PlayMode.Alternate,
+          expectedFrameRateRange: { min: 0, max: 60, expected: 30 }
+        }, () => {
+          this.liftY = -3.2;
+          this.op = 1;
+        });
+      } catch (_e) {}
+    }, this.delayMs + 16);
+  }
+
+  build() {
+    Circle()
+      .width(4.8)
+      .height(4.8)
+      .fill(this.dotColor)
+      .opacity(this.op)
+      .translate({ y: this.liftY })
+      .onAppear(() => {
+        this.startBounce();
+      })
+  }
+}
+
+@Component
+struct SendingDotsWave {
+  @Prop dotColor: string = '#FFFFFF';
+
+  build() {
+    Row({ space: 3.5 }) {
+      SendingDot({ delayMs: 0, dotColor: this.dotColor })
+      SendingDot({ delayMs: 150, dotColor: this.dotColor })
+      SendingDot({ delayMs: 300, dotColor: this.dotColor })
+    }
+    .alignItems(VerticalAlign.Center)
+    .justifyContent(FlexAlign.Center)
+  }
+}
+
 @Component
 export struct ComposerSendCluster {
   @Prop @Watch('onActionStateChange') running: boolean = false;
@@ -444,7 +605,7 @@ export struct ComposerSendCluster {
   }
 
   private sendShadow(): ShadowOptions {
-    if (this.hasContent && !(this.running && !this.hasContent)) {
+    if ((this.hasContent || this.sending) && !(this.running && !this.hasContent)) {
       const active: ShadowOptions = { radius: 14, color: Tokens.accentGlow, offsetY: 3 };
       return active;
     }
@@ -456,9 +617,6 @@ export struct ComposerSendCluster {
     if (this.running && !this.hasContent) {
       return $r('sys.symbol.square_fill');
     }
-    if (this.sending) {
-      return $r('sys.symbol.ellipsis_circle');
-    }
     return $r('sys.symbol.arrow_up');
   }
 
@@ -466,14 +624,14 @@ export struct ComposerSendCluster {
     if (this.running && !this.hasContent) {
       return Tokens.fg;
     }
-    return this.hasContent ? '#FFFFFF' : Tokens.dim2;
+    return (this.hasContent || this.sending) ? '#FFFFFF' : Tokens.dim2;
   }
 
   private primaryBtnBg(): ResourceColor {
     if (this.running && !this.hasContent) {
       return Tokens.surface3;
     }
-    return this.hasContent ? Tokens.accent : Color.Transparent;
+    return (this.hasContent || this.sending) ? Tokens.accent : Color.Transparent;
   }
 
   build() {
@@ -504,34 +662,55 @@ export struct ComposerSendCluster {
         this.onToggleAttach();
       })
 
-      if (this.running && this.hasContent) {
-        Text('排队')
-          .fontSize(Tokens.fsFoot)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
-          .padding({ left: 13, right: 13, top: 7, bottom: 7 })
-          .backgroundColor(Tokens.accent)
-          .borderRadius(Tokens.rPill)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-          .margin({ left: 6 })
-          .onClick(() => {
-            Haptics.confirm();
-            this.onSendQueue();
-          })
-        Text('插队')
-          .fontSize(Tokens.fsFoot)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#FFFFFF')
-          .padding({ left: 13, right: 13, top: 7, bottom: 7 })
-          .backgroundColor(Tokens.err)
-          .borderRadius(Tokens.rPill)
-          .shadow({ radius: 12, color: '#4DD4380D', offsetY: 2 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-          .margin({ left: 6 })
-          .onClick(() => {
-            Haptics.confirm();
-            this.onSendSteer();
-          })
+      if (this.sending) {
+        Stack({ alignContent: Alignment.Center }) {
+          SendingDotsWave({ dotColor: '#FFFFFF' })
+        }
+        .width(38)
+        .height(38)
+        .backgroundColor(Tokens.accent)
+        .borderRadius(Tokens.rPill)
+        .shadow(this.sendShadow())
+        .margin({ left: 6 })
+        .accessibilityText('正在发送')
+      } else if (this.running && this.hasContent) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.text_and_clock'))
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(['#FFFFFF'])
+        }
+        .width(38)
+        .height(38)
+        .backgroundColor(Tokens.accent)
+        .borderRadius(Tokens.rPill)
+        .shadow({ radius: 12, color: Tokens.accentGlow, offsetY: 2 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+        .accessibilityText('排队发送')
+        .margin({ left: 6 })
+        .onClick(() => {
+          Haptics.sendPop();
+          this.onSendQueue();
+        })
+
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.text_and_arrow_up'))
+            .fontSize(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(['#FFFFFF'])
+        }
+        .width(38)
+        .height(38)
+        .backgroundColor(Tokens.err)
+        .borderRadius(Tokens.rPill)
+        .shadow({ radius: 12, color: '#4DD4380D', offsetY: 2 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+        .accessibilityText('插队立即发送')
+        .margin({ left: 6 })
+        .onClick(() => {
+          Haptics.sendPop();
+          this.onSendSteer();
+        })
       } else if (Motion.isVivid(this.motionMode)) {
         // 灵动档合并发送/停止为同一胶囊按钮，通过 ReplaceSymbolEffect 实现原生图标形变
         Stack({ alignContent: Alignment.Center }) {
@@ -555,7 +734,7 @@ export struct ComposerSendCluster {
             Haptics.warn();
             this.onStop();
           } else {
-            Haptics.confirm();
+            Haptics.sendPop();
             this.onSendNormal();
           }
         })
@@ -576,7 +755,7 @@ export struct ComposerSendCluster {
             this.onStop();
           })
       } else {
-        Text(this.sending ? '···' : '↑')
+        Text('↑')
           .fontSize(this.hasContent ? 20 : 18)
           .fontWeight(FontWeight.Bold)
           .fontColor(this.hasContent ? '#FFFFFF' : Tokens.dim2)
@@ -591,7 +770,7 @@ export struct ComposerSendCluster {
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
           .accessibilityText('发送')
           .onClick(() => {
-            Haptics.confirm();
+            Haptics.sendPop();
             this.onSendNormal();
           })
       }

@@ -93,9 +93,18 @@ function hostImages(it: any): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = []
   for (const p of parts) {
     if (p === null || typeof p !== 'object' || p.type !== 'image') continue
-    const mediaType = String(p.mediaType ?? 'image/png')
+    const mediaType = String(p.mediaType ?? p.source?.media_type ?? 'image/png')
     const name = String(p.name ?? '')
-    out.push(name === '' ? { mediaType } : { mediaType, name })
+    const rawData = typeof p.data === 'string'
+      ? p.data
+      : (typeof p.source?.data === 'string' ? p.source.data : '')
+    const thumb = out.length < 4 && rawData !== '' && rawData.length <= 220_000
+      ? (rawData.startsWith('data:') ? rawData : `data:${mediaType};base64,${rawData}`)
+      : ''
+    const rec: Record<string, unknown> = { mediaType }
+    if (name !== '') rec.name = name
+    if (thumb !== '') rec.thumb = thumb
+    out.push(rec)
   }
   return out
 }

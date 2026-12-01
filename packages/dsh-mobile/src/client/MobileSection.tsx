@@ -35,6 +35,52 @@ interface PendingPairRequestItem {
   expiresAt: number
 }
 
+interface CompanionPluginItem {
+  id: string
+  backendId: string
+  name: string
+  supported: boolean
+  installed: boolean
+  enabled: boolean
+  version: string
+  upToDate: boolean
+  remoteApproval: boolean
+  liveConnected: boolean
+  installDir: string
+  features: string[]
+}
+
+interface PanelBackendItem {
+  id: string
+  label: string
+  kind?: 'builtin' | 'custom_acp'
+  installed: boolean
+  enabled: boolean
+  version: string
+  status: string
+  sessionCount: number
+  error?: string
+  command?: string
+  args?: string[]
+  autoApprove?: boolean
+  companionPlugin?: CompanionPluginItem | null
+}
+
+interface PanelAcpTemplate {
+  id: string
+  label: string
+  command: string
+  args: string[]
+  autoApprove: boolean
+  description: string
+}
+
+interface BackendsPayload {
+  ok: boolean
+  backends?: PanelBackendItem[]
+  templates?: PanelAcpTemplate[]
+}
+
 interface PanelState {
   ok: boolean
   host: string
@@ -54,6 +100,7 @@ interface PanelState {
   publicUrl: string
   answerMode: AnswerMode
   allowTerminal: boolean
+  allowRemoteDesktop?: boolean
   previewPorts: number[]
   lan: string[]
   alts?: string[]
@@ -427,6 +474,15 @@ export function MobileSection(): ReactNode {
   const [copied, setCopied] = useState('')
   const [now, setNow] = useState(Date.now())
   const [showAdvanced, setShowAdvanced] = useState(false)
+  const [backends, setBackends] = useState<PanelBackendItem[]>([])
+  const [templates, setTemplates] = useState<PanelAcpTemplate[]>([])
+  const [showAddCustom, setShowAddCustom] = useState(false)
+  const [customId, setCustomId] = useState('')
+  const [customLabel, setCustomLabel] = useState('')
+  const [customCmd, setCustomCmd] = useState('')
+  const [customArgs, setCustomArgs] = useState('acp')
+  const [customAutoApprove, setCustomAutoApprove] = useState(false)
+  const [customTplId, setCustomTplId] = useState('')
   const refreshedExpiredCodeRef = useRef('')
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -437,6 +493,19 @@ export function MobileSection(): ReactNode {
     if (!portsDirtyRef.current) {
       const list = Array.isArray(next.previewPorts) ? next.previewPorts : []
       setDraftPorts(list.join(', '))
+    }
+  }, [])
+
+  const loadBackends = useCallback(async (refresh = false): Promise<void> => {
+    try {
+      const q = refresh ? `${ROUTE}/backends?refresh=1` : `${ROUTE}/backends`
+      const res = await fetch(q, { credentials: 'same-origin', cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as BackendsPayload
+      if (Array.isArray(data.backends)) setBackends(data.backends)
+      if (Array.isArray(data.templates)) setTemplates(data.templates)
+    } catch {
+      // keep existing backends view
     }
   }, [])
 
@@ -453,6 +522,7 @@ export function MobileSection(): ReactNode {
 
   useEffect(() => {
     void load(true)
+    void loadBackends(false)
     const poll = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void load(false)
@@ -466,7 +536,73 @@ export function MobileSection(): ReactNode {
         copyTimerRef.current = null
       }
     }
-  }, [load])
+  }, [load, loadBackends])
+
+  const callBackendPost = useCallback(async (busyKey: string, subPath: string, body: unknown, onDone?: () => void): Promise<void> => {
+    setBusy(busyKey)
+    try {
+      const res = await fetch(`${ROUTE}${subPath}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) throw await extractHttpError(res)
+      const data = (await res.json()) as BackendsPayload
+      if (Array.isArray(data.backends)) setBackends(data.backends)
+      if (Array.isArray(data.templates)) setTemplates(data.templates)
+      setError('')
+      onDone?.()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy('')
+    }
+  }, [])
+
+  const applyTemplateDraft = useCallback((tpl: PanelAcpTemplate | null): void => {
+    setShowAddCustom(true)
+    if (!tpl) {
+      setCustomTplId('')
+      setCustomId('')
+      setCustomLabel('')
+      setCustomCmd('')
+      setCustomArgs('acp')
+      setCustomAutoApprove(false)
+      return
+    }
+    setCustomTplId(tpl.id)
+    setCustomId(tpl.id)
+    setCustomLabel(tpl.label)
+    setCustomCmd(tpl.command)
+    setCustomArgs(tpl.args.join(' '))
+    setCustomAutoApprove(tpl.autoApprove)
+  }, [])
+
+  const submitCustomBackend = useCallback(async (): Promise<void> => {
+    await callBackendPost(
+      'custom-save',
+      '/backends/custom',
+      {
+        id: customId,
+        label: customLabel,
+        command: customCmd,
+        argsText: customArgs,
+        autoApprove: customAutoApprove,
+        templateId: customTplId || undefined,
+      },
+      () => {
+        setShowAddCustom(false)
+        setCustomId('')
+        setCustomLabel('')
+        setCustomCmd('')
+        setCustomArgs('acp')
+        setCustomAutoApprove(false)
+        setCustomTplId('')
+      },
+    )
+  }, [callBackendPost, customId, customLabel, customCmd, customArgs, customAutoApprove, customTplId])
 
   const patch = useCallback(async (key: string, body: unknown, onSuccess?: (next: PanelState) => void): Promise<void> => {
     setBusy(key)
@@ -1008,6 +1144,344 @@ export function MobileSection(): ReactNode {
           )}
       </Card>
 
+      {/* 分组 2.5：多智能体引擎与增强插件 */}
+      <Card>
+        <SectionTitle
+          title="多智能体引擎与增强插件"
+          right={(
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Btn
+                text={busy === 'backends-refresh' ? '检测中' : '刷新检测'}
+                ghost
+                disabled={busy === 'backends-refresh'}
+                onClick={() => {
+                  setBusy('backends-refresh')
+                  void loadBackends(true).finally(() => { setBusy('') })
+                }}
+              />
+            </div>
+          )}
+        />
+
+        <div style={{ display: 'flex', flexDirection: 'column' }}>
+          {backends.map((b, idx) => {
+            const isDefault = b.id === 'dsh'
+            const isCustom = b.kind === 'custom_acp'
+            const plugin = b.companionPlugin ?? null
+            const toggleKey = `b-toggle:${b.id}`
+            const pluginKey = `b-plugin:${b.id}`
+            const delKey = `b-del:${b.id}`
+            const subLine = isDefault
+              ? `默认宿主引擎 · 需保持启动${b.version ? ` · v${b.version}` : ''}`
+              : !b.installed
+                ? (b.error || '电脑未检测到该引擎')
+                : `${b.enabled ? '已开启' : '未开启'}${b.version ? ` · ${b.version}` : ''}${isCustom && b.command ? ` · ${b.command} ${(b.args ?? []).join(' ')}`.trimEnd() : ''}`
+
+            return (
+              <div key={b.id}>
+                {idx > 0 ? <Hairline /> : null}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '2px 0' }}>
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    minWidth: 0,
+                  }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 500, color: C.fg }}>{b.label}</span>
+                        {isCustom
+                          ? (
+                            <span style={{
+                              fontSize: 11,
+                              color: C.accent,
+                              background: C.accentSoft,
+                              borderRadius: 999,
+                              padding: '1px 8px',
+                            }}
+                            >
+                              自定义 ACP
+                            </span>
+                          )
+                          : null}
+                      </div>
+                      <div style={{
+                        fontSize: 12,
+                        color: b.installed || isDefault ? C.fgFaint : C.bad,
+                        marginTop: 2,
+                        overflowWrap: 'anywhere',
+                      }}
+                      >
+                        {subLine}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      {isCustom
+                        ? (
+                          <Btn
+                            text={busy === delKey ? '移除中' : '移除'}
+                            ghost
+                            disabled={busy === delKey}
+                            onClick={() => { void callBackendPost(delKey, '/backends/custom/delete', { id: b.id }) }}
+                          />
+                        )
+                        : null}
+                      {isDefault
+                        ? <StatusBadge text="默认" tone="accent" />
+                        : (
+                          <Toggle
+                            on={b.enabled}
+                            disabled={!b.installed || busy === toggleKey}
+                            onChange={(next) => { void callBackendPost(toggleKey, '/backends/toggle', { id: b.id, enabled: next }) }}
+                          />
+                        )}
+                    </div>
+                  </div>
+
+                  {plugin && plugin.supported
+                    ? (
+                      <div style={{
+                        borderRadius: 12,
+                        border: `1px solid ${C.border}`,
+                        background: C.cardSoft,
+                        padding: '10px 12px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                      >
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 500, color: C.fg }}>{plugin.name}</span>
+                              <StatusBadge
+                                text={plugin.installed ? (plugin.upToDate ? `已就绪 v${plugin.version}` : `可更新 v${plugin.version}`) : '未安装'}
+                                tone={plugin.installed ? 'ok' : 'idle'}
+                              />
+                              {plugin.installed && plugin.liveConnected
+                                ? <StatusBadge text="实时已连" tone="accent" />
+                                : null}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: C.fgFaint, marginTop: 3 }}>
+                              {Array.isArray(plugin.features) && plugin.features.length > 0
+                                ? plugin.features.join(' · ')
+                                : '解锁毫秒级 Hook 同步、手机端重命名/归档/置顶/删除会话与远程工具审批'}
+                            </div>
+                          </div>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            {!plugin.installed || !plugin.upToDate
+                              ? (
+                                <Btn
+                                  text={busy === pluginKey ? '处理中' : plugin.installed ? '更新插件' : '一键安装'}
+                                  primary
+                                  disabled={busy === pluginKey}
+                                  onClick={() => { void callBackendPost(pluginKey, '/backends/plugin', { id: b.id, action: 'install' }) }}
+                                />
+                              )
+                              : null}
+                            {plugin.installed
+                              ? (
+                                <Btn
+                                  text={busy === pluginKey ? '处理中' : '卸载'}
+                                  ghost
+                                  disabled={busy === pluginKey}
+                                  onClick={() => { void callBackendPost(pluginKey, '/backends/plugin', { id: b.id, action: 'uninstall' }) }}
+                                />
+                              )
+                              : null}
+                          </div>
+                        </div>
+
+                        {plugin.installed
+                          ? (
+                            <div style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 10,
+                              paddingTop: 6,
+                              borderTop: `1px solid ${C.divider}`,
+                            }}
+                            >
+                              <span style={{ fontSize: 12, color: C.fgDim }}>
+                                手机远程拦截审批非只读工具（离线/超时自动放行，不阻塞桌面端）
+                              </span>
+                              <Toggle
+                                on={plugin.remoteApproval}
+                                disabled={busy === `${pluginKey}:cfg`}
+                                onChange={(next) => {
+                                  void callBackendPost(`${pluginKey}:cfg`, '/backends/plugin', {
+                                    id: b.id,
+                                    action: 'config',
+                                    remoteApproval: next,
+                                  })
+                                }}
+                              />
+                            </div>
+                          )
+                          : null}
+                      </div>
+                    )
+                    : null}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+
+        <Hairline />
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: C.fg }}>接入更多 ACP 智能体</span>
+            <Btn
+              text={showAddCustom ? '收起表单' : '自定义添加'}
+              ghost={showAddCustom}
+              onClick={() => {
+                if (showAddCustom) setShowAddCustom(false)
+                else applyTemplateDraft(null)
+              }}
+            />
+          </div>
+          {templates.length > 0
+            ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {templates.map((tpl) => {
+                  const exists = backends.some((x) => x.id === tpl.id)
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => { applyTemplateDraft(tpl) }}
+                      style={{
+                        border: `1px solid ${customTplId === tpl.id && showAddCustom ? C.accentBorder : C.border}`,
+                        background: customTplId === tpl.id && showAddCustom ? C.accentSoft : C.cardSoft,
+                        color: C.fg,
+                        borderRadius: 999,
+                        padding: '4px 11px',
+                        fontSize: 12,
+                        fontFamily: 'inherit',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {exists ? `${tpl.label}（已添加）` : `+ ${tpl.label}`}
+                    </button>
+                  )
+                })}
+              </div>
+            )
+            : null}
+
+          {showAddCustom
+            ? (
+              <div style={{
+                marginTop: 4,
+                padding: '12px',
+                borderRadius: 12,
+                border: `1px solid ${C.border}`,
+                background: C.cardSoft,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+              >
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    value={customId}
+                    placeholder="英文标识 ID，如 gemini"
+                    onChange={(e) => { setCustomId(e.target.value) }}
+                    style={{
+                      flex: 1,
+                      minWidth: 140,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: 9,
+                      background: C.card,
+                      color: C.fg,
+                      padding: '6px 10px',
+                      fontSize: 12.5,
+                      fontFamily: C.mono,
+                    }}
+                  />
+                  <input
+                    value={customLabel}
+                    placeholder="显示名称，如 Gemini CLI"
+                    onChange={(e) => { setCustomLabel(e.target.value) }}
+                    style={{
+                      flex: 1,
+                      minWidth: 160,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: 9,
+                      background: C.card,
+                      color: C.fg,
+                      padding: '6px 10px',
+                      fontSize: 12.5,
+                      fontFamily: 'inherit',
+                    }}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    value={customCmd}
+                    placeholder="启动命令或可执行文件路径，如 gemini"
+                    onChange={(e) => { setCustomCmd(e.target.value) }}
+                    style={{
+                      flex: 1,
+                      minWidth: 160,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: 9,
+                      background: C.card,
+                      color: C.fg,
+                      padding: '6px 10px',
+                      fontSize: 12.5,
+                      fontFamily: C.mono,
+                    }}
+                  />
+                  <input
+                    value={customArgs}
+                    placeholder="ACP 参数，如 --experimental-acp"
+                    onChange={(e) => { setCustomArgs(e.target.value) }}
+                    style={{
+                      flex: 1,
+                      minWidth: 160,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: 9,
+                      background: C.card,
+                      color: C.fg,
+                      padding: '6px 10px',
+                      fontSize: 12.5,
+                      fontFamily: C.mono,
+                    }}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 2 }}>
+                  <span style={{ fontSize: 12, color: C.fgDim }}>自动放行 ACP 工具执行权限</span>
+                  <Toggle on={customAutoApprove} onChange={(next) => { setCustomAutoApprove(next) }} />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2 }}>
+                  <Btn text="取消" ghost onClick={() => { setShowAddCustom(false) }} />
+                  <Btn
+                    text={busy === 'custom-save' ? '保存中' : '保存引擎'}
+                    primary
+                    disabled={busy === 'custom-save'}
+                    onClick={() => { void submitCustomBackend() }}
+                  />
+                </div>
+              </div>
+            )
+            : null}
+        </div>
+      </Card>
+
       {/* 分组 3：使用偏好 */}
       <Card>
         <SectionTitle title="使用偏好" />
@@ -1073,6 +1547,20 @@ export function MobileSection(): ReactNode {
               on={state?.allowTerminal !== false}
               disabled={busy === 'allowTerminal'}
               onChange={(next) => { void patch('allowTerminal', { allowTerminal: next }) }}
+            />
+          )}
+        />
+
+        <Hairline />
+
+        <SettingRow
+          title="允许远程桌面"
+          desc="默认关闭；开启后允许已授权手机查看并操控本机屏幕、剪贴板与窗口切换"
+          right={(
+            <Toggle
+              on={state?.allowRemoteDesktop === true}
+              disabled={busy === 'allowRemoteDesktop'}
+              onChange={(next) => { void patch('allowRemoteDesktop', { allowRemoteDesktop: next }) }}
             />
           )}
         />

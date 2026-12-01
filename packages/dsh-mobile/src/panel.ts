@@ -4,6 +4,9 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LiveAskSummary } from './ask-bridge.ts'
+import { parseCliArgsInput } from './backends/custom-acp-backend.ts'
+import type { BackendRegistry } from './backends/registry.ts'
+import type { CompanionPluginManager } from './bridge/plugin-manager.ts'
 import { parsePreviewPorts, validatePublicUrl } from './http-util.ts'
 import { dshHome, type AnswerMode, type PairedDeviceRecord, type RemotePairRequestSummary } from './state.ts'
 
@@ -13,6 +16,7 @@ export interface PanelPrefs {
   publicUrl: string
   answerMode: AnswerMode
   allowTerminal: boolean
+  allowRemoteDesktop: boolean
   previewPorts: number[]
 }
 
@@ -27,6 +31,8 @@ export interface PanelCtx {
   revokeDevice(deviceId: string, revoked: boolean): { ok: true; devices: PairedDeviceRecord[] } | { ok: false; error: string }
   pairPayload(base: string, code: string, alts: string[]): string
   record(line: string): Promise<void>
+  backendRegistry?: BackendRegistry
+  pluginManager?: CompanionPluginManager
 }
 
 export interface PanelBundle {
@@ -159,6 +165,14 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
       nextAllowTerminal = body.allowTerminal
     }
 
+    let nextAllowRemoteDesktop = current.allowRemoteDesktop === true
+    if (body.allowRemoteDesktop !== undefined) {
+      if (typeof body.allowRemoteDesktop !== 'boolean') {
+        return panelJson(400, { error: '允许远程桌面开关必须是布尔值' })
+      }
+      nextAllowRemoteDesktop = body.allowRemoteDesktop
+    }
+
     let nextPreviewPorts: number[] = Array.isArray(current.previewPorts)
       ? (current.previewPorts as number[])
       : []
@@ -176,12 +190,13 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
       publicUrl,
       answerMode: nextAnswerMode,
       allowTerminal: nextAllowTerminal,
+      allowRemoteDesktop: nextAllowRemoteDesktop,
       previewPorts: nextPreviewPorts,
     }
 
     ctx.writePrefs(next)
     await ctx.record(
-      `200 PANEL config lan=${String(next.allowLan)} remote=${String(next.allowRemote)} answer=${next.answerMode} term=${String(next.allowTerminal)} ports=${next.previewPorts.join(',')}`,
+      `200 PANEL config lan=${String(next.allowLan)} remote=${String(next.allowRemote)} answer=${next.answerMode} term=${String(next.allowTerminal)} rd=${String(next.allowRemoteDesktop)} ports=${next.previewPorts.join(',')}`,
     )
     return panelJson(200, panelSnapshot())
   }
@@ -339,8 +354,109 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
     })
   }
 
+  const panelBackendsList = async (request: Request): Promise<Response> => {
+    if (!ctx.backendRegistry) return panelJson(503, { error: '多引擎注册中心未初始化' })
+    const url = new URL(request.url)
+    const refresh = url.searchParams.get('refresh') === '1'
+    const backends = await ctx.backendRegistry.listBackendInfos(refresh)
+    return panelJson(200, {
+      ok: true,
+      backends,
+      templates: ctx.backendRegistry.listTemplates(),
+    })
+  }
+
+  const panelBackendToggle = async (request: Request): Promise<Response> => {
+    if (!ctx.backendRegistry) return panelJson(503, { error: '多引擎注册中心未初始化' })
+    const parsedBody = await panelBody(request)
+    if (!parsedBody.ok) return panelJson(400, { error: parsedBody.error })
+    const body = parsedBody.data
+    const id = typeof body.id === 'string' ? body.id.trim().toLowerCase() : ''
+    if (!id || typeof body.enabled !== 'boolean') {
+      return panelJson(400, { error: '参数 id 与 enabled 不合法' })
+    }
+    try {
+      const backend = await ctx.backendRegistry.toggle(id, body.enabled)
+      await ctx.record(`200 PANEL backend-toggle id=${id} enabled=${String(body.enabled)}`)
+      const backends = await ctx.backendRegistry.listBackendInfos(false)
+      return panelJson(200, { ok: true, backend, backends, templates: ctx.backendRegistry.listTemplates() })
+    } catch (err) {
+      return panelJson(400, { error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  const panelBackendCustomSave = async (request: Request): Promise<Response> => {
+    if (!ctx.backendRegistry) return panelJson(503, { error: '多引擎注册中心未初始化' })
+    const parsedBody = await panelBody(request)
+    if (!parsedBody.ok) return panelJson(400, { error: parsedBody.error })
+    const body = parsedBody.data
+    try {
+      const args = Array.isArray(body.args) ? parseCliArgsInput(body.args) : parseCliArgsInput(body.argsText)
+      const backend = await ctx.backendRegistry.upsertCustomBackend({
+        id: typeof body.id === 'string' ? body.id : '',
+        label: typeof body.label === 'string' ? body.label : '',
+        command: typeof body.command === 'string' ? body.command : '',
+        args,
+        autoApprove: body.autoApprove === true,
+        templateId: typeof body.templateId === 'string' ? body.templateId : undefined,
+        enableNow: body.enableNow !== false,
+      })
+      await ctx.record(`200 PANEL backend-custom-upsert id=${backend.id}`)
+      const backends = await ctx.backendRegistry.listBackendInfos(false)
+      return panelJson(200, { ok: true, backend, backends, templates: ctx.backendRegistry.listTemplates() })
+    } catch (err) {
+      return panelJson(400, { error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  const panelBackendCustomDelete = async (request: Request): Promise<Response> => {
+    if (!ctx.backendRegistry) return panelJson(503, { error: '多引擎注册中心未初始化' })
+    const parsedBody = await panelBody(request)
+    if (!parsedBody.ok) return panelJson(400, { error: parsedBody.error })
+    const id = typeof parsedBody.data.id === 'string' ? parsedBody.data.id.trim().toLowerCase() : ''
+    if (!id) return panelJson(400, { error: '引擎 ID 不能为空' })
+    const removed = ctx.backendRegistry.removeCustomBackend(id)
+    if (!removed) return panelJson(404, { error: `未找到自定义引擎: ${id}` })
+    await ctx.record(`200 PANEL backend-custom-delete id=${id}`)
+    const backends = await ctx.backendRegistry.listBackendInfos(false)
+    return panelJson(200, { ok: true, backends, templates: ctx.backendRegistry.listTemplates() })
+  }
+
+  const panelBackendPluginAction = async (request: Request): Promise<Response> => {
+    if (!ctx.backendRegistry || !ctx.pluginManager) {
+      return panelJson(503, { error: '配套插件管理器未初始化' })
+    }
+    const parsedBody = await panelBody(request)
+    if (!parsedBody.ok) return panelJson(400, { error: parsedBody.error })
+    const body = parsedBody.data
+    const id = typeof body.id === 'string' ? body.id.trim().toLowerCase() : ''
+    const action = typeof body.action === 'string' ? body.action.trim() : ''
+    if (!id || !action) return panelJson(400, { error: '缺少 id 或 action' })
+    try {
+      const plugin = action === 'install'
+        ? ctx.pluginManager.installPlugin(id)
+        : action === 'uninstall'
+          ? ctx.pluginManager.uninstallPlugin(id)
+          : ctx.pluginManager.configurePlugin(id, {
+              remoteApproval: typeof body.remoteApproval === 'boolean' ? body.remoteApproval : undefined,
+              enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+            })
+      await ctx.record(`200 PANEL plugin-${action} id=${id}`)
+      const backend = await ctx.backendRegistry.infoOf(id, false)
+      const backends = await ctx.backendRegistry.listBackendInfos(false)
+      return panelJson(200, { ok: true, plugin, backend, backends, templates: ctx.backendRegistry.listTemplates() })
+    } catch (err) {
+      return panelJson(400, { error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   const routes: readonly Record<string, unknown>[] = [
     { path: `${PANEL_PREFIX}/state`, methods: ['GET'], requestBody: 'buffered', fetch: async () => panelJson(200, panelSnapshot()) },
+    { path: `${PANEL_PREFIX}/backends`, methods: ['GET'], requestBody: 'buffered', fetch: async (request: Request) => panelBackendsList(request) },
+    { path: `${PANEL_PREFIX}/backends/toggle`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelBackendToggle(request) },
+    { path: `${PANEL_PREFIX}/backends/custom`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelBackendCustomSave(request) },
+    { path: `${PANEL_PREFIX}/backends/custom/delete`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelBackendCustomDelete(request) },
+    { path: `${PANEL_PREFIX}/backends/plugin`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelBackendPluginAction(request) },
     { path: `${PANEL_PREFIX}/asks`, methods: ['GET'], requestBody: 'buffered', fetch: async () => panelAsksState() },
     { path: `${PANEL_PREFIX}/asks/takeover`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelAsksTakeover(request) },
     { path: `${PANEL_PREFIX}/pair-requests/decide`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelPairRequestDecide(request) },

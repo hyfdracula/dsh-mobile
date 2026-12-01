@@ -247,6 +247,46 @@ export function cloneTaskSteps(tasks: readonly TaskStep[]): TaskStep[] {
   })
 }
 
+/** 判断非空任务列表是否已全部处于完成或跳过态。 */
+export function areAllTasksFinished(tasks: readonly TaskStep[]): boolean {
+  if (tasks.length === 0) return false
+  return tasks.every((t) => t.status === 'done' || t.status === 'skipped')
+}
+
+/**
+ * 新一轮用户提问开始时，若上一轮计划已不存在任何待办/进行中步骤（均已完成、跳过或失败），
+ * 自动清空旧任务清单，避免后续普通对话继续顶着已完结的旧任务栏。
+ */
+export function shouldResetTasksOnNewUserTurn(tasks: readonly TaskStep[]): boolean {
+  if (tasks.length === 0) return false
+  return !tasks.some((t) => t.status === 'pending' || t.status === 'in_progress')
+}
+
+/**
+ * 当本轮正常无错结束（非中断/非报错）且模型已推进到最后一步（存在 `in_progress` 但已无 `pending` 与 `failed`）时，
+ * 自动将该收尾步骤归档为 `done`，消除模型省略最后一次状态更新导致的步骤卡在“进行中”滞留。
+ */
+export function settleTasksOnTurnEnd(tasks: readonly TaskStep[], completedCleanly: boolean): TaskStep[] {
+  if (!completedCleanly || tasks.length === 0) {
+    return cloneTaskSteps(tasks)
+  }
+  const hasPending = tasks.some((t) => t.status === 'pending')
+  const hasFailed = tasks.some((t) => t.status === 'failed')
+  const hasInProgress = tasks.some((t) => t.status === 'in_progress')
+  if (!hasInProgress || hasPending || hasFailed) {
+    return cloneTaskSteps(tasks)
+  }
+  return tasks.map((t) => {
+    const copy: TaskStep = {
+      id: t.id,
+      title: t.title,
+      status: t.status === 'in_progress' ? 'done' : t.status,
+    }
+    if (t.detail !== undefined && t.detail !== '') copy.detail = t.detail
+    return copy
+  })
+}
+
 /** 生成用于 SSE 变化检测的稳定指纹。 */
 export function taskStepsFingerprint(tasks: readonly TaskStep[]): string {
   if (tasks.length === 0) return ''

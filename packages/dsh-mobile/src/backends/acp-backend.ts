@@ -5,7 +5,14 @@
  */
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { applyTaskToolCall, cloneTaskSteps, parseTaskStepArray, type TaskStep } from '../task-steps.ts'
+import {
+  applyTaskToolCall,
+  cloneTaskSteps,
+  parseTaskStepArray,
+  settleTasksOnTurnEnd,
+  shouldResetTasksOnNewUserTurn,
+  type TaskStep,
+} from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
 import { AcpClient, type AcpPermissionRequest, type AcpSessionUpdate } from './acp-client.ts'
 import { probeCliVersion, validateWorkingDir, type ResolvedCli } from './process-util.ts'
@@ -32,6 +39,10 @@ export interface AcpSessionCache {
   cwd: string
   updatedAt: number
   model: string
+  pinnedModel: string
+  pinnedEffort: string
+  pinnedModelAt: number
+  appliedProcessModel: string
   messages: ChatMessage[]
   tasks: TaskStep[]
   loaded: boolean
@@ -67,7 +78,7 @@ export abstract class AcpSessionBackend implements AgentBackend {
     this.notifyHook = fn
   }
 
-  private emitNotify(rawId: string, kind: 'done' | 'asking', status?: string): void {
+  protected emitNotify(rawId: string, kind: 'done' | 'asking', status?: string): void {
     if (!this.notifyHook) return
     const title = this.sessions.get(rawId)?.title || this.defaultSessionTitle(false)
     try {
@@ -90,6 +101,21 @@ export abstract class AcpSessionBackend implements AgentBackend {
 
   protected async listModelsViaCliFallback(): Promise<BackendModelOption[]> {
     return []
+  }
+
+  protected normalizeModelsCatalog(raw: BackendModelOption[]): BackendModelOption[] {
+    return raw
+  }
+
+  protected resolveModelTarget(
+    model: string,
+    reasoningEffort?: string,
+  ): { acpModelId: string; baseModel?: string; thoughtLevel?: string } {
+    return { acpModelId: model.trim(), thoughtLevel: reasoningEffort?.trim() || undefined }
+  }
+
+  protected onPhoneTurnMessage(_rawId: string, _msg: ChatMessage): void {
+    // optional subclass hook for dual-source reconciliation
   }
 
   protected normalizeSessionCwd(raw: string): string {
@@ -132,8 +158,9 @@ export abstract class AcpSessionBackend implements AgentBackend {
       onPermissionRequest: (req) => this.handlePermission(req),
       onClose: () => {
         for (const s of this.sessions.values()) {
-          // 进程退出后需要重新 bind 到新子进程，但保留已拉取的历史消息缓存，不丢失聊天记录
+          // 进程退出后需要重新 bind 到新子进程，但保留已拉取的历史消息缓存与已固定模型，不丢失聊天记录
           s.boundToProcess = false
+          s.appliedProcessModel = ''
           if (s.running) {
             s.running = false
             this.emit(s.rawId, { type: 'done', running: false })
@@ -162,6 +189,10 @@ export abstract class AcpSessionBackend implements AgentBackend {
         cwd: cwd || homedir(),
         updatedAt: Date.now(),
         model: '',
+        pinnedModel: '',
+        pinnedEffort: '',
+        pinnedModelAt: 0,
+        appliedProcessModel: '',
         messages: [],
         tasks: [],
         loaded: false,
@@ -217,15 +248,9 @@ export abstract class AcpSessionBackend implements AgentBackend {
     return ''
   }
 
-  private captureModelsMetadata(cache: AcpSessionCache, raw: Record<string, unknown>): void {
-    if (typeof raw.model === 'string' && raw.model.trim() !== '') {
-      cache.model = raw.model.trim()
-    }
+  protected extractModelsFromRaw(raw: Record<string, unknown>): BackendModelOption[] {
     if (raw.models && typeof raw.models === 'object') {
       const m = raw.models as Record<string, unknown>
-      if (typeof m.currentModelId === 'string' && m.currentModelId.trim() !== '') {
-        cache.model = m.currentModelId.trim()
-      }
       if (Array.isArray(m.availableModels)) {
         const parsed = m.availableModels
           .filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
@@ -236,10 +261,44 @@ export abstract class AcpSessionBackend implements AgentBackend {
             description: typeof x.description === 'string' ? x.description : undefined,
           }))
           .filter((x) => x.id !== '')
-        if (parsed.length > 0) {
-          this.cachedModels = parsed
-        }
+        if (parsed.length > 0) return parsed
       }
+    }
+    if (Array.isArray(raw.configOptions)) {
+      for (const opt of raw.configOptions) {
+        if (!opt || typeof opt !== 'object') continue
+        const rec = opt as Record<string, unknown>
+        if (rec.category !== 'model' && rec.id !== 'model') continue
+        if (!Array.isArray(rec.options)) continue
+        const parsed = rec.options
+          .filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+          .map((x) => ({
+            id: String(x.value ?? x.id ?? ''),
+            name: String(x.name ?? x.label ?? x.value ?? x.id ?? ''),
+            provider: this.id,
+            description: typeof x.description === 'string' ? x.description : undefined,
+          }))
+          .filter((x) => x.id !== '')
+        if (parsed.length > 0) return parsed
+      }
+    }
+    return []
+  }
+
+  protected captureModelsMetadata(cache: AcpSessionCache, raw: Record<string, unknown>): void {
+    const keepPinned = cache.pinnedModel !== ''
+    if (!keepPinned && typeof raw.model === 'string' && raw.model.trim() !== '') {
+      cache.model = raw.model.trim()
+    }
+    if (raw.models && typeof raw.models === 'object') {
+      const m = raw.models as Record<string, unknown>
+      if (!keepPinned && typeof m.currentModelId === 'string' && m.currentModelId.trim() !== '') {
+        cache.model = m.currentModelId.trim()
+      }
+    }
+    const parsed = this.extractModelsFromRaw(raw)
+    if (parsed.length > 0) {
+      this.cachedModels = this.normalizeModelsCatalog(parsed)
     }
   }
 
@@ -259,6 +318,9 @@ export abstract class AcpSessionBackend implements AgentBackend {
       if (isReplay && last && last.role === 'user') {
         last.text += txt
       } else {
+        if (shouldResetTasksOnNewUserTurn(s.tasks)) {
+          s.tasks = []
+        }
         s.messages.push({
           seq: s.messages.length + 1,
           role: 'user',
@@ -692,12 +754,19 @@ export abstract class AcpSessionBackend implements AgentBackend {
     }
     const client = this.ensureClient()
     await this.ensureSessionBound(rawId, cache)
-    if (opts?.model && opts.model.trim() !== '' && opts.model.trim() !== cache.model && this.capabilities.modelSwitch) {
-      try {
-        const switched = await client.setModel(rawId, opts.model.trim())
-        if (switched) cache.model = opts.model.trim()
-      } catch {
-        // ignore unsupported model switch during turn
+    const desiredModel = (opts?.model && opts.model.trim() !== '') ? opts.model.trim() : cache.pinnedModel
+    if (desiredModel !== '' && this.capabilities.modelSwitch) {
+      const target = this.resolveModelTarget(desiredModel, cache.pinnedEffort || undefined)
+      if (cache.appliedProcessModel !== target.acpModelId) {
+        try {
+          const switched = await client.setModel(rawId, target.acpModelId, target.baseModel, target.thoughtLevel)
+          if (switched) {
+            cache.model = target.acpModelId
+            cache.appliedProcessModel = target.acpModelId
+          }
+        } catch {
+          // ignore unsupported model switch during turn
+        }
       }
     }
 
@@ -718,13 +787,23 @@ export abstract class AcpSessionBackend implements AgentBackend {
       throw new Error('消息内容不能为空')
     }
 
+    if (shouldResetTasksOnNewUserTurn(cache.tasks)) {
+      cache.tasks = []
+      this.emit(rawId, { type: 'tasks', tasks: [], running: true })
+    }
     const runId = `${this.id}-${Date.now()}`
-    cache.messages.push({
+    const imgCount = opts?.images?.length ?? 0
+    const userDisplayText = imgCount > 0
+      ? (text.trim() !== '' ? `${text.trim()}\n[已附带 ${String(imgCount)} 张图片]` : `[已附带 ${String(imgCount)} 张图片]`)
+      : text
+    const userMsg: ChatMessage = {
       seq: cache.messages.length + 1,
       role: 'user',
-      text,
+      text: userDisplayText,
       time: Date.now(),
-    })
+    }
+    cache.messages.push(userMsg)
+    this.onPhoneTurnMessage(rawId, userMsg)
     if (cache.title === this.defaultSessionTitle(true) || cache.title === this.defaultSessionTitle(false)) {
       cache.title = text.trim().slice(0, 36) || cache.title
     }
@@ -746,7 +825,17 @@ export abstract class AcpSessionBackend implements AgentBackend {
           throw firstErr
         }
         cache.boundToProcess = false
+        cache.appliedProcessModel = ''
         await this.ensureSessionBound(rawId, cache)
+        if (cache.pinnedModel !== '' && this.capabilities.modelSwitch) {
+          const target = this.resolveModelTarget(cache.pinnedModel, cache.pinnedEffort || undefined)
+          try {
+            const okM = await this.ensureClient().setModel(rawId, target.acpModelId, target.baseModel, target.thoughtLevel)
+            if (okM) cache.appliedProcessModel = target.acpModelId
+          } catch {
+            // best effort
+          }
+        }
         await this.ensureClient().prompt(rawId, promptBlocks)
       }
     }
@@ -754,8 +843,24 @@ export abstract class AcpSessionBackend implements AgentBackend {
     void runPrompt()
       .then(() => {
         cache.running = false
+        const finishedAssistant = cache.activeAssistant
+        if (finishedAssistant) {
+          if (finishedAssistant.tools) {
+            for (const t of finishedAssistant.tools) {
+              if (t.status === 'run') t.status = 'ok'
+            }
+          }
+          this.onPhoneTurnMessage(rawId, {
+            ...finishedAssistant,
+            tools: finishedAssistant.tools ? finishedAssistant.tools.map((t) => ({ ...t })) : undefined,
+          })
+        }
         cache.activeAssistant = null
         cache.updatedAt = Date.now()
+        if (cache.tasks.length > 0) {
+          cache.tasks = settleTasksOnTurnEnd(cache.tasks, true)
+          this.emit(rawId, { type: 'tasks', tasks: cloneTaskSteps(cache.tasks), running: false })
+        }
         this.emit(rawId, { type: 'done', running: false })
         this.emitNotify(rawId, 'done', 'completed')
       })
@@ -766,6 +871,10 @@ export abstract class AcpSessionBackend implements AgentBackend {
         const a = this.ensureActiveAssistant(cache)
         const notice = `[${this.label} 执行中断] ${msg}`
         a.text = a.text.trim() !== '' ? `${a.text}\n\n${notice}` : notice
+        this.onPhoneTurnMessage(rawId, {
+          ...a,
+          tools: a.tools ? a.tools.map((t) => ({ ...t })) : undefined,
+        })
         cache.activeAssistant = null
         cache.updatedAt = Date.now()
         this.emit(rawId, { type: 'error', error: msg, running: false })
@@ -843,7 +952,7 @@ export abstract class AcpSessionBackend implements AgentBackend {
       try {
         const list = await this.listModelsViaCliFallback()
         if (list.length > 0) {
-          this.cachedModels = list
+          this.cachedModels = this.normalizeModelsCatalog(list)
         }
         return this.cachedModels
       } catch {
@@ -856,16 +965,21 @@ export abstract class AcpSessionBackend implements AgentBackend {
     return await p
   }
 
-  async setModel(rawId: string, model: string): Promise<boolean> {
+  async setModel(rawId: string, model: string, reasoningEffort?: string): Promise<boolean> {
     if (!this.capabilities.modelSwitch) return false
     const client = this.ensureClient()
     const cache = this.getOrCreateCache(rawId)
     if (!cache.boundToProcess) {
       await this.ensureSessionBound(rawId, cache)
     }
-    const ok = await client.setModel(rawId, model)
+    const target = this.resolveModelTarget(model, reasoningEffort)
+    const ok = await client.setModel(rawId, target.acpModelId, target.baseModel, target.thoughtLevel)
     if (ok) {
-      cache.model = model
+      cache.model = target.acpModelId
+      cache.pinnedModel = target.acpModelId
+      cache.pinnedEffort = target.thoughtLevel ?? ''
+      cache.pinnedModelAt = Date.now()
+      cache.appliedProcessModel = target.acpModelId
     }
     return ok
   }

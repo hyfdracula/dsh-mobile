@@ -63,11 +63,27 @@ export class Notifier {
     if (!Notifier.slotReady) {
       try {
         await notificationManager.addSlot(notificationManager.SlotType.SOCIAL_COMMUNICATION);
+        try {
+          await notificationManager.addSlot(notificationManager.SlotType.SERVICE_INFORMATION);
+        } catch (_e2) {}
         Notifier.slotReady = true;
       } catch (e) {
         console.info('DSH_NOTIFY slot failed :: ' + (e as BusinessError).message);
       }
     }
+  }
+
+  /** 读取社交通讯通知通道当前系统提醒级别（用于诊断顶部状态栏图标被系统降级/静音）。 */
+  static async inspectSocialSlotLevel(): Promise<number> {
+    try {
+      const slot: notificationManager.NotificationSlot =
+        await notificationManager.getSlot(notificationManager.SlotType.SOCIAL_COMMUNICATION);
+      if (slot !== undefined && slot.level !== undefined) {
+        return Number(slot.level);
+      }
+    } catch (_e) {
+    }
+    return -1;
   }
 
   /**
@@ -113,10 +129,11 @@ export class Notifier {
       console.info('DSH_NOTIFY wantAgent failed :: ' + (e as BusinessError).message);
     }
 
-    // 不在 publish 中写死 badgeNumber: 1，避免桌面角标无上限累加
+    // 不在 publish 中写死 badgeNumber: 1，避免桌面角标无上限累加；关闭 isAlertOnce 确保状态栏与横幅提醒
     const req: notificationManager.NotificationRequest = {
       id: id,
       notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+      isAlertOnce: false,
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {
@@ -143,25 +160,230 @@ export class Notifier {
     }
   }
 
-  /** 撤回指定会话的已发通知。 */
-  static async cancelSession(sessionId: string): Promise<void> {
+  /** 撤回指定会话的已发通知（同时覆盖本地空标签通知与 Push Kit 带标签/映射 ID 通知）。 */
+  static async cancelSession(
+    sessionId: string,
+    titleHint: string = '',
+    remainingUnread: number = -1
+  ): Promise<void> {
     if (sessionId === '') {
       return;
     }
+    const targetId: number = Notifier.noteId(sessionId);
+    const cleanTitle: string = titleHint.trim().slice(0, 32);
+    let localCanceled: boolean = false;
     try {
-      await notificationManager.cancel(Notifier.noteId(sessionId));
+      await notificationManager.cancel(targetId);
+      localCanceled = true;
+    } catch (_e) {
+      // 通知可能由 Push Kit 携带非空 label 发布，或已被用户划掉，交由下方存量扫描精准处理
+    }
+
+    let active: Array<notificationManager.NotificationRequest> = [];
+    let queryOk: boolean = false;
+    try {
+      active = await notificationManager.getActiveNotifications();
+      queryOk = true;
     } catch (e) {
-      // 通知不存在或已被用户划掉时静默忽略
+      console.info('DSH_NOTIFY getActive failed :: ' + ((e as BusinessError).message ?? ''));
+    }
+
+    let canceledActive: number = 0;
+    let hasOtherKnown: boolean = false;
+    for (let i = 0; i < active.length; i++) {
+      const req: notificationManager.NotificationRequest = active[i];
+      const rid: number = req.id !== undefined ? req.id : -1;
+      const rlabel: string = req.label !== undefined ? req.label : '';
+      const reqSid: string = await Notifier.extractSessionId(req, rid, rlabel);
+      const idMatched: boolean = rid === targetId;
+      const sidMatched: boolean = reqSid !== '' && reqSid === sessionId;
+      const titleMatched: boolean = reqSid === '' && cleanTitle !== '' && Notifier.matchesTitle(req, cleanTitle);
+
+      if (idMatched || sidMatched || titleMatched) {
+        const ok: boolean = await Notifier.cancelOne(rid, rlabel);
+        if (ok) {
+          canceledActive++;
+        }
+      } else if (reqSid !== '') {
+        hasOtherKnown = true;
+      }
+    }
+
+    // 当所有会话均已读且未发现属于其他会话的存量通知时，兜底清扫 Push Kit 托管/隐私隐藏标题残留图标
+    const leftoverCount: number = active.length - canceledActive;
+    let sweptAll: boolean = false;
+    if (remainingUnread === 0 && !hasOtherKnown) {
+      const noOtherActive: boolean = queryOk && leftoverCount <= 0;
+      const unmatchedOnly: boolean = !localCanceled && canceledActive === 0;
+      if (noOtherActive || unmatchedOnly) {
+        try {
+          await notificationManager.cancelAll();
+          sweptAll = true;
+        } catch (e) {
+          console.info('DSH_NOTIFY sweep cancelAll failed :: ' + ((e as BusinessError).message ?? ''));
+        }
+      }
+    }
+
+    if (remainingUnread >= 0) {
+      // 必须在 cancel / cancelAll 完成后再串行写 setBadgeNumber，彻底清除 Push Kit 累加的桌面红点角标
+      await Notifier.syncBadge(remainingUnread);
+    }
+
+    const summary: string = 'cancel sid=' + sessionId +
+      ' tid=' + String(targetId) +
+      ' local=' + (localCanceled ? '1' : '0') +
+      ' active=' + String(active.length) +
+      ' matched=' + String(canceledActive) +
+      ' other=' + (hasOtherKnown ? '1' : '0') +
+      ' rem=' + String(remainingUnread) +
+      ' sweep=' + (sweptAll ? '1' : '0');
+    console.info('DSH_NOTIFY ' + summary);
+    if (localCanceled || canceledActive > 0 || sweptAll || active.length > 0) {
+      LinkLog.record('NOTIFY', summary);
     }
   }
 
-  /** 撤回本应用全部通知。 */
+  /** 按实际 (id, label) 组合精准取消单条存量通知；带非空 label 时必须传双参重载。 */
+  private static async cancelOne(id: number, label: string): Promise<boolean> {
+    if (id < 0) {
+      return false;
+    }
+    if (label !== '') {
+      try {
+        await notificationManager.cancel(id, label);
+        return true;
+      } catch (_e) {
+        // 个别系统版本对特定标签回退尝试单参
+      }
+    }
+    try {
+      await notificationManager.cancel(id);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /** 从存量通知的 wantParameters（API 24+）与 extraInfo 提取关联 sessionId。 */
+  private static async extractSessionId(
+    req: notificationManager.NotificationRequest,
+    id: number,
+    label: string
+  ): Promise<string> {
+    if (id >= 0) {
+      try {
+        const params: notificationManager.NotificationParameters = label !== ''
+          ? await notificationManager.getNotificationParameters(id, label)
+          : await notificationManager.getNotificationParameters(id);
+        if (params !== undefined && params.wantParameters !== undefined) {
+          const fromWant: string = Notifier.readSessionIdFromBag(params.wantParameters);
+          if (fromWant !== '') {
+            return fromWant;
+          }
+        }
+      } catch (_e) {
+        // 低版本或无 wantAgent 通知不支持该查询时静默忽略
+      }
+    }
+    if (req.extraInfo !== undefined) {
+      try {
+        const bag: Record<string, Object> = req.extraInfo as Record<string, Object>;
+        const fromExtra: string = Notifier.readSessionIdFromBag(bag);
+        if (fromExtra !== '') {
+          return fromExtra;
+        }
+      } catch (_e) {
+      }
+    }
+    return '';
+  }
+
+  private static readSessionIdFromBag(bag: Record<string, Object>): string {
+    const direct: Object | undefined = bag['sessionId'];
+    if (direct !== undefined && direct !== null) {
+      const s: string = String(direct).trim();
+      if (s !== '') {
+        return s;
+      }
+    }
+    const nested: Object | undefined = bag['data'];
+    if (typeof nested === 'string') {
+      try {
+        const parsed: Record<string, Object> = JSON.parse(nested) as Record<string, Object>;
+        if (parsed !== null && parsed !== undefined && parsed['sessionId'] !== undefined) {
+          const s: string = String(parsed['sessionId']).trim();
+          if (s !== '') {
+            return s;
+          }
+        }
+      } catch (_e) {
+      }
+    } else if (nested !== undefined && nested !== null && typeof nested === 'object') {
+      const inner: Record<string, Object> = nested as Record<string, Object>;
+      if (inner['sessionId'] !== undefined && inner['sessionId'] !== null) {
+        const s: string = String(inner['sessionId']).trim();
+        if (s !== '') {
+          return s;
+        }
+      }
+    }
+    return '';
+  }
+
+  private static matchesTitle(req: notificationManager.NotificationRequest, cleanTitle: string): boolean {
+    if (cleanTitle === '' || req.content === undefined) {
+      return false;
+    }
+    const needle: string = '「' + cleanTitle + '」';
+    const normal = req.content.normal;
+    if (normal !== undefined) {
+      if ((normal.text !== undefined && normal.text.indexOf(needle) >= 0) ||
+        (normal.title !== undefined && normal.title.indexOf(needle) >= 0)) {
+        return true;
+      }
+    }
+    const longText = req.content.longText;
+    if (longText !== undefined) {
+      if ((longText.text !== undefined && longText.text.indexOf(needle) >= 0) ||
+        (longText.longText !== undefined && longText.longText.indexOf(needle) >= 0)) {
+        return true;
+      }
+    }
+    const multiLine = req.content.multiLine;
+    if (multiLine !== undefined) {
+      if (multiLine.text !== undefined && multiLine.text.indexOf(needle) >= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 撤回本应用全部通知并立即把系统桌面角标归零。 */
   static async cancelAll(): Promise<void> {
     try {
       await notificationManager.cancelAll();
     } catch (e) {
       console.info('DSH_NOTIFY cancelAll failed :: ' + (e as BusinessError).message);
     }
+    await Notifier.syncBadge(0);
+  }
+
+  /** 前后台切换时校准系统桌面角标：若已无未读且通知栏已空，强制把桌面红点归零。 */
+  static async reconcileBadge(unreadCount: number): Promise<void> {
+    const safe: number = unreadCount > 0 ? Math.floor(unreadCount) : 0;
+    if (safe === 0) {
+      try {
+        const active: Array<notificationManager.NotificationRequest> =
+          await notificationManager.getActiveNotifications();
+        if (active.length === 0) {
+          await Notifier.syncBadge(0);
+          return;
+        }
+      } catch (_e) {
+      }
+    }
+    await Notifier.syncBadge(safe);
   }
 
   /** 将系统桌面应用角标严格同步为当前未读会话数。 */

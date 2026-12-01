@@ -1,6 +1,6 @@
 import { Api, GitDiffResp, GitFileRow, GitStatusResp } from '../../common/Api';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState } from '../../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { copyText } from '../../common/Clipboard';
 import { Haptics } from '../../common/Haptics';
 import { Toast } from '../../common/Toast';
@@ -377,18 +377,22 @@ export struct GitChangesView {
   }
 
   build() {
-    Scroll() {
-      Column() {
-        if (this.busy) {
-          Row({ space: 8 }) {
-            LoadingProgress().width(18).height(18).color(Tokens.accent)
-            Text('读取 Git 状态...')
-              .fontSize(Tokens.fsFoot)
-              .fontColor(Tokens.dim2)
+    if (this.busy && this.branch === '' && this.stagedFiles.length === 0 && this.unstagedFiles.length === 0) {
+      PageLoadingState({
+        label: '正在读取 Git 状态…',
+        fillHeight: true
+      })
+    } else {
+      Scroll() {
+        Column() {
+          if (this.busy) {
+            Row() {
+              InlineLoadingPill({ label: '正在刷新 Git 状态…' })
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+            .margin({ bottom: 10 })
           }
-          .width('100%')
-          .padding({ top: 8, bottom: 12 })
-        }
 
         if (this.err !== '') {
           Text(this.err)
@@ -473,16 +477,17 @@ export struct GitChangesView {
             this.fileGroupSection('已暂存变更', this.stagedFiles)
             this.fileGroupSection('未暂存变更', this.unstagedFiles)
           }
+          }
         }
+        .width('100%')
+        .constraintSize({ maxWidth: 820 })
+        .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 820 })
-      .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
-      .alignItems(HorizontalAlign.Start)
+      .height('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
     }
-    .width('100%')
-    .height('100%')
-    .align(Alignment.Top)
-    .scrollBar(BarState.Off)
   }
 }

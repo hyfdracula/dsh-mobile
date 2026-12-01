@@ -23,6 +23,8 @@ export struct GlassIconButton {
   btnSize: number = 46;
   /** 仅当所在容器为 HdsNavigation / HdsNavDestination 的 titleBar 时传 true 以启用系统沉浸光感 */
   @Prop immersive: boolean = false;
+  /** 按钮关联异步加载时自动切换为统一品牌蓝 LoadingProgress */
+  @Prop busy: boolean = false;
   onTap: () => void = () => {};
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
@@ -33,7 +35,17 @@ export struct GlassIconButton {
 
   build() {
     Stack() {
-      if (this.glyph !== '') {
+      if (this.busy) {
+        LoadingProgress()
+          .width(18)
+          .height(18)
+          .color(Tokens.accent)
+      } else if (this.glyph === '\u21bb') {
+        SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+          .fontSize(19)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([Tokens.fg])
+      } else if (this.glyph !== '') {
         Text(this.glyph)
           .fontSize(20)
           .fontColor(Tokens.fg)
@@ -95,6 +107,7 @@ export struct PageHeader {
   rightGlyph: string = '\u21bb';
   rightIcon: Resource = $r('app.media.ic_scan');
   @Prop rightLabel: string = '';
+  @Prop rightBusy: boolean = false;
   /** 第二个右侧圆钮（聊天页的「任务」与「更多」） */
   hasRight2: boolean = false;
   rightIcon2: Resource = $r('app.media.ic_group');
@@ -103,7 +116,7 @@ export struct PageHeader {
   onRight2: () => void = () => {};
 
   aboutToAppear(): void {
-    if (this.popIn && Motion.isFlagship(this.motionMode)) {
+    if (this.popIn && Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.hdrEntered = false;
       this.hdrTimer = setTimeout(() => {
         this.hdrTimer = -1;
@@ -189,8 +202,11 @@ export struct PageHeader {
           glyph: this.rightGlyph,
           label: '刷新',
           immersive: this.immersive,
+          busy: this.rightBusy,
           onTap: () => {
-            this.onRight();
+            if (!this.rightBusy) {
+              this.onRight();
+            }
           }
         })
         .animation(null)
@@ -203,8 +219,11 @@ export struct PageHeader {
           icon: this.rightIcon,
           label: '更多',
           immersive: this.immersive,
+          busy: this.rightBusy,
           onTap: () => {
-            this.onRight();
+            if (!this.rightBusy) {
+              this.onRight();
+            }
           }
         })
         .animation(null)
@@ -251,30 +270,6 @@ export struct PageHeader {
     .height(this.padTop ? 56 + this.topInset : 56)
     .padding({ top: this.padTop ? this.topInset : 0 })
     .alignItems(VerticalAlign.Center)
-  }
-}
-
-/** 顶部同色渐隐：滚上来的内容在浮动标题下淡出，静止态下方卡片首行文字清晰不发雾。 */
-@Component
-export struct TopFade {
-  fadeHeight: number = 80;
-  @StorageLink('themeBg') themeBg: string = Tokens.bg;
-
-  private transparentStop(): string {
-    const raw: string = this.themeBg.startsWith('#') ? this.themeBg.slice(1) : this.themeBg;
-    const rgb: string = raw.length === 8 ? raw.slice(2) : raw;
-    return '#00' + rgb;
-  }
-
-  build() {
-    Row()
-      .width('100%')
-      .height(this.fadeHeight)
-      .linearGradient({
-        angle: 180,
-        colors: [[this.themeBg, 0.0], [this.themeBg, 0.42], [this.transparentStop(), 1.0]]
-      })
-      .hitTestBehavior(HitTestMode.None)
   }
 }
 

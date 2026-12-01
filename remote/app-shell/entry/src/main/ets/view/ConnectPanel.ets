@@ -75,7 +75,7 @@ export struct ConnectPanel {
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
@@ -175,30 +175,6 @@ export struct ConnectPanel {
       .animation(this.entered
         ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
         : null)
-  }
-
-  @Builder
-  addMachineChip(label: string, entry: string) {
-    Text(label)
-      .fontSize(Tokens.fsBody)
-      .fontColor(Tokens.accent)
-      .backgroundColor(Tokens.accentSoft)
-      .borderRadius(Tokens.rPill)
-      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-      .margin({ right: 8 })
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-      .onClick(() => {
-        Haptics.tap();
-        if (entry === 'manual') {
-          this.addBase = '';
-          this.addToken = '';
-          this.addName = '';
-          this.addErr = '';
-          this.addOn = true;
-          return;
-        }
-        this.onOpenPair(entry);
-      })
   }
 
   @Builder
@@ -511,13 +487,84 @@ export struct ConnectPanel {
           this.renameOn = false;
         }, true, true))
 
-      Row() {
-        this.addMachineChip('扫码 / 令牌配对', 'scan')
-        this.addMachineChip('新手引导', 'guide')
-        this.addMachineChip('手动添加', 'manual')
+      // 精简醒目的添加电脑入口区：主按钮一键扫码/粘贴令牌，下方并列手动添加与首次配对引导，消除顶栏与多芯片重复
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.qrcode'))
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(['#FFFFFF'])
+          Text('扫码或粘贴令牌添加电脑')
+            .fontSize(Tokens.fsBodyLg)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+        }
+        .width('100%')
+        .height(46)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .borderRadius(Tokens.rRow)
+        .backgroundColor(Tokens.accent)
+        .shadow({ radius: 14, color: Tokens.accentGlow, offsetY: 3 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+        .onClick(() => {
+          Haptics.confirm();
+          this.onOpenPair('scan');
+        })
+
+        Row({ space: 8 }) {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.plus_circle'))
+              .fontSize(14)
+              .fontColor([Tokens.accent])
+            Text('手动填写地址')
+              .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+          }
+          .layoutWeight(1)
+          .height(38)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .borderRadius(Tokens.rMd)
+          .backgroundColor(Mat.cardBg(this.hdsOn))
+          .border(Mat.cardBorder(this.hdsOn))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            Haptics.tap();
+            this.addBase = '';
+            this.addToken = '';
+            this.addName = '';
+            this.addErr = '';
+            this.addOn = true;
+          })
+
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.questionmark_circle'))
+              .fontSize(14)
+              .fontColor([Tokens.accent])
+            Text('首次配对引导')
+              .fontSize(Tokens.fsFoot)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+          }
+          .layoutWeight(1)
+          .height(38)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .borderRadius(Tokens.rMd)
+          .backgroundColor(Mat.cardBg(this.hdsOn))
+          .border(Mat.cardBorder(this.hdsOn))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            Haptics.tap();
+            this.onOpenPair('guide');
+          })
+        }
+        .width('100%')
       }
       .width('100%')
-      .margin({ top: 2, bottom: 4 })
+      .margin({ top: 4, bottom: 4 })
       .onAreaChange((_old: Area, area: Area) => {
         this.wave.record('conn:chips', area);
       })

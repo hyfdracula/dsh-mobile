@@ -347,7 +347,7 @@ export struct SessionLoadingBox {
     this.showTimer = setTimeout(() => {
       this.showTimer = -1;
       this.visible = true;
-    }, 180);
+    }, 520);
   }
 
   aboutToDisappear(): void {

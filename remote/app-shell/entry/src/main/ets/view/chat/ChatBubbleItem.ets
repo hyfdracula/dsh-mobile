@@ -14,6 +14,10 @@ import { TrajectoryCard } from './TrajectoryCard';
 const EMPTY_MSG: Message = { role: 'assistant', text: '', time: 0, seq: 0 };
 const COLLAPSE_LINE_LIMIT: number = 40;
 const COLLAPSE_PREVIEW_LINES: number = 24;
+const USER_COLLAPSE_LINE_LIMIT: number = 12;
+const USER_COLLAPSE_CHAR_LIMIT: number = 340;
+const USER_PREVIEW_LINES: number = 6;
+const USER_PREVIEW_CHARS: number = 220;
 
 function turnLabel(t: TurnInfo): string {
   if (t.status === 'completed') return '已完成';
@@ -32,11 +36,17 @@ function turnColor(t: TurnInfo): string {
 
 function durText(ms: number): string {
   if (ms <= 0) return '';
-  const s: number = Math.round(ms / 1000);
-  if (s < 60) return String(s) + ' 秒';
-  const m: number = Math.floor(s / 60);
-  const rest: number = s % 60;
-  return rest === 0 ? String(m) + ' 分钟' : String(m) + ' 分 ' + String(rest) + ' 秒';
+  const totalSec: number = Math.max(1, Math.round(ms / 1000));
+  const h: number = Math.floor(totalSec / 3600);
+  const m: number = Math.floor((totalSec % 3600) / 60);
+  const s: number = totalSec % 60;
+  if (h > 0) {
+    return String(h) + '小时' + String(m) + '分' + String(s) + '秒';
+  }
+  if (m > 0) {
+    return String(m) + '分' + String(s) + '秒';
+  }
+  return String(s) + '秒';
 }
 
 function clockText(ms: number): string {
@@ -133,11 +143,30 @@ export struct ChatBubbleItem {
   }
 
   private isLongMessage(): boolean {
-    return !this.isStreaming && this.msg.role !== 'user' && this.totalLines() > COLLAPSE_LINE_LIMIT;
+    if (this.isStreaming) {
+      return false;
+    }
+    if (this.msg.role === 'user') {
+      const ut: string = this.userDisplayText();
+      return this.totalLines() > USER_COLLAPSE_LINE_LIMIT || ut.length > USER_COLLAPSE_CHAR_LIMIT;
+    }
+    return this.totalLines() > COLLAPSE_LINE_LIMIT;
   }
 
   private isCollapsedNow(): boolean {
     return this.isLongMessage() && !this.expandedLong;
+  }
+
+  private userCollapsedPreview(): string {
+    const full: string = this.userDisplayText();
+    const lines: string[] = full.split('\n');
+    let clipped: string = lines.length > USER_PREVIEW_LINES
+      ? lines.slice(0, USER_PREVIEW_LINES).join('\n')
+      : full;
+    if (clipped.length > USER_PREVIEW_CHARS) {
+      clipped = clipped.slice(0, USER_PREVIEW_CHARS);
+    }
+    return clipped.trimEnd() + '…';
   }
 
   private assistantBlocks(): MdBlock[] {
@@ -174,7 +203,10 @@ export struct ChatBubbleItem {
   }
 
   private showFooterRow(): boolean {
-    return this.msg.turn !== undefined || (!this.isStreaming && this.msg.text !== '');
+    if (this.isStreaming) {
+      return false;
+    }
+    return this.msg.turn !== undefined || this.msg.text !== '';
   }
 
   build() {
@@ -195,9 +227,53 @@ export struct ChatBubbleItem {
             if (this.userDisplayText() !== '') {
               MdBody({
                 user: true,
-                userText: this.userDisplayText(),
-                blocks: this.isHeartbeat() ? [] : this.blocks
+                userText: this.isCollapsedNow() ? this.userCollapsedPreview() : this.userDisplayText(),
+                blocks: this.isHeartbeat() || this.isCollapsedNow() ? [] : this.blocks
               })
+            }
+            if (this.isCollapsedNow()) {
+              Row({ space: 4 }) {
+                Text('展开全文 · 共 ' + String(this.userDisplayText().length) + ' 字')
+                  .fontSize(Tokens.fsCaption)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(11)
+                  .fontColor(['#E6FFFFFF'])
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.Center)
+              .padding({ top: 7, bottom: 7, left: 10, right: 10 })
+              .margin({ top: 8 })
+              .borderRadius(Tokens.rSm)
+              .backgroundColor('#2BFFFFFF')
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+              .onClick(() => {
+                Haptics.cardExpand();
+                this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+                  this.expandedLong = true;
+                });
+              })
+            } else if (this.isLongMessage() && this.expandedLong) {
+              Row() {
+                Text('收起长文')
+                  .fontSize(Tokens.fsCaption)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#E6FFFFFF')
+                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                  .borderRadius(Tokens.rPill)
+                  .backgroundColor('#24FFFFFF')
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+                  .onClick(() => {
+                    Haptics.cardExpand();
+                    this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
+                      this.expandedLong = false;
+                    });
+                  })
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.End)
+              .margin({ top: 8 })
             }
           }
           .alignItems(HorizontalAlign.Start)
@@ -293,8 +369,8 @@ export struct ChatBubbleItem {
             .backgroundColor(Tokens.accentSoft)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
-              Haptics.tap();
-              this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
+              Haptics.cardExpand();
+              this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
                 this.expandedLong = true;
               });
             })

@@ -16,9 +16,10 @@ import { appendFile, mkdir, rename, stat, unlink } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { decodeBase64Flexible, generateX25519Keypair, x25519PublicFromPrivate } from './crypto/noise.ts'
+import { isValidCustomBackendId, type CustomAcpBackendSpec } from './backends/types.ts'
 import { hostPort, isLocalHostHeader, lanAddresses, lanRank, tokenMatches } from './http-util.ts'
 
-export const VERSION = '3.2.0'
+export const VERSION = '3.3.0'
 export const DEFAULT_PORT = 8901
 export const PAIR_TTL_MS = 15 * 60 * 1000
 export const PAIR_FAIL_LIMIT = 8
@@ -64,6 +65,15 @@ export interface PushRegistration {
   updatedAt: number
 }
 
+/** 外部引擎会话补充元数据（供无原生置顶/归档注解字段的引擎做跨重启持久化）。 */
+export interface ExternalSessionMeta {
+  title?: string
+  pinned?: boolean
+  archived?: boolean
+  deleted?: boolean
+  updatedAt?: number
+}
+
 /** 落盘在 `<dshHome>/dsh-mobile.json` 中的完整结构。 */
 export interface MobileState {
   token: string
@@ -75,8 +85,12 @@ export interface MobileState {
   pair?: Partial<PairPrefs>
   answerMode?: AnswerMode
   allowTerminal?: boolean
+  allowRemoteDesktop?: boolean
   previewPorts?: number[]
   enabledBackends?: Record<string, boolean>
+  customBackends?: CustomAcpBackendSpec[]
+  bridgeApproval?: Record<string, boolean>
+  externalSessionMeta?: Record<string, ExternalSessionMeta>
 }
 
 /** 当前有效的 6 位一次性配对码，自带累计错误次数。 */
@@ -218,6 +232,11 @@ export function allowTerminal(): boolean {
   return readState().allowTerminal !== false
 }
 
+/** 是否允许手机查看与操控电脑远程桌面（默认 `false`，需电脑端显式开启）。 */
+export function allowRemoteDesktop(): boolean {
+  return readState().allowRemoteDesktop === true
+}
+
 /** 允许手机预览的本机 127.0.0.1 端口白名单（默认 `[]`）。 */
 export function previewPorts(): number[] {
   const raw = readState().previewPorts
@@ -248,8 +267,178 @@ export function enabledBackends(): Record<string, boolean> {
 /** 持久化某个外部 Agent 后端的开关状态。 */
 export function setBackendEnabled(id: string, enabled: boolean): void {
   const next = enabledBackends()
-  next[id] = enabled
+  if (enabled) {
+    next[id] = true
+  } else {
+    delete next[id]
+  }
   writeState({ enabledBackends: next })
+}
+
+/** 读取用户自定义的 ACP 引擎列表。 */
+export function customBackends(): CustomAcpBackendSpec[] {
+  const raw = readState().customBackends
+  if (!Array.isArray(raw)) return []
+  const out: CustomAcpBackendSpec[] = []
+  const seen = new Set<string>()
+  for (const item of raw as unknown[]) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const id = typeof o.id === 'string' ? o.id.trim().toLowerCase() : ''
+    const label = typeof o.label === 'string' ? o.label.trim() : ''
+    const command = typeof o.command === 'string' ? o.command.trim() : ''
+    if (!id || !label || !command || seen.has(id) || !isValidCustomBackendId(id)) continue
+    seen.add(id)
+    const args = Array.isArray(o.args)
+      ? o.args.map((a) => (typeof a === 'string' ? a.trim() : '')).filter((a) => a.length > 0).slice(0, 24)
+      : []
+    out.push({
+      id,
+      label,
+      command,
+      args,
+      autoApprove: o.autoApprove === true,
+      templateId: typeof o.templateId === 'string' ? o.templateId : undefined,
+      createdAt: typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : Date.now(),
+    })
+  }
+  return out
+}
+
+/** 新增或覆盖一条自定义 ACP 引擎配置。 */
+export function upsertCustomBackendState(spec: CustomAcpBackendSpec): CustomAcpBackendSpec[] {
+  const list = customBackends().filter((x) => x.id !== spec.id)
+  list.push(spec)
+  writeState({ customBackends: list })
+  return list
+}
+
+/** 删除一条自定义 ACP 引擎配置。 */
+export function removeCustomBackendState(id: string): CustomAcpBackendSpec[] {
+  const cleanId = id.trim().toLowerCase()
+  const list = customBackends().filter((x) => x.id !== cleanId)
+  writeState({ customBackends: list })
+  return list
+}
+
+/** 各引擎配套桥接插件的手机远程工具审批开关（默认关闭，不阻断桌面端正常操作）。 */
+export function bridgeApprovalMap(): Record<string, boolean> {
+  const raw = readState().bridgeApproval
+  if (!raw || typeof raw !== 'object') return {}
+  const out: Record<string, boolean> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === true) out[k] = true
+  }
+  return out
+}
+
+export function setBridgeApproval(backendId: string, enabled: boolean): void {
+  const next = bridgeApprovalMap()
+  if (enabled) {
+    next[backendId] = true
+  } else {
+    delete next[backendId]
+  }
+  writeState({ bridgeApproval: next })
+}
+
+const MAX_EXTERNAL_SESSION_META = 600
+
+export function externalSessionMetaMap(): Record<string, ExternalSessionMeta> {
+  const raw = readState().externalSessionMeta
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, ExternalSessionMeta> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+    const o = v as Record<string, unknown>
+    out[k] = {
+      title: typeof o.title === 'string' && o.title.trim() !== '' ? o.title.trim() : undefined,
+      pinned: typeof o.pinned === 'boolean' ? o.pinned : undefined,
+      archived: typeof o.archived === 'boolean' ? o.archived : undefined,
+      deleted: typeof o.deleted === 'boolean' ? o.deleted : undefined,
+      updatedAt: typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : undefined,
+    }
+  }
+  return out
+}
+
+export function getExternalSessionMeta(backendId: string, rawId: string): ExternalSessionMeta {
+  const map = externalSessionMetaMap()
+  return map[`${backendId}:${rawId}`] ?? {}
+}
+
+export function patchExternalSessionMeta(
+  backendId: string,
+  rawId: string,
+  patch: Partial<ExternalSessionMeta>,
+): ExternalSessionMeta {
+  const key = `${backendId}:${rawId}`
+  const map = externalSessionMetaMap()
+  const prev = map[key] ?? {}
+  const next: ExternalSessionMeta = {
+    ...prev,
+    ...patch,
+    updatedAt: Date.now(),
+  }
+  if (next.title !== undefined && next.title.trim() === '') delete next.title
+  if (next.pinned === false) delete next.pinned
+  if (next.archived === false) delete next.archived
+  if (next.deleted === false) delete next.deleted
+
+  if (!next.title && !next.pinned && !next.archived && !next.deleted) {
+    delete map[key]
+  } else {
+    map[key] = next
+  }
+
+  const keys = Object.keys(map)
+  if (keys.length > MAX_EXTERNAL_SESSION_META) {
+    const removable = keys
+      .filter((k) => !map[k]?.pinned && !map[k]?.archived)
+      .sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0))
+    while (Object.keys(map).length > MAX_EXTERNAL_SESSION_META && removable.length > 0) {
+      const victim = removable.shift()
+      if (victim) delete map[victim]
+    }
+  }
+
+  writeState({ externalSessionMeta: map })
+  return next
+}
+
+export function clearExternalSessionMeta(backendId: string, rawId: string): void {
+  const key = `${backendId}:${rawId}`
+  const map = externalSessionMetaMap()
+  if (key in map) {
+    delete map[key]
+    writeState({ externalSessionMeta: map })
+  }
+}
+
+/** 本机 Bridge 独立密钥文件路径（权限 0600，仅 127.0.0.1 Hook 脚本可读，与手机配对令牌完全隔离）。 */
+export const bridgeSecretPath = (): string => join(dshHome(), 'bridge-secret.key')
+
+let cachedBridgeSecret = ''
+
+/** 读取或首次生成本机 Bridge 独立密钥（绝不写入日志或对外暴露）。 */
+export function resolveBridgeSecret(): string {
+  if (cachedBridgeSecret.length >= 24) return cachedBridgeSecret
+  const file = bridgeSecretPath()
+  try {
+    if (existsSync(file)) {
+      const existing = readFileSync(file, 'utf8').trim()
+      if (existing.length >= 24) {
+        cachedBridgeSecret = existing
+        return cachedBridgeSecret
+      }
+    }
+  } catch {
+    // regenerate below
+  }
+  const secret = randomBytes(32).toString('base64url')
+  atomicWriteSync(file, `${secret}\n`, 0o600)
+  cachedBridgeSecret = secret
+  return secret
 }
 
 /** 读取或首次铸造 Bearer 令牌（绝不向日志打印明文）。 */
@@ -355,19 +544,23 @@ export function setDeviceRevoked(
   return { ok: true, devices: list }
 }
 
-const MAX_PUSH_TARGETS = 16
+const MAX_PUSH_TARGETS = 8
+const PUSH_TARGET_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
-/** 读取已注册的手机推送目标列表（按更新时间倒序）。 */
+/** 读取已注册的手机推送目标列表（按更新时间倒序，自动按 deviceId / pushToken 去重并剔除超 30 天僵尸项）。 */
 export function pushTargets(): PushRegistration[] {
   const raw = readState().pushTargets
   if (!Array.isArray(raw)) return []
-  const out: PushRegistration[] = []
+  const now = Date.now()
+  const parsed: PushRegistration[] = []
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const r = item as Partial<PushRegistration>
     const pushToken = typeof r.pushToken === 'string' ? r.pushToken.trim() : ''
     if (pushToken.length < 16) continue
-    out.push({
+    const updatedAt = Number(r.updatedAt) || 0
+    if (updatedAt > 0 && now - updatedAt > PUSH_TARGET_TTL_MS) continue
+    parsed.push({
       deviceId: typeof r.deviceId === 'string' && r.deviceId.trim() !== '' ? r.deviceId.trim() : pushToken.slice(0, 16),
       pushToken,
       relayUrl: typeof r.relayUrl === 'string' && r.relayUrl.trim() !== '' ? r.relayUrl.trim() : 'https://feedback.juo.de5.net',
@@ -375,20 +568,35 @@ export function pushTargets(): PushRegistration[] {
       enabled: r.enabled !== false,
       bgOnly: r.bgOnly !== false,
       showTitle: r.showTitle !== false,
-      updatedAt: Number(r.updatedAt) || 0,
+      updatedAt,
     })
   }
-  out.sort((a, b) => b.updatedAt - a.updatedAt)
+  parsed.sort((a, b) => b.updatedAt - a.updatedAt)
+  const out: PushRegistration[] = []
+  const seenDev = new Set<string>()
+  const seenTok = new Set<string>()
+  for (const item of parsed) {
+    if (seenDev.has(item.deviceId) || seenTok.has(item.pushToken)) continue
+    seenDev.add(item.deviceId)
+    seenTok.add(item.pushToken)
+    out.push(item)
+  }
   return out
 }
 
-/** 写入或更新手机 Push Token 与推送偏好（按 deviceId 或 pushToken 去重，保留已有 relaySecret，上限 16 条）。 */
+/** 写入或更新手机 Push Token 与推送偏好（按 deviceId 与 pushToken 双重去重，清理超 30 天过期项，上限 8 条）。 */
 export function upsertPushTarget(reg: PushRegistration): PushRegistration[] {
+  const now = Date.now()
   const current = pushTargets()
   const matched = current.find((t) => t.deviceId === reg.deviceId || t.pushToken === reg.pushToken)
   const keptSecret = reg.relaySecret.trim() !== '' ? reg.relaySecret.trim() : (matched?.relaySecret ?? '')
-  const list = current.filter((t) => t.deviceId !== reg.deviceId && t.pushToken !== reg.pushToken)
-  list.unshift({ ...reg, relaySecret: keptSecret, updatedAt: Date.now() })
+  const list = current.filter(
+    (t) =>
+      t.deviceId !== reg.deviceId
+      && t.pushToken !== reg.pushToken
+      && !(t.updatedAt > 0 && now - t.updatedAt > PUSH_TARGET_TTL_MS),
+  )
+  list.unshift({ ...reg, relaySecret: keptSecret, updatedAt: now })
   const bounded = list.slice(0, MAX_PUSH_TARGETS)
   writeState({ pushTargets: bounded })
   return bounded
@@ -799,6 +1007,7 @@ export class PairingRuntime {
       publicUrl: prefs.publicUrl,
       answerMode: answerMode(),
       allowTerminal: allowTerminal(),
+      allowRemoteDesktop: allowRemoteDesktop(),
       previewPorts: previewPorts(),
       lan,
       alts,

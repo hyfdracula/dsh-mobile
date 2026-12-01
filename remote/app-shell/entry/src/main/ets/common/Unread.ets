@@ -1,5 +1,6 @@
 import preferences from '@ohos.data.preferences';
 import { AppCtx } from './AppCtx';
+import { Machines, Machine } from './Machines';
 import { Notifier } from './Notifier';
 
 const STORE: string = 'dsh_mobile_unread';
@@ -69,11 +70,57 @@ export class Unread {
     } catch (e) {
       console.info('DSH_UNREAD load failed: ' + JSON.stringify(e));
     }
+    Unread.pruneOrphanScopes(false);
     const curCnt: number = Unread.countForScope();
-    AppStorage.setOrCreate('unreadTotalCount', Unread.set.size);
+    AppStorage.setOrCreate('unreadTotalCount', curCnt);
     AppStorage.setOrCreate('unreadCount', curCnt);
     AppStorage.setOrCreate('unreadVer', Unread.ver);
-    void Notifier.syncBadge(Unread.set.size);
+    void Notifier.syncBadge(curCnt);
+  }
+
+  /** 剔除已移除/重新配对后残留的废弃主机作用域未读条目，杜绝桌面角标永不归零的幽灵红点。 */
+  private static pruneOrphanScopes(saveNow: boolean): boolean {
+    if (Unread.set === null || Unread.set.size === 0) {
+      return false;
+    }
+    let validScopes: Set<string> | null = null;
+    try {
+      const list: Machine[] = Machines.list();
+      if (list.length > 0) {
+        validScopes = new Set<string>();
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].id !== '') {
+            validScopes.add(list[i].id);
+          }
+        }
+      }
+    } catch (_e) {
+      return false;
+    }
+    if (validScopes === null) {
+      return false;
+    }
+    const dropList: string[] = [];
+    Unread.set.forEach((raw: string) => {
+      const es: string = Unread.scopeOfEntry(raw);
+      if (es !== '' && !validScopes!.has(es)) {
+        dropList.push(raw);
+      }
+    });
+    if (dropList.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < dropList.length; i++) {
+      Unread.set.delete(dropList[i]);
+    }
+    if (saveNow && Unread.store !== null) {
+      try {
+        Unread.store.putSync(KEY, JSON.stringify(Unread.allRaw()));
+        Unread.store.flushSync();
+      } catch (_e) {
+      }
+    }
+    return true;
   }
 
   private static countForScope(): number {
@@ -102,6 +149,7 @@ export class Unread {
   }
 
   private static persistAndSync(): void {
+    Unread.pruneOrphanScopes(false);
     const rawList: string[] = Unread.allRaw();
     if (Unread.store !== null) {
       try {
@@ -113,22 +161,31 @@ export class Unread {
     }
     Unread.ver++;
     const curCnt: number = Unread.countForScope();
-    const totalCnt: number = Unread.set === null ? 0 : Unread.set.size;
-    AppStorage.setOrCreate('unreadTotalCount', totalCnt);
+    AppStorage.setOrCreate('unreadTotalCount', curCnt);
     AppStorage.setOrCreate('unreadCount', curCnt);
     AppStorage.setOrCreate('unreadVer', Unread.ver);
-    void Notifier.syncBadge(totalCnt);
+    void Notifier.syncBadge(curCnt);
   }
 
   static refresh(): void {
     Unread.ensure();
+    Unread.pruneOrphanScopes(true);
     Unread.ver++;
     const curCnt: number = Unread.countForScope();
-    const totalCnt: number = Unread.set === null ? 0 : Unread.set.size;
-    AppStorage.setOrCreate('unreadTotalCount', totalCnt);
+    AppStorage.setOrCreate('unreadTotalCount', curCnt);
     AppStorage.setOrCreate('unreadCount', curCnt);
     AppStorage.setOrCreate('unreadVer', Unread.ver);
-    void Notifier.syncBadge(totalCnt);
+    void Notifier.syncBadge(curCnt);
+  }
+
+  /** 前后台切换时主动校准系统桌面角标与当前有效未读数一致（解决看完通知退回桌面红点仍在）。 */
+  static syncBadgeNow(): void {
+    Unread.ensure();
+    Unread.pruneOrphanScopes(true);
+    const curCnt: number = Unread.countForScope();
+    AppStorage.setOrCreate('unreadTotalCount', curCnt);
+    AppStorage.setOrCreate('unreadCount', curCnt);
+    void Notifier.reconcileBadge(curCnt);
   }
 
   static has(id: string): boolean {
@@ -145,6 +202,11 @@ export class Unread {
   static count(): number {
     Unread.ensure();
     return Unread.countForScope();
+  }
+
+  static totalCount(): number {
+    Unread.ensure();
+    return Unread.set === null ? 0 : Unread.set.size;
   }
 
   static ids(): string[] {
@@ -189,25 +251,26 @@ export class Unread {
   }
 
   /** 点开或已读指定会话：移除当前主机及遗留未读并撤回对应通知、同步角标。 */
-  static markRead(id: string, scopeKey?: string): void {
+  static markRead(id: string, scopeKey?: string, titleHint: string = ''): void {
     if (id === '') {
       return;
     }
     Unread.ensure();
-    void Notifier.cancelSession(id);
-    if (Unread.set === null) {
-      return;
-    }
-    const k: string = Unread.keyFor(id, scopeKey);
     let dirty: boolean = false;
-    if (Unread.set.has(k)) {
-      Unread.set.delete(k);
-      dirty = true;
+    if (Unread.set !== null) {
+      const k: string = Unread.keyFor(id, scopeKey);
+      if (Unread.set.has(k)) {
+        Unread.set.delete(k);
+        dirty = true;
+      }
+      if (k !== id && Unread.set.has(id)) {
+        Unread.set.delete(id);
+        dirty = true;
+      }
     }
-    if (k !== id && Unread.set.has(id)) {
-      Unread.set.delete(id);
-      dirty = true;
-    }
+    Unread.pruneOrphanScopes(false);
+    const remainingActive: number = Unread.countForScope();
+    void Notifier.cancelSession(id, titleHint, remainingActive);
     if (!dirty) {
       return;
     }

@@ -26,7 +26,7 @@ import {
 const SESSION_CAP = 32
 const SESSION_IDLE_MS = 30 * 60 * 1000
 const LAST_SEEN_THROTTLE_MS = 60 * 1000
-const MAX_RPC_BODY_BYTES = 24 * 1024 * 1024
+const MAX_RPC_BODY_BYTES = 36 << 20
 const ALLOWED_INNER_METHODS = new Set(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE'])
 
 export interface InternalDispatchRequest {

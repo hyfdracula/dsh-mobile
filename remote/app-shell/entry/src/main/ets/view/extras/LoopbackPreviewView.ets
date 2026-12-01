@@ -1,7 +1,7 @@
 import { webview } from '@kit.ArkWeb';
 import { Api } from '../../common/Api';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState } from '../../common/Widgets';
+import { EmptyState, PageLoadingState } from '../../common/Widgets';
 import { copyText } from '../../common/Clipboard';
 import { Haptics } from '../../common/Haptics';
 import { Toast } from '../../common/Toast';
@@ -154,19 +154,15 @@ export struct LoopbackPreviewView {
   build() {
     Column() {
       if (this.loading) {
-        Row({ space: 8 }) {
-          LoadingProgress().width(18).height(18).color(Tokens.accent)
-          Text('检测本机授权端口...')
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.dim2)
-        }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-        .padding({ top: this.topPad + 36 })
+        PageLoadingState({
+          label: '正在检测本机授权端口…',
+          fillHeight: true
+        })
       } else if (this.missing404) {
         Column() {
           EmptyState({
-            icon: $r('app.media.ic_pc'),
+            useSymbol: true,
+            symbol: $r('sys.symbol.display'),
             title: GATEWAY_404_TITLE,
             hint: GATEWAY_404_HINT
           })
@@ -175,7 +171,8 @@ export struct LoopbackPreviewView {
       } else if (this.ports.length === 0) {
         Column() {
           EmptyState({
-            icon: $r('app.media.ic_pc'),
+            useSymbol: true,
+            symbol: $r('sys.symbol.display'),
             title: '暂未放行本机预览端口',
             hint: '请在电脑端「手机连接 -> 本机开发服端口白名单」添加端口（如 3000 / 5173），保存后点下方按钮刷新即可实时预览',
             action: '刷新端口列表',

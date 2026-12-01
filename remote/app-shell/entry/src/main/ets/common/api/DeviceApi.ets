@@ -47,7 +47,8 @@ export class DeviceApi {
       e2eePub: e2eePub !== '' ? e2eePub : undefined,
       plan: r.plan,
       commands: r.commands,
-      webConsole: r.webConsole
+      webConsole: r.webConsole,
+      remoteDesktop: r.remoteDesktop
     };
   }
 

@@ -12,13 +12,16 @@ import { PopupItem, PopupSection, UnifiedPopupCard } from '../../common/UnifiedP
 @Component
 export struct ChatMenuPopup {
   @Prop pinned: boolean = false;
+  @Prop fullCached: boolean = false;
   @Prop backendId: string = 'dsh';
   @Prop caps: BackendCapabilities = defaultBackendCapabilities('dsh');
   onOpenExtras: (mode: string) => void = () => {};
   onStartRename: () => void = () => {};
   onTogglePin: () => void = () => {};
   onForkSession: () => void = () => {};
+  onOpenMap: () => void = () => {};
   onOpenSearch: () => void = () => {};
+  onDownloadAll: () => void = () => {};
   onExportMd: () => void = () => {};
   onOpenPresets: () => void = () => {};
   onOpenWebConsole: () => void = () => {};
@@ -30,6 +33,9 @@ export struct ChatMenuPopup {
   private buildSections(): PopupSection[] {
     const isDsh: boolean = this.backendId === '' || this.backendId === 'dsh';
     const sessionItems: PopupItem[] = [];
+    sessionItems.push({ id: 'map', label: '消息地图' });
+    sessionItems.push({ id: 'search', label: '搜索消息' });
+    sessionItems.push({ id: 'cache_all', label: this.fullCached ? '更新全部离线缓存' : '下载全部历史缓存' });
     if (isDsh) {
       sessionItems.push({ id: 'rename', label: '重命名会话' });
     }
@@ -39,7 +45,6 @@ export struct ChatMenuPopup {
     if (this.caps.fork) {
       sessionItems.push({ id: 'fork', label: '分支新会话' });
     }
-    sessionItems.push({ id: 'search', label: '搜索消息' });
     sessionItems.push({ id: 'export', label: '导出 Markdown' });
     sessionItems.push({ id: 'refresh', label: '刷新消息' });
     if (isDsh || this.caps.archivePin) {
@@ -59,10 +64,19 @@ export struct ChatMenuPopup {
         { id: 'files', label: '工作区文件' },
         { id: 'git', label: 'Git 变更与对比' },
         { id: 'terminal', label: '远程终端' },
+        { id: 'rd', label: '远程桌面' },
         { id: 'preview', label: '本机端口预览' },
         { id: 'team', label: '智能体团队' }
       ];
       sections.push({ title: '远控工作台', items: workbenchItems });
+    } else {
+      const extWorkbench: PopupItem[] = [
+        { id: 'rd', label: '远程桌面' },
+        { id: 'files', label: '工作区文件' },
+        { id: 'git', label: 'Git 变更与对比' },
+        { id: 'terminal', label: '远程终端' }
+      ];
+      sections.push({ title: '远控工作台', items: extWorkbench });
     }
     sections.push({ title: '预设与控制台', items: consoleItems });
     sections.push({ title: '会话管理', items: sessionItems });
@@ -71,12 +85,16 @@ export struct ChatMenuPopup {
 
   private handleSelect(id: string): void {
     this.onDismiss();
-    if (id === 'files' || id === 'git' || id === 'terminal' || id === 'preview' ||
+    if (id === 'files' || id === 'git' || id === 'terminal' || id === 'rd' || id === 'preview' ||
       id === 'team' || id === 'plugins' || id === 'schedules') {
       this.onOpenExtras(id);
       return;
     }
-    if (id === 'rename') {
+    if (id === 'map') {
+      this.onOpenMap();
+    } else if (id === 'cache_all') {
+      this.onDownloadAll();
+    } else if (id === 'rename') {
       this.onStartRename();
     } else if (id === 'pin') {
       this.onTogglePin();

@@ -38,6 +38,7 @@ export struct SessionTile {
   onRename: () => void = () => {};
   onPin: () => void = () => {};
   onArchive: () => void = () => {};
+  onDelete: () => void = () => {};
   onCopyId: () => void = () => {};
   onFork: () => void = () => {};
 
@@ -45,8 +46,16 @@ export struct SessionTile {
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('marksVer') marksVer: number = 0;
   @StorageLink('unreadVer') unreadVer: number = 0;
+  @StorageLink('clockMinTick') clockMinTick: number = 0;
   @State private menuOn: boolean = false;
   private menuAt: number = 0;
+
+  private updatedAgoText(): string {
+    if (this.clockMinTick < 0) {
+      return '';
+    }
+    return ago(this.row.updatedAt);
+  }
 
   private isUnread(): boolean {
     if (this.unreadVer < 0) {
@@ -148,7 +157,7 @@ export struct SessionTile {
   private buildMenuSections(): PopupSection[] {
     const isExt: boolean = this.backendTag() !== '';
     const mainItems: PopupItem[] = [];
-    if (!isExt) {
+    if (!isExt || this.caps.renameSession === true) {
       mainItems.push({ id: 'rename', label: '重命名' });
     }
     if (this.caps.archivePin) {
@@ -162,10 +171,17 @@ export struct SessionTile {
     const sections: PopupSection[] = [
       { title: isExt ? this.backendTag() : '', items: mainItems }
     ];
+    const tailItems: PopupItem[] = [];
     if (this.caps.archivePin) {
+      tailItems.push({ id: 'archive', label: this.archivedView ? '恢复' : '归档', danger: !this.archivedView });
+    }
+    if (this.caps.deleteSession === true) {
+      tailItems.push({ id: 'delete', label: '删除会话', danger: true });
+    }
+    if (tailItems.length > 0) {
       sections.push({
         title: '',
-        items: [{ id: 'archive', label: this.archivedView ? '恢复' : '归档', danger: !this.archivedView }]
+        items: tailItems
       });
     }
     return sections;
@@ -189,6 +205,8 @@ export struct SessionTile {
           this.onCopyId();
         } else if (id === 'archive') {
           this.onArchive();
+        } else if (id === 'delete') {
+          this.onDelete();
         }
       }
     })
@@ -221,7 +239,7 @@ export struct SessionTile {
               .width(8)
               .height(8)
               .borderRadius(Tokens.rPill)
-              .backgroundColor(Tokens.accent)
+              .backgroundColor(Tokens.err)
               .margin({ right: 7 })
           }
           Text(this.row.title === '' ? '(untitled)' : this.row.title)
@@ -248,7 +266,7 @@ export struct SessionTile {
         .alignItems(VerticalAlign.Center)
 
         Row() {
-          Text(ago(this.row.updatedAt))
+          Text(this.updatedAgoText())
             .fontSize(Tokens.fsFoot)
             .fontColor(Tokens.dim2)
           if (this.row.cwd.trim() !== '') {

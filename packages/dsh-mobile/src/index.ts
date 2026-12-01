@@ -14,6 +14,8 @@ import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createAskBridge } from './ask-bridge.ts'
 import { BackendRegistry } from './backends/registry.ts'
+import { BridgeBus } from './bridge/bridge-bus.ts'
+import { CompanionPluginManager } from './bridge/plugin-manager.ts'
 import {
   generateX25519Keypair,
   NoiseCipherState,
@@ -39,13 +41,18 @@ import { createE2eeRoutes, type InternalDispatchRequest, type InternalDispatchRe
 import { createBackendRoutes } from './routes/backends.ts'
 import { createGitRoutes } from './routes/git.ts'
 import { createHostExtrasRoutes } from './routes/host-extras.ts'
+import { createRemoteDesktopRoutes } from './routes/remote-desktop.ts'
 import { createSessionRoutes } from './routes/sessions.ts'
 import { createTerminalRoutes } from './routes/terminal.ts'
 import { createWebConsoleRoutes } from './routes/web-console.ts'
 import { createWorkspaceFsRoutes } from './routes/workspace-fs.ts'
 import {
+  allowRemoteDesktop,
   allowTerminal,
   answerMode,
+  bridgeApprovalMap,
+  bridgeSecretPath,
+  customBackends,
   DEFAULT_PORT,
   dshHome,
   enabledBackends,
@@ -53,16 +60,21 @@ import {
   PairingRuntime,
   pairPayload,
   pairPrefs,
+  PHONE_ONLINE_MS,
   PRESENCE_TTL_MS,
   previewPorts,
   pushTargets,
   record,
+  removeCustomBackendState,
   removePushTarget,
+  resolveBridgeSecret,
   resolveE2eeKeypair,
   resolveHostId,
   resolveToken,
   setBackendEnabled,
+  setBridgeApproval,
   statePath,
+  upsertCustomBackendState,
   upsertPushTarget,
   VERSION,
   writeState,
@@ -159,11 +171,39 @@ export function apply(ctx: any, rawConfig?: Config): void {
   const deepContext = createDeepContextReader(service, logFile)
   const flags = createWorkspaceFlags(service)
 
+  const bridgeBus = new BridgeBus({
+    getBridgeSecret: () => resolveBridgeSecret(),
+    isRemoteApprovalEnabled: (bid) => bridgeApprovalMap()[bid] === true,
+    canRouteApprovalToPhone: () => {
+      if (answerMode() === 'desktop') return false
+      const recentlySeen = pairing.phoneSeenAt > 0 && Date.now() - pairing.phoneSeenAt < PHONE_ONLINE_MS
+      const hasPush = pushTargets().some((t) => t.enabled)
+      return recentlySeen || hasPush
+    },
+    logFile,
+  })
+
+  const pluginManager = new CompanionPluginManager({
+    getGatewayVersion: () => VERSION,
+    getGatewayPort: () => port,
+    getBridgeSecretFile: () => bridgeSecretPath(),
+    ensureBridgeSecret: () => resolveBridgeSecret(),
+    isRemoteApprovalEnabled: (bid) => bridgeApprovalMap()[bid] === true,
+    setRemoteApprovalEnabled: (bid, enabled) => setBridgeApproval(bid, enabled),
+    isLiveConnected: (bid) => bridgeBus.hasLiveBridge(bid),
+  })
+  pluginManager.syncInstalledConfigs()
+
   const backendRegistry = new BackendRegistry({
     getEnabledMap: enabledBackends,
     setEnabled: (id, on) => setBackendEnabled(id, on),
+    getCustomSpecs: customBackends,
+    saveCustomSpec: upsertCustomBackendState,
+    deleteCustomSpec: removeCustomBackendState,
+    getCompanionPlugin: (id) => pluginManager.getPluginInfo(id),
     dshVersion: VERSION,
   })
+  backendRegistry.attachBridgeBus(bridgeBus)
   const fsRoutes = createWorkspaceFsRoutes({
     controller,
     service,
@@ -179,6 +219,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
   })
   const gitRoutes = createGitRoutes(fsRoutes)
   const terminalRoutes = createTerminalRoutes(fsRoutes, logFile)
+  const remoteDesktopRoutes = createRemoteDesktopRoutes(logFile)
   notifyMonitor = new NotifyMonitor({
     controller,
     askBridge,
@@ -190,6 +231,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
   notifyMonitor.start()
   const backendRoutes = createBackendRoutes({
     registry: backendRegistry,
+    pluginManager,
     sigOf,
     sigTtlSec: SIG_TTL_SEC,
     logFile,
@@ -376,6 +418,10 @@ export function apply(ctx: any, rawConfig?: Config): void {
 
     if (path === '/health') {
       send(res, 200, { ok: true, name: 'dsh-mobile', version: VERSION, pid: process.pid, host: hostname(), hostId })
+      return
+    }
+
+    if (await bridgeBus.tryHandle(req, res, path, method)) {
       return
     }
 
@@ -639,6 +685,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
           stream: true,
           git: true,
           terminal: allowTerminal(),
+          remoteDesktop: allowRemoteDesktop(),
           plan: true,
           commands: true,
           webConsole: webConsoleRoutes.isReady(),
@@ -855,6 +902,16 @@ export function apply(ctx: any, rawConfig?: Config): void {
           }
           patch.allowTerminal = body.allowTerminal
         }
+        if (body.allowRemoteDesktop !== undefined) {
+          if (typeof body.allowRemoteDesktop !== 'boolean') {
+            send(res, 400, { error: 'allowRemoteDesktop 必须是布尔值' })
+            return
+          }
+          patch.allowRemoteDesktop = body.allowRemoteDesktop
+          if (!body.allowRemoteDesktop) {
+            remoteDesktopRoutes.stopWorker()
+          }
+        }
         if (body.previewPorts !== undefined) {
           const checkedPorts = parsePreviewPorts(body.previewPorts)
           if (!checkedPorts.ok) {
@@ -923,6 +980,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
       if (await fsRoutes.tryHandle(req, res, url, path, method)) return
       if (await gitRoutes.tryHandle(req, res, url, path, method)) return
       if (await terminalRoutes.tryHandle(req, res, url, path, method)) return
+      if (await remoteDesktopRoutes.tryHandle(req, res, url, path, method)) return
       if (await hostExtras.tryHandle(req, res, url, path, method)) return
       if (await sessionRoutes.tryHandle(req, res, url, path, method)) return
 
@@ -982,8 +1040,12 @@ export function apply(ctx: any, rawConfig?: Config): void {
         },
         answerMode: next.answerMode,
         allowTerminal: next.allowTerminal,
+        allowRemoteDesktop: next.allowRemoteDesktop,
         previewPorts: next.previewPorts,
       })
+      if (!next.allowRemoteDesktop) {
+        remoteDesktopRoutes.stopWorker()
+      }
       if (next.answerMode === 'desktop') {
         askBridge.delegateAll('panel-answer-mode-desktop')
       }
@@ -991,6 +1053,8 @@ export function apply(ctx: any, rawConfig?: Config): void {
     revokeDevice: (deviceId, revoked) => e2eeRoutes.revokeDevice(deviceId, revoked),
     pairPayload: (base, code, alts) => pairPayload(base, code, alts),
     record: (line) => record(logFile, line),
+    backendRegistry,
+    pluginManager,
   })
 
   try {
@@ -1027,6 +1091,11 @@ export function apply(ctx: any, rawConfig?: Config): void {
       }
     })
   })
+  // 放宽 HTTP keepAliveTimeout（高于 Caddy / Nginx 等反代空闲池回收阈值）并取消总请求超时，
+  // 根治反代复用 Node 默认 5s 半关连接触发随机 HTTP 502 EOF 以及大图上传被误掐断的问题。
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 70_000
+  server.requestTimeout = 0
 
   server.on('upgrade', (req, socket, head) => {
     const prefs = pairPrefs()
@@ -1055,10 +1124,12 @@ export function apply(ctx: any, rawConfig?: Config): void {
       void record(logFile, 'disposing; releasing live asks, streams, terminals, e2ee, web-console and listener')
       askBridge.delegateAll('plugin-dispose')
       notifyMonitor?.dispose()
+      bridgeBus.dispose()
       backendRoutes.disposeStreams()
       backendRegistry.dispose()
       sessionRoutes.disposeStreams()
       terminalRoutes.disposeTerminals()
+      remoteDesktopRoutes.dispose()
       webConsoleRoutes.dispose()
       e2eeRoutes.dispose()
       server.close()

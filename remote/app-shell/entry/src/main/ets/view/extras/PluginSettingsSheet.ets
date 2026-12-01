@@ -1,6 +1,6 @@
 import { Api, PluginSettingField, PluginSettingsResp } from '../../common/Api';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState, RowSwitch } from '../../common/Widgets';
+import { EmptyState, PageLoadingState, RowSwitch } from '../../common/Widgets';
 import { Haptics } from '../../common/Haptics';
 import { Toast } from '../../common/Toast';
 import { GATEWAY_404_HINT, GATEWAY_404_TITLE, isGateway404, shortPluginName } from './ExtrasCommon';
@@ -156,24 +156,21 @@ export struct PluginSettingsSheet {
       Scroll() {
         Column({ space: 10 }) {
           if (this.loading) {
-            Row({ space: 8 }) {
-              LoadingProgress().width(18).height(18).color(Tokens.accent)
-              Text('读取插件配置...')
-                .fontSize(Tokens.fsBody)
-                .fontColor(Tokens.dim2)
-            }
-            .width('100%')
-            .justifyContent(FlexAlign.Center)
-            .padding({ top: 36, bottom: 36 })
+            PageLoadingState({
+              label: '正在读取插件配置…',
+              fillHeight: false
+            })
           } else if (this.missing404) {
             EmptyState({
-              icon: $r('app.media.ic_gear'),
+              useSymbol: true,
+              symbol: $r('sys.symbol.puzzle_fill'),
               title: GATEWAY_404_TITLE,
               hint: GATEWAY_404_HINT
             })
           } else if (this.err !== '' && this.fields.length === 0) {
             EmptyState({
-              icon: $r('app.media.ic_gear'),
+              useSymbol: true,
+              symbol: $r('sys.symbol.puzzle_fill'),
               title: '无法读取配置',
               hint: this.err,
               action: '重试',
@@ -183,7 +180,8 @@ export struct PluginSettingsSheet {
             })
           } else if (this.fields.length === 0) {
             EmptyState({
-              icon: $r('app.media.ic_gear'),
+              useSymbol: true,
+              symbol: $r('sys.symbol.puzzle_fill'),
               title: '没有可编辑的标量配置',
               hint: '该插件暂未声明布尔、数值或字符串类型的配置项'
             })

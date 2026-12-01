@@ -1,6 +1,6 @@
 import { Api, TeamMemberRow, TeamResp, TeamTaskRow } from '../../common/Api';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState, RowSwitch } from '../../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState, RowSwitch } from '../../common/Widgets';
 import { Toast } from '../../common/Toast';
 import { GATEWAY_404_HINT, GATEWAY_404_TITLE, isGateway404 } from './ExtrasCommon';
 
@@ -135,37 +135,42 @@ export struct TeamView {
   }
 
   build() {
-    Scroll() {
-      Column() {
-        if (this.busy) {
-          Row({ space: 8 }) {
-            LoadingProgress().width(18).height(18).color(Tokens.accent)
-            Text('同步团队状态...')
-              .fontSize(Tokens.fsFoot)
-              .fontColor(Tokens.dim2)
-          }
-          .width('100%')
-          .padding({ top: 8, bottom: 12 })
-        }
-
-        if (this.err !== '') {
-          Text(this.err)
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.err)
+    if (this.busy && this.members.length === 0 && this.tasks.length === 0) {
+      PageLoadingState({
+        label: '正在同步团队状态…',
+        fillHeight: true
+      })
+    } else {
+      Scroll() {
+        Column() {
+          if (this.busy) {
+            Row() {
+              InlineLoadingPill({ label: '正在刷新团队状态…' })
+            }
             .width('100%')
-            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-            .backgroundColor(Tokens.surface)
-            .borderRadius(Tokens.rMd)
+            .justifyContent(FlexAlign.Center)
             .margin({ bottom: 10 })
-        }
+          }
 
-        if (this.missing404) {
-          EmptyState({
-            icon: $r('app.media.ic_group'),
-            title: GATEWAY_404_TITLE,
-            hint: GATEWAY_404_HINT
-          })
-        } else {
+          if (this.err !== '') {
+            Text(this.err)
+              .fontSize(Tokens.fsFoot)
+              .fontColor(Tokens.err)
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .backgroundColor(Tokens.surface)
+              .borderRadius(Tokens.rMd)
+              .margin({ bottom: 10 })
+          }
+
+          if (this.missing404) {
+            EmptyState({
+              useSymbol: true,
+              symbol: $r('sys.symbol.person_2_fill'),
+              title: GATEWAY_404_TITLE,
+              hint: GATEWAY_404_HINT
+            })
+          } else {
           Column() {
             RowSwitch({
               title: '智能体团队协作',
@@ -290,17 +295,18 @@ export struct TeamView {
                 .border({ width: 1, color: Tokens.lineSoft })
               }, (t: TeamTaskRow) => t.id + '|' + String(t.revision) + '|' + t.status)
             }
+            }
           }
         }
+        .width('100%')
+        .constraintSize({ maxWidth: 820 })
+        .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 820 })
-      .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
-      .alignItems(HorizontalAlign.Start)
+      .height('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
     }
-    .width('100%')
-    .height('100%')
-    .align(Alignment.Top)
-    .scrollBar(BarState.Off)
   }
 }

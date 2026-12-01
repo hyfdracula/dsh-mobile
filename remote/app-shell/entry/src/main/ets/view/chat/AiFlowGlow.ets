@@ -1,591 +1,583 @@
-import {
-  DualEdgeFlowLightWithMaskParam,
-  HdsSceneController,
-  HdsSceneType,
-  HdsVisualComponent,
-  hdsEffect
-} from '@kit.UIDesignKit';
-import { Motion } from '../../common/Motion';
-
-export const AI_FLOW_VARIANT_COUNT: number = 5;
+import { displaySync } from '@kit.ArkGraphics2D';
 
 /**
- * 为每次 AI 待回复流式轮次切换不同风格的水波/流光变体（0..4），保证相邻两次绝不重复。
+ * 底部输入框专属 AI 思考流光特效引擎（5 套多色配色方案 × 5 种液态流体动效 = 25 种组合）：
+ * - 基于 HarmonyOS 原生 Canvas + ArkGraphics2D displaySync 30fps 帧同步驱动，彻底根治
+ *   .overlay() + animateTo(iterations: -1) 在父组件刷态时被中途打断锁死静止的问题；
+ * - 显式绑定 expectedFrameRateRange = { min: 0, max: 60, expected: 30 }，兼顾丝滑流动与 LTPO 功耗安全；
+ * - 切后台自动停帧、回前台自动续播，组件销毁完整释放 displaySync 与定时回退；
+ * - 5 套深浅双标定多色方案（极光海韵 / 暮光星云 / 琥珀日落 / 翡翠流萤 / 樱落棱镜）× 5 种流体动效
+ *   （双边游弋极光 / 同心水波涟漪 / 斜向焦散扫光 / 液态极光波浪 / 双轨环绕追光）+ 旋转棱彩流光描边。
  */
+
+export const AI_FLOW_PALETTE_COUNT: number = 5;
+export const AI_FLOW_MOTION_COUNT: number = 5;
+export const AI_FLOW_VARIANT_COUNT: number = AI_FLOW_PALETTE_COUNT * AI_FLOW_MOTION_COUNT;
+
+const GLOW_FRAME_RATE: ExpectedFrameRateRange = { min: 0, max: 60, expected: 30 };
+
+interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface GlowPalette {
+  c1: Rgb;
+  c2: Rgb;
+  c3: Rgb;
+}
+
+interface Point2D {
+  x: number;
+  y: number;
+}
+
+const DARK_PALETTES: GlowPalette[] = [
+  // 0: 冰川晴空（清透浅蓝 · 冰川青 · 柔雾靛）
+  { c1: { r: 108, g: 186, b: 255 }, c2: { r: 86, g: 228, b: 242 }, c3: { r: 158, g: 182, b: 255 } },
+  // 1: 薄荷青柠（嫩薄荷 · 清泉青 · 晴空蓝）
+  { c1: { r: 94, g: 234, b: 194 }, c2: { r: 102, g: 226, b: 236 }, c3: { r: 126, g: 206, b: 255 } },
+  // 2: 晨曦蜜桃（柔和杏桃 · 暖蜜糖 · 淡粉橘）
+  { c1: { r: 255, g: 186, b: 142 }, c2: { r: 255, g: 214, b: 146 }, c3: { r: 255, g: 164, b: 186 } },
+  // 3: 晴岚薰衣草（淡紫藤 · 云雾蓝 · 浅丁香）
+  { c1: { r: 184, g: 168, b: 255 }, c2: { r: 138, g: 208, b: 255 }, c3: { r: 224, g: 180, b: 255 } },
+  // 4: 淡樱微风（樱瓣粉 · 冰熏紫 · 晴水蓝）
+  { c1: { r: 255, g: 170, b: 202 }, c2: { r: 196, g: 178, b: 255 }, c3: { r: 124, g: 214, b: 255 } }
+];
+
+const LIGHT_PALETTES: GlowPalette[] = [
+  // 0: 冰川晴空
+  { c1: { r: 82, g: 168, b: 255 }, c2: { r: 56, g: 210, b: 226 }, c3: { r: 134, g: 162, b: 255 } },
+  // 1: 薄荷青柠
+  { c1: { r: 64, g: 214, b: 172 }, c2: { r: 72, g: 208, b: 218 }, c3: { r: 100, g: 192, b: 255 } },
+  // 2: 晨曦蜜桃
+  { c1: { r: 255, g: 168, b: 120 }, c2: { r: 255, g: 200, b: 122 }, c3: { r: 255, g: 148, b: 172 } },
+  // 3: 晴岚薰衣草
+  { c1: { r: 158, g: 144, b: 252 }, c2: { r: 112, g: 190, b: 255 }, c3: { r: 208, g: 158, b: 252 } },
+  // 4: 淡樱微风
+  { c1: { r: 252, g: 150, b: 188 }, c2: { r: 178, g: 158, b: 252 }, c3: { r: 98, g: 200, b: 252 } }
+];
+
+function rgba(c: Rgb, a: number): string {
+  const clamped: number = a < 0 ? 0 : (a > 1 ? 1 : a);
+  return 'rgba(' + String(c.r) + ',' + String(c.g) + ',' + String(c.b) + ',' + clamped.toFixed(3) + ')';
+}
+
+function paletteOf(idx: number, dark: boolean): GlowPalette {
+  const safe: number = ((idx % AI_FLOW_PALETTE_COUNT) + AI_FLOW_PALETTE_COUNT) % AI_FLOW_PALETTE_COUNT;
+  return dark ? DARK_PALETTES[safe] : LIGHT_PALETTES[safe];
+}
+
+function traceRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  const rr: number = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.arcTo(x + w, y, x + w, y + rr, rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+  ctx.lineTo(x + rr, y + h);
+  ctx.arcTo(x, y + h, x, y + h - rr, rr);
+  ctx.lineTo(x, y + rr);
+  ctx.arcTo(x, y, x + rr, y, rr);
+  ctx.closePath();
+}
+
+/** 沿圆角矩形内周界按归一化弧长 u ∈ [0, 1) 采样坐标，供双轨环绕追光使用。 */
+function sampleRoundedPerimeter(uRaw: number, w: number, h: number, r: number, inset: number): Point2D {
+  const x0: number = inset;
+  const y0: number = inset;
+  const bw: number = Math.max(4, w - inset * 2);
+  const bh: number = Math.max(4, h - inset * 2);
+  const rr: number = Math.max(2, Math.min(r - inset * 0.5, bw * 0.5, bh * 0.5));
+  const topLen: number = Math.max(0, bw - rr * 2);
+  const sideLen: number = Math.max(0, bh - rr * 2);
+  const arcLen: number = Math.PI * 0.5 * rr;
+  const total: number = (topLen + sideLen) * 2 + arcLen * 4;
+  let u: number = uRaw % 1;
+  if (u < 0) u += 1;
+  let d: number = u * total;
+
+  // 上边
+  if (d <= topLen) {
+    return { x: x0 + rr + d, y: y0 };
+  }
+  d -= topLen;
+  // 右上圆弧
+  if (d <= arcLen) {
+    const a: number = -Math.PI * 0.5 + (d / arcLen) * (Math.PI * 0.5);
+    return { x: x0 + bw - rr + Math.cos(a) * rr, y: y0 + rr + Math.sin(a) * rr };
+  }
+  d -= arcLen;
+  // 右边
+  if (d <= sideLen) {
+    return { x: x0 + bw, y: y0 + rr + d };
+  }
+  d -= sideLen;
+  // 右下圆弧
+  if (d <= arcLen) {
+    const a: number = (d / arcLen) * (Math.PI * 0.5);
+    return { x: x0 + bw - rr + Math.cos(a) * rr, y: y0 + bh - rr + Math.sin(a) * rr };
+  }
+  d -= arcLen;
+  // 下边
+  if (d <= topLen) {
+    return { x: x0 + bw - rr - d, y: y0 + bh };
+  }
+  d -= topLen;
+  // 左下圆弧
+  if (d <= arcLen) {
+    const a: number = Math.PI * 0.5 + (d / arcLen) * (Math.PI * 0.5);
+    return { x: x0 + rr + Math.cos(a) * rr, y: y0 + bh - rr + Math.sin(a) * rr };
+  }
+  d -= arcLen;
+  // 左边
+  if (d <= sideLen) {
+    return { x: x0, y: y0 + bh - rr - d };
+  }
+  d -= sideLen;
+  // 左上圆弧
+  const a: number = Math.PI + (d / arcLen) * (Math.PI * 0.5);
+  return { x: x0 + rr + Math.cos(a) * rr, y: y0 + rr + Math.sin(a) * rr };
+}
+
+function drawSoftOrb(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rad: number,
+  cInner: Rgb,
+  cOuter: Rgb,
+  aInner: number,
+  aMid: number
+): void {
+  const safeR: number = rad > 4 ? rad : 4;
+  const g: CanvasGradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, safeR);
+  g.addColorStop(0.0, rgba(cInner, aInner));
+  g.addColorStop(0.5, rgba(cOuter, aMid));
+  g.addColorStop(1.0, rgba(cOuter, 0));
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(cx, cy, safeR, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+/** 在 0..24 的 25 种组合中为下一轮 AI 思考挑选不同配色且不同动效的新特效。 */
 export function pickNextAiFlowVariant(prev: number): number {
+  const seed: number = Date.now();
   if (prev < 0 || prev >= AI_FLOW_VARIANT_COUNT) {
-    return 0;
+    return seed % AI_FLOW_VARIANT_COUNT;
   }
-  const cur: number = prev % AI_FLOW_VARIANT_COUNT;
-  const step: number = 1 + (Date.now() % (AI_FLOW_VARIANT_COUNT - 1));
-  return (cur + step) % AI_FLOW_VARIANT_COUNT;
+  const prevP: number = Math.floor(prev / AI_FLOW_MOTION_COUNT) % AI_FLOW_PALETTE_COUNT;
+  const prevM: number = prev % AI_FLOW_MOTION_COUNT;
+  const stepP: number = 1 + (seed % (AI_FLOW_PALETTE_COUNT - 1));
+  const stepM: number = 1 + (Math.floor(seed / 7) % (AI_FLOW_MOTION_COUNT - 1));
+  const nextP: number = (prevP + stepP) % AI_FLOW_PALETTE_COUNT;
+  const nextM: number = (prevM + stepM) % AI_FLOW_MOTION_COUNT;
+  return nextP * AI_FLOW_MOTION_COUNT + nextM;
 }
 
-@Component
-struct RippleRing {
-  @Prop startDelayMs: number = 0;
-  @Prop cx: string = '50%';
-  @Prop cy: string = '50%';
-  @Prop themeDark: boolean = true;
-
-  @State private armed: boolean = false;
-  @State private ringScale: number = 0.14;
-  @State private ringOp: number = 0.58;
-  private startTimer: number = -1;
-  private animTimer: number = -1;
-
-  aboutToAppear(): void {
-    if (this.startDelayMs <= 0) {
-      this.armed = true;
-    } else {
-      this.startTimer = setTimeout(() => {
-        this.startTimer = -1;
-        this.armed = true;
-      }, this.startDelayMs);
-    }
-  }
-
-  aboutToDisappear(): void {
-    if (this.startTimer >= 0) {
-      clearTimeout(this.startTimer);
-      this.startTimer = -1;
-    }
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-      this.animTimer = -1;
-    }
-  }
-
-  private beginExpand(): void {
-    this.ringScale = 0.14;
-    this.ringOp = 0.58;
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-    }
-    this.animTimer = setTimeout(() => {
-      this.animTimer = -1;
-      try {
-        this.getUIContext().animateTo({
-          duration: 2700,
-          iterations: -1,
-          curve: Curve.EaseOut,
-          playMode: PlayMode.Normal
-        }, () => {
-          this.ringScale = 2.35;
-          this.ringOp = 0;
-        });
-      } catch (_e) {}
-    }, 16);
-  }
-
-  build() {
-    if (this.armed) {
-      Row()
-        .width(190)
-        .height(190)
-        .borderRadius(95)
-        .position({ x: this.cx, y: this.cy })
-        .translate({ x: -95, y: -95 })
-        .scale({ x: this.ringScale, y: this.ringScale })
-        .opacity(this.ringOp)
-        .radialGradient({
-          center: ['50%', '50%'],
-          radius: 95,
-          colors: this.themeDark
-            ? [
-                ['#005B8CFF', 0.0],
-                ['#005B8CFF', 0.54],
-                ['#265B8CFF', 0.72],
-                ['#5445D9F8', 0.84],
-                ['#0045D9F8', 1.0]
-              ]
-            : [
-                ['#003B6EF6', 0.0],
-                ['#003B6EF6', 0.54],
-                ['#1F2F6BFF', 0.72],
-                ['#4238B6FF', 0.84],
-                ['#0038B6FF', 1.0]
-              ]
-        })
-        .hitTestBehavior(HitTestMode.None)
-        .onAppear(() => {
-          this.beginExpand();
-        })
-    }
-  }
-}
-
-@Component
-struct ConcentricRippleOverlay {
-  @Prop radius: number = 18;
-  @Prop themeDark: boolean = true;
-
-  build() {
-    Stack() {
-      Row()
-        .width('100%')
-        .height('100%')
-        .radialGradient({
-          center: ['48%', '52%'],
-          radius: 170,
-          colors: this.themeDark
-            ? [['#243B6EF6', 0.0], ['#1245D9F8', 0.45], ['#003B6EF6', 1.0]]
-            : [['#1A2F6BFF', 0.0], ['#0F38B6FF', 0.45], ['#002F6BFF', 1.0]]
-        })
-        .hitTestBehavior(HitTestMode.None)
-
-      RippleRing({ startDelayMs: 0, cx: '34%', cy: '56%', themeDark: this.themeDark })
-      RippleRing({ startDelayMs: 900, cx: '64%', cy: '44%', themeDark: this.themeDark })
-      RippleRing({ startDelayMs: 1800, cx: '50%', cy: '52%', themeDark: this.themeDark })
-    }
-    .width('100%')
-    .height('100%')
-    .borderRadius(this.radius)
-    .clip(true)
-    .hitTestBehavior(HitTestMode.None)
-  }
-}
-
-@Component
-struct OrbitBreathingWash {
-  @Prop radius: number = 18;
-  @Prop themeDark: boolean = true;
-  @State private washOp: number = 0.16;
-  private animTimer: number = -1;
-
-  aboutToDisappear(): void {
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-      this.animTimer = -1;
-    }
-  }
-
-  private startBreath(): void {
-    this.washOp = 0.16;
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-    }
-    this.animTimer = setTimeout(() => {
-      this.animTimer = -1;
-      try {
-        this.getUIContext().animateTo({
-          duration: 2100,
-          iterations: -1,
-          curve: Curve.EaseInOut,
-          playMode: PlayMode.Alternate
-        }, () => {
-          this.washOp = 0.42;
-        });
-      } catch (_e) {}
-    }, 16);
-  }
-
-  build() {
-    Row()
-      .width('100%')
-      .height('100%')
-      .borderRadius(this.radius)
-      .opacity(this.washOp)
-      .radialGradient({
-        center: ['72%', '35%'],
-        radius: 190,
-        colors: this.themeDark
-          ? [['#4D5B8CFF', 0.0], ['#2645D9F8', 0.52], ['#003B6EF6', 1.0]]
-          : [['#382F6BFF', 0.0], ['#1E38B6FF', 0.52], ['#002F6BFF', 1.0]]
-      })
-      .hitTestBehavior(HitTestMode.None)
-      .onAppear(() => {
-        this.startBreath();
-      })
-  }
-}
-
-@Component
-struct DiagonalCausticRibbon {
-  @Prop radius: number = 18;
-  @Prop themeDark: boolean = true;
-  @State private glideX: number = -220;
-  private animTimer: number = -1;
-
-  aboutToDisappear(): void {
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-      this.animTimer = -1;
-    }
-  }
-
-  private startGlide(): void {
-    this.glideX = -220;
-    if (this.animTimer >= 0) {
-      clearTimeout(this.animTimer);
-    }
-    this.animTimer = setTimeout(() => {
-      this.animTimer = -1;
-      try {
-        this.getUIContext().animateTo({
-          duration: 2800,
-          iterations: -1,
-          curve: Curve.EaseInOut,
-          playMode: PlayMode.Alternate
-        }, () => {
-          this.glideX = 240;
-        });
-      } catch (_e) {}
-    }, 16);
-  }
-
-  build() {
-    Stack() {
-      Row()
-        .width(200)
-        .height('160%')
-        .translate({ x: this.glideX, y: -18 })
-        .rotate({ angle: 16 })
-        .linearGradient({
-          angle: 110,
-          colors: this.themeDark
-            ? [
-                ['#005B8CFF', 0.0],
-                ['#1F5B8CFF', 0.32],
-                ['#4745D9F8', 0.52],
-                ['#1C94B8FF', 0.72],
-                ['#0045D9F8', 1.0]
-              ]
-            : [
-                ['#002F6BFF', 0.0],
-                ['#182F6BFF', 0.32],
-                ['#3838B6FF', 0.52],
-                ['#1A6366F1', 0.72],
-                ['#0038B6FF', 1.0]
-              ]
-        })
-        .hitTestBehavior(HitTestMode.None)
-        .onAppear(() => {
-          this.startGlide();
-        })
-    }
-    .width('100%')
-    .height('100%')
-    .borderRadius(this.radius)
-    .clip(true)
-    .hitTestBehavior(HitTestMode.None)
-  }
-}
-
-/**
- * 仅在底部输入框挂载的 5 种同风格液态玻璃水波/流光视效：
- * - 0 (`dual_split`): HdsVisualComponent 对称蓝青双边流光 + 柔光蒙层
- * - 1 (`uv_aurora_tide`): GPU UV_BACKGROUND_FLOW_LIGHT 液态潮汐漫波
- * - 2 (`orbit_chase`): DUAL_EDGE_FLOW_LIGHT 环绕追光涡纹 + 呼吸光晕
- * - 3 (`concentric_ripple`): 同心水波纹涟漪扩散（兼作非 HDS 设备静默优雅降级）
- * - 4 (`diagonal_caustic`): 逆向斜弧边缘流光 + 斜向水光折射带
- */
 @Component
 export struct AiFlowGlow {
   @Prop radius: number = 18;
-  @Prop glowOpacity: number = 0.62;
-  @Prop @Watch('onVariantChange') variant: number = 0;
-  @StorageLink('themeDark') @Watch('onThemeChange') themeDark: boolean = true;
+  @Prop glowOpacity: number = 0.92;
+  @Prop variant: number = 0;
+  @Prop boxH: number = 104;
+  @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('appFg') @Watch('onFgChange') appFg: boolean = true;
 
-  private sceneCtrl: HdsSceneController = new HdsSceneController();
-  private shaderCtrl: hdsEffect.ShaderEffectController = new hdsEffect.ShaderEffectController();
-  private sceneStarted: boolean = false;
-  private shaderActive: boolean = false;
-  private cachedShaderFx: VisualEffect | undefined = undefined;
-  private cachedFxKey: string = '';
-
-  private effectiveVariant(): number {
-    if (!Motion.hdsVisualReady()) {
-      return 3;
-    }
-    const raw: number = Math.floor(this.variant);
-    return ((raw % AI_FLOW_VARIANT_COUNT) + AI_FLOW_VARIANT_COUNT) % AI_FLOW_VARIANT_COUNT;
-  }
-
-  private frameRate(): hdsEffect.ExpectedFrameRateRange {
-    const range: hdsEffect.ExpectedFrameRateRange = {
-      expected: hdsEffect.FrameRateType.FRAME_RATE_30,
-      min: hdsEffect.FrameRateType.FRAME_RATE_15,
-      max: hdsEffect.FrameRateType.FRAME_RATE_60
-    };
-    return range;
-  }
-
-  private buildSceneParams(): DualEdgeFlowLightWithMaskParam {
-    const maskColors: Array<ResourceColor> = this.themeDark
-      ? ['#1A3B6EF6', '#1438D9F5']
-      : ['#143B6EF6', '#1038B6FF'];
-    const first: hdsEffect.EdgeFlowLightParam = {
-      startPos: 0,
-      endPos: 0.5,
-      color: this.themeDark ? '#5B8CFF' : '#3B6EF6'
-    };
-    const second: hdsEffect.EdgeFlowLightParam = {
-      startPos: 0,
-      endPos: -0.5,
-      color: this.themeDark ? '#45D9F8' : '#38B6FF'
-    };
-    const params: DualEdgeFlowLightWithMaskParam = {
-      backgroundMaskColors: maskColors,
-      firstEdgeFlowLight: first,
-      secondEdgeFlowLight: second
-    };
-    return params;
-  }
-
-  private buildShaderEffect(v: number): VisualEffect {
-    const key: string = String(v) + '_' + (this.themeDark ? 'dark' : 'light');
-    if (this.cachedShaderFx !== undefined && this.cachedFxKey === key) {
-      return this.cachedShaderFx;
-    }
-    this.cachedFxKey = key;
-
-    if (v === 1) {
-      const uvParam: hdsEffect.UVFlowLightColorParam = {
-        colorSource: this.themeDark
-          ? ['#243B6EF6', '#1C38D9F5', '#1A6366F1', '#1C2DD4BF']
-          : ['#1E2F6BFF', '#1A38B6FF', '#166366F1', '#1806B6D4'],
-        colorTarget: this.themeDark
-          ? ['#1C38D9F5', '#226366F1', '#1C2DD4BF', '#245B8CFF']
-          : ['#1A38B6FF', '#1C6366F1', '#1806B6D4', '#1E2F6BFF']
-      };
-      const anim: hdsEffect.AnimationParams = {
-        duration: 4200,
-        iterations: -1,
-        curve: Curve.EaseInOut,
-        autoPlay: true,
-        expectedFrameRateRange: this.frameRate()
-      };
-      const cfg: hdsEffect.ShaderEffectParams = {
-        effectType: hdsEffect.EffectType.UV_BACKGROUND_FLOW_LIGHT,
-        animation: anim,
-        controller: this.shaderCtrl,
-        params: uvParam
-      };
-      this.cachedShaderFx = new hdsEffect.HdsEffectBuilder().shaderEffect(cfg).buildEffect();
-      return this.cachedShaderFx;
-    }
-
-    if (v === 2) {
-      const orbitParam: hdsEffect.DualEdgeFlowLightParam = {
-        firstEdgeFlowLight: {
-          startPos: 0.0,
-          endPos: 1.0,
-          color: this.themeDark ? '#6EA3FF' : '#2F6BFF'
-        },
-        secondEdgeFlowLight: {
-          startPos: 0.5,
-          endPos: 1.5,
-          color: this.themeDark ? '#52E5FF' : '#22B8CF'
-        }
-      };
-      const anim: hdsEffect.AnimationParams = {
-        duration: 3200,
-        iterations: -1,
-        curve: Curve.Linear,
-        autoPlay: true,
-        expectedFrameRateRange: this.frameRate()
-      };
-      const cfg: hdsEffect.ShaderEffectParams = {
-        effectType: hdsEffect.EffectType.DUAL_EDGE_FLOW_LIGHT,
-        animation: anim,
-        controller: this.shaderCtrl,
-        params: orbitParam
-      };
-      this.cachedShaderFx = new hdsEffect.HdsEffectBuilder().shaderEffect(cfg).buildEffect();
-      return this.cachedShaderFx;
-    }
-
-    const diagParam: hdsEffect.DualEdgeFlowLightParam = {
-      firstEdgeFlowLight: {
-        startPos: 0.25,
-        endPos: 0.85,
-        color: this.themeDark ? '#5B8CFF' : '#2F6BFF'
-      },
-      secondEdgeFlowLight: {
-        startPos: -0.25,
-        endPos: -0.85,
-        color: this.themeDark ? '#38D9F5' : '#06B6D4'
-      }
-    };
-    const anim: hdsEffect.AnimationParams = {
-      duration: 3600,
-      iterations: -1,
-      curve: Curve.EaseInOut,
-      autoPlay: true,
-      expectedFrameRateRange: this.frameRate()
-    };
-    const cfg: hdsEffect.ShaderEffectParams = {
-      effectType: hdsEffect.EffectType.DUAL_EDGE_FLOW_LIGHT,
-      animation: anim,
-      controller: this.shaderCtrl,
-      params: diagParam
-    };
-    this.cachedShaderFx = new hdsEffect.HdsEffectBuilder().shaderEffect(cfg).buildEffect();
-    return this.cachedShaderFx;
-  }
-
-  private applySceneParams(): void {
-    if (!Motion.hdsVisualReady()) {
-      return;
-    }
-    try {
-      this.sceneCtrl.setSceneParams(this.buildSceneParams());
-    } catch (_e) {}
-  }
-
-  private stopScene(): void {
-    if (this.sceneStarted) {
-      this.sceneStarted = false;
-      try {
-        this.sceneCtrl.stop();
-      } catch (_e) {}
-    }
-  }
-
-  private stopShader(): void {
-    if (this.shaderActive) {
-      this.shaderActive = false;
-      try {
-        this.shaderCtrl.stop();
-      } catch (_e) {}
-    }
-  }
-
-  private syncParams(): void {
-    this.cachedFxKey = '';
-    const v: number = this.effectiveVariant();
-    if (v === 0) {
-      this.applySceneParams();
-    } else if (v === 1 || v === 2 || v === 4) {
-      this.buildShaderEffect(v);
-    }
-  }
-
-  private onVariantChange(): void {
-    this.stopScene();
-    this.stopShader();
-    this.syncParams();
-  }
-
-  private onThemeChange(): void {
-    this.syncParams();
-  }
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private canvasCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private canvasReady: boolean = false;
+  private alive: boolean = false;
+  private startMs: number = 0;
+  private ds: displaySync.DisplaySync | null = null;
+  private fallbackTimer: number = -1;
+  private lastDrawMs: number = 0;
+  private frameCb: ((info: displaySync.IntervalInfo) => void) | null = null;
 
   aboutToAppear(): void {
-    this.syncParams();
+    this.alive = true;
+    this.startMs = Date.now();
   }
 
   aboutToDisappear(): void {
-    this.stopScene();
-    this.stopShader();
+    this.alive = false;
+    this.canvasReady = false;
+    this.stopLoop();
+  }
+
+  private onFgChange(): void {
+    if (!this.alive || !this.canvasReady) {
+      return;
+    }
+    if (this.appFg) {
+      this.startLoop();
+    } else {
+      this.stopLoop();
+    }
+  }
+
+  private paletteIdx(): number {
+    const safe: number = ((Math.floor(this.variant) % AI_FLOW_VARIANT_COUNT) + AI_FLOW_VARIANT_COUNT) % AI_FLOW_VARIANT_COUNT;
+    return Math.floor(safe / AI_FLOW_MOTION_COUNT) % AI_FLOW_PALETTE_COUNT;
+  }
+
+  private motionIdx(): number {
+    const safe: number = ((Math.floor(this.variant) % AI_FLOW_VARIANT_COUNT) + AI_FLOW_VARIANT_COUNT) % AI_FLOW_VARIANT_COUNT;
+    return safe % AI_FLOW_MOTION_COUNT;
+  }
+
+  private startLoop(): void {
+    if (!this.alive || !this.canvasReady || !this.appFg) {
+      return;
+    }
+    if (this.ds !== null || this.fallbackTimer >= 0) {
+      return;
+    }
+    // 立即绘制首帧，确保挂载瞬间可见
+    this.renderNow();
+    try {
+      const sync: displaySync.DisplaySync = displaySync.create();
+      sync.setExpectedFrameRateRange(GLOW_FRAME_RATE);
+      const cb = (_info: displaySync.IntervalInfo): void => {
+        if (!this.alive || !this.canvasReady || !this.appFg) {
+          return;
+        }
+        const now: number = Date.now();
+        // 保险限频 <= 33fps，防止高刷屏过度绘制
+        if (now - this.lastDrawMs < 28) {
+          return;
+        }
+        this.renderNow();
+      };
+      this.frameCb = cb;
+      sync.on('frame', cb);
+      sync.start();
+      this.ds = sync;
+      return;
+    } catch (_e) {
+      this.ds = null;
+      this.frameCb = null;
+    }
+    this.fallbackTimer = setInterval(() => {
+      if (this.alive && this.canvasReady && this.appFg) {
+        this.renderNow();
+      }
+    }, 33);
+  }
+
+  private stopLoop(): void {
+    if (this.ds !== null) {
+      try {
+        if (this.frameCb !== null) {
+          this.ds.off('frame', this.frameCb);
+        } else {
+          this.ds.off('frame');
+        }
+      } catch (_e) {}
+      try {
+        this.ds.stop();
+      } catch (_e2) {}
+      this.ds = null;
+      this.frameCb = null;
+    }
+    if (this.fallbackTimer >= 0) {
+      clearInterval(this.fallbackTimer);
+      this.fallbackTimer = -1;
+    }
+  }
+
+  private renderNow(): void {
+    const ctx: CanvasRenderingContext2D = this.canvasCtx;
+    const w: number = ctx.width;
+    const h: number = ctx.height;
+    if (w <= 4 || h <= 4) {
+      return;
+    }
+    const now: number = Date.now();
+    this.lastDrawMs = now;
+    const t: number = (now - this.startMs) * 0.001;
+    const dark: boolean = this.themeDark;
+    const p: GlowPalette = paletteOf(this.paletteIdx(), dark);
+    const motion: number = this.motionIdx();
+    const r: number = this.radius;
+
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    traceRoundedRect(ctx, 0, 0, w, h, r);
+    ctx.clip();
+
+    if (motion === 0) {
+      this.drawDualEdgeAurora(ctx, w, h, t, p, dark);
+    } else if (motion === 1) {
+      this.drawConcentricRipples(ctx, w, h, t, p, dark);
+    } else if (motion === 2) {
+      this.drawDiagonalCaustic(ctx, w, h, t, p, dark);
+    } else if (motion === 3) {
+      this.drawLiquidWaves(ctx, w, h, t, p, dark);
+    } else {
+      this.drawPerimeterCometChase(ctx, w, h, r, t, p, dark);
+    }
+
+    // 统一动态旋转棱彩描边（五套动效均带柔和流动边界高光）
+    this.drawFlowingPrismBorder(ctx, w, h, r, t, p, dark);
+    ctx.restore();
+  }
+
+  // 动效 0：双边游弋极光（清透三源利萨如轨道交融流光）
+  private drawDualEdgeAurora(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const aScale: number = dark ? 0.56 : 0.52;
+    const sweep: number = Math.sin(t * 0.9) * w * 0.25;
+    const bg: CanvasGradient = ctx.createLinearGradient(sweep, 0, w + sweep, h);
+    bg.addColorStop(0.0, rgba(p.c1, 0.16 * aScale));
+    bg.addColorStop(0.5, rgba(p.c2, 0.06 * aScale));
+    bg.addColorStop(1.0, rgba(p.c3, 0.16 * aScale));
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const orbR: number = Math.max(w * 0.42, h * 1.15);
+    const x1: number = w * (0.5 + 0.44 * Math.sin(t * 1.35));
+    const y1: number = h * (0.48 + 0.34 * Math.cos(t * 0.95));
+    drawSoftOrb(ctx, x1, y1, orbR, p.c1, p.c2, 0.50 * aScale, 0.22 * aScale);
+
+    const x2: number = w * (0.5 - 0.44 * Math.sin(t * 1.15 + 1.4));
+    const y2: number = h * (0.52 + 0.34 * Math.sin(t * 0.85 + 0.7));
+    drawSoftOrb(ctx, x2, y2, orbR * 0.96, p.c2, p.c3, 0.48 * aScale, 0.20 * aScale);
+
+    const x3: number = w * (0.5 + 0.36 * Math.cos(t * 1.55 + 2.3));
+    const y3: number = h * (0.5 + 0.38 * Math.sin(t * 1.1 + 1.9));
+    drawSoftOrb(ctx, x3, y3, orbR * 0.82, p.c3, p.c1, 0.40 * aScale, 0.16 * aScale);
+  }
+
+  // 动效 1：同心水波涟漪（清透三组错拍水环持续向外荡漾）
+  private drawConcentricRipples(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const aScale: number = dark ? 0.56 : 0.52;
+    const pulse: number = 0.5 + 0.5 * Math.sin(t * 2.2);
+    drawSoftOrb(ctx, w * 0.5, h * 0.5, Math.max(w * 0.55, h * 1.1), p.c1, p.c3, (0.16 + 0.10 * pulse) * aScale, 0.06 * aScale);
+
+    const maxR: number = Math.max(w * 0.62, h * 1.35);
+    const centersX: number[] = [w * 0.28, w * 0.72, w * 0.50];
+    const centersY: number[] = [h * 0.56, h * 0.44, h * 0.50];
+    const colors: Rgb[] = [p.c1, p.c2, p.c3];
+
+    for (let i = 0; i < 3; i++) {
+      const phase: number = ((t * 0.52) + i / 3) % 1;
+      const rad: number = 14 + phase * maxR;
+      const env: number = Math.sin(phase * Math.PI);
+      const innerR: number = Math.max(0, rad - 34);
+      const cx: number = centersX[i] + Math.sin(t * 0.9 + i * 2) * 18;
+      const cy: number = centersY[i] + Math.cos(t * 0.8 + i) * 8;
+      const g: CanvasGradient = ctx.createRadialGradient(cx, cy, innerR, cx, cy, rad);
+      const cA: Rgb = colors[i];
+      const cB: Rgb = colors[(i + 1) % 3];
+      g.addColorStop(0.0, rgba(cA, 0));
+      g.addColorStop(0.55, rgba(cA, 0.42 * env * aScale));
+      g.addColorStop(0.84, rgba(cB, 0.56 * env * aScale));
+      g.addColorStop(1.0, rgba(cB, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 动效 2：斜向焦散流光带（清透双条错向棱镜光带斜扫）
+  private drawDiagonalCaustic(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const aScale: number = dark ? 0.56 : 0.52;
+    const bg: CanvasGradient = ctx.createLinearGradient(0, 0, w, 0);
+    bg.addColorStop(0.0, rgba(p.c1, 0.12 * aScale));
+    bg.addColorStop(0.5, rgba(p.c2, 0.05 * aScale));
+    bg.addColorStop(1.0, rgba(p.c3, 0.12 * aScale));
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 主斜扫光带（从左向右循环扫过）
+    const p1: number = (t * 0.46) % 1;
+    const x1: number = -w * 0.35 + p1 * w * 1.7;
+    const bw1: number = w * 0.46;
+    ctx.save();
+    ctx.translate(x1, h * 0.5);
+    ctx.rotate(0.34);
+    const g1: CanvasGradient = ctx.createLinearGradient(-bw1 * 0.5, 0, bw1 * 0.5, 0);
+    g1.addColorStop(0.0, rgba(p.c1, 0));
+    g1.addColorStop(0.32, rgba(p.c1, 0.30 * aScale));
+    g1.addColorStop(0.52, rgba(p.c2, 0.54 * aScale));
+    g1.addColorStop(0.74, rgba(p.c3, 0.28 * aScale));
+    g1.addColorStop(1.0, rgba(p.c3, 0));
+    ctx.fillStyle = g1;
+    ctx.fillRect(-bw1 * 0.5, -h * 1.4, bw1, h * 2.8);
+    ctx.restore();
+
+    // 反向副扫光带（来回摇曳交错）
+    const x2: number = w * (0.5 - 0.52 * Math.sin(t * 1.25));
+    const bw2: number = w * 0.36;
+    ctx.save();
+    ctx.translate(x2, h * 0.5);
+    ctx.rotate(-0.30);
+    const g2: CanvasGradient = ctx.createLinearGradient(-bw2 * 0.5, 0, bw2 * 0.5, 0);
+    g2.addColorStop(0.0, rgba(p.c3, 0));
+    g2.addColorStop(0.5, rgba(p.c3, 0.42 * aScale));
+    g2.addColorStop(1.0, rgba(p.c1, 0));
+    ctx.fillStyle = g2;
+    ctx.fillRect(-bw2 * 0.5, -h * 1.4, bw2, h * 2.8);
+    ctx.restore();
+  }
+
+  // 动效 3：液态极光波浪（清透多层相位错落绸缎波纹起伏流动）
+  private drawLiquidWaves(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const aScale: number = dark ? 0.54 : 0.50;
+    const cols: Rgb[] = [p.c1, p.c2, p.c3];
+    const speeds: number[] = [2.2, -1.75, 2.8];
+    const amps: number[] = [h * 0.20, h * 0.17, h * 0.14];
+    const baseYs: number[] = [h * 0.52, h * 0.44, h * 0.60];
+    const freqs: number[] = [0.017, 0.022, 0.014];
+
+    for (let layer = 0; layer < 3; layer++) {
+      const cA: Rgb = cols[layer];
+      const cB: Rgb = cols[(layer + 1) % 3];
+      const grad: CanvasGradient = ctx.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0.0, rgba(cA, 0.36 * aScale));
+      grad.addColorStop(0.5, rgba(cB, 0.28 * aScale));
+      grad.addColorStop(1.0, rgba(cA, 0.14 * aScale));
+      ctx.fillStyle = grad;
+
+      ctx.beginPath();
+      const steps: number = 24;
+      for (let i = 0; i <= steps; i++) {
+        const px: number = (i / steps) * w;
+        const py: number = baseYs[layer] +
+          Math.sin(px * freqs[layer] + t * speeds[layer] + layer * 1.8) * amps[layer] +
+          Math.cos(px * freqs[layer] * 0.55 - t * speeds[layer] * 0.7) * (amps[layer] * 0.45);
+        if (i === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 顶部柔和漂移高光波晕
+    const hx: number = w * (0.5 + 0.40 * Math.cos(t * 1.4));
+    drawSoftOrb(ctx, hx, h * 0.12, w * 0.34, p.c2, p.c1, 0.34 * aScale, 0.12 * aScale);
+  }
+
+  // 动效 4：双轨环绕追光（清透双色发光彗星沿圆角框周界追逐环绕）
+  private drawPerimeterCometChase(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    r: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const aScale: number = dark ? 0.62 : 0.58;
+    const uHead1: number = (t * 0.34) % 1;
+    const uHead2: number = (uHead1 + 0.5) % 1;
+
+    // 彗星尾迹（各 12 节递减柔光圆点沿周界紧贴内壁追逐）
+    const tailCount: number = 12;
+    for (let k = tailCount - 1; k >= 0; k--) {
+      const frac: number = 1 - k / tailCount;
+      const du: number = k * 0.018;
+      const pt1: Point2D = sampleRoundedPerimeter(uHead1 - du, w, h, r, 3);
+      const rad1: number = 16 + frac * 32;
+      drawSoftOrb(ctx, pt1.x, pt1.y, rad1, p.c1, p.c2, 0.30 * frac * aScale, 0.10 * frac * aScale);
+
+      const pt2: Point2D = sampleRoundedPerimeter(uHead2 - du, w, h, r, 3);
+      const rad2: number = 16 + frac * 32;
+      drawSoftOrb(ctx, pt2.x, pt2.y, rad2, p.c3, p.c2, 0.28 * frac * aScale, 0.09 * frac * aScale);
+    }
+
+    // 双彗星高亮头部 + 精准周界描边光弧
+    const h1: Point2D = sampleRoundedPerimeter(uHead1, w, h, r, 2);
+    const h2: Point2D = sampleRoundedPerimeter(uHead2, w, h, r, 2);
+    drawSoftOrb(ctx, h1.x, h1.y, 40, p.c2, p.c1, 0.54 * aScale, 0.20 * aScale);
+    drawSoftOrb(ctx, h2.x, h2.y, 40, p.c3, p.c2, 0.50 * aScale, 0.18 * aScale);
+  }
+
+  // 统一清新旋转棱彩边界高光（所有 25 组合共用）
+  private drawFlowingPrismBorder(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    r: number,
+    t: number,
+    p: GlowPalette,
+    dark: boolean
+  ): void {
+    const ang: number = t * 1.65;
+    const dx: number = Math.cos(ang) * w * 0.58;
+    const dy: number = Math.sin(ang) * h * 0.85;
+    const borderGrad: CanvasGradient = ctx.createLinearGradient(
+      w * 0.5 - dx,
+      h * 0.5 - dy,
+      w * 0.5 + dx,
+      h * 0.5 + dy
+    );
+    const hi: number = dark ? 0.72 : 0.62;
+    const mid: number = dark ? 0.42 : 0.34;
+    const lo: number = dark ? 0.14 : 0.10;
+    borderGrad.addColorStop(0.0, rgba(p.c1, hi));
+    borderGrad.addColorStop(0.35, rgba(p.c2, mid));
+    borderGrad.addColorStop(0.65, rgba(p.c3, hi));
+    borderGrad.addColorStop(1.0, rgba(p.c1, lo));
+
+    ctx.strokeStyle = borderGrad;
+    ctx.lineWidth = 1.6;
+    traceRoundedRect(ctx, 0.8, 0.8, w - 1.6, h - 1.6, Math.max(0, r - 0.8));
+    ctx.stroke();
   }
 
   build() {
-    Stack() {
-      if (this.effectiveVariant() === 0) {
-        HdsVisualComponent()
-          .scene(
-            HdsSceneType.DUAL_EDGE_FLOW_LIGHT_WITH_BACKGROUND_MASK,
-            this.sceneCtrl,
-            undefined,
-            this.frameRate()
-          )
-          .width('100%')
-          .height('100%')
-          .borderRadius(this.radius)
-          .clip(true)
-          .opacity(this.glowOpacity)
-          .hitTestBehavior(HitTestMode.None)
-          .onAppear(() => {
-            this.applySceneParams();
-            if (!this.sceneStarted) {
-              this.sceneStarted = true;
-              try {
-                this.sceneCtrl.start();
-              } catch (_e) {}
-            }
-          })
-          .onDisAppear(() => {
-            this.stopScene();
-          })
-      } else if (this.effectiveVariant() === 1) {
-        Stack()
-          .width('100%')
-          .height('100%')
-          .borderRadius(this.radius)
-          .clip(true)
-          .opacity(this.glowOpacity * 0.9)
-          .visualEffect(this.buildShaderEffect(1))
-          .hitTestBehavior(HitTestMode.None)
-          .onAppear(() => {
-            this.shaderActive = true;
-          })
-          .onDisAppear(() => {
-            this.stopShader();
-          })
-      } else if (this.effectiveVariant() === 2) {
-        Stack() {
-          OrbitBreathingWash({ radius: this.radius, themeDark: this.themeDark })
-          Stack()
-            .width('100%')
-            .height('100%')
-            .borderRadius(this.radius)
-            .clip(true)
-            .visualEffect(this.buildShaderEffect(2))
-            .hitTestBehavior(HitTestMode.None)
-            .onAppear(() => {
-              this.shaderActive = true;
-            })
-            .onDisAppear(() => {
-              this.stopShader();
-            })
+    Canvas(this.canvasCtx)
+      .width('100%')
+      .height(this.boxH > 0 ? this.boxH : 104)
+      .borderRadius(this.radius)
+      .opacity(this.glowOpacity)
+      .hitTestBehavior(HitTestMode.None)
+      .onReady(() => {
+        this.canvasReady = true;
+        this.startLoop();
+      })
+      .onAreaChange(() => {
+        if (this.canvasReady) {
+          this.renderNow();
         }
-        .width('100%')
-        .height('100%')
-        .borderRadius(this.radius)
-        .clip(true)
-        .opacity(this.glowOpacity)
-        .hitTestBehavior(HitTestMode.None)
-      } else if (this.effectiveVariant() === 3) {
-        Stack() {
-          ConcentricRippleOverlay({ radius: this.radius, themeDark: this.themeDark })
-        }
-        .width('100%')
-        .height('100%')
-        .borderRadius(this.radius)
-        .clip(true)
-        .opacity(this.glowOpacity)
-        .hitTestBehavior(HitTestMode.None)
-      } else {
-        Stack() {
-          DiagonalCausticRibbon({ radius: this.radius, themeDark: this.themeDark })
-          Stack()
-            .width('100%')
-            .height('100%')
-            .borderRadius(this.radius)
-            .clip(true)
-            .visualEffect(this.buildShaderEffect(4))
-            .hitTestBehavior(HitTestMode.None)
-            .onAppear(() => {
-              this.shaderActive = true;
-            })
-            .onDisAppear(() => {
-              this.stopShader();
-            })
-        }
-        .width('100%')
-        .height('100%')
-        .borderRadius(this.radius)
-        .clip(true)
-        .opacity(this.glowOpacity)
-        .hitTestBehavior(HitTestMode.None)
-      }
-    }
-    .width('100%')
-    .height('100%')
-    .borderRadius(this.radius)
-    .clip(true)
-    .hitTestBehavior(HitTestMode.None)
+      })
   }
 }

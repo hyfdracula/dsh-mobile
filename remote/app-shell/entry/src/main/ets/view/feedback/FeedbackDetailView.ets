@@ -210,28 +210,38 @@ export struct FeedbackDetailView {
                 void copyText(ticketText(this.cur), '工单已复制');
               }
             })
-          Text(this.busy ? '刷新中…' : '刷新状态')
-            .fontSize(Tokens.fsBody)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.busy ? Tokens.dim : Tokens.accentInk)
-            .textAlign(TextAlign.Center)
-            .layoutWeight(1)
-            .height(44)
-            .borderRadius(Tokens.rPill)
-            .backgroundColor(this.busy ? Tokens.surface3 : Tokens.accentStrong)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              if (!this.busy && this.cur !== null) {
-                Haptics.tap();
-                this.onRefresh(this.cur.id);
-              }
-            })
+          Row({ space: 6 }) {
+            if (this.busy) {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color(Tokens.dim)
+            }
+            Text(this.busy ? '刷新中…' : '刷新状态')
+              .fontSize(Tokens.fsBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.busy ? Tokens.dim : Tokens.accentInk)
+          }
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(Tokens.rPill)
+          .backgroundColor(this.busy ? Tokens.surface3 : Tokens.accentStrong)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            if (!this.busy && this.cur !== null) {
+              Haptics.tap();
+              this.onRefresh(this.cur.id);
+            }
+          })
         }
         .width('100%')
         .margin({ top: 16 })
       } else {
         EmptyState({
-          icon: $r('app.media.ic_chat'),
+          useSymbol: true,
+          symbol: $r('sys.symbol.doc_text_fill'),
           title: '未找到该工单',
           hint: '请返回列表重新选择'
         })

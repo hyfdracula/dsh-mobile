@@ -1,3 +1,4 @@
+import preferences from '@ohos.data.preferences';
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
@@ -9,7 +10,8 @@ import { Marks } from '../common/Marks';
 import { Net } from '../common/Net';
 import { PushBridge } from '../common/PushBridge';
 import { SafeArea } from '../common/SafeArea';
-import { isApplyingColorMode, THEME_AUTO } from '../common/Theme';
+import { applyTheme, isApplyingColorMode, THEME_AUTO } from '../common/Theme';
+import { Tokens } from '../common/Tokens';
 
 const TAG: string = 'AgentMobile';
 
@@ -33,16 +35,17 @@ export default class EntryAbility extends UIAbility {
 
   /** 系统深浅色变更时同步到 AppStorage，供跟随系统模式实时刷新（忽略手动固定深/浅色触发的回调） */
   onConfigurationUpdate(newConfig: Configuration): void {
+    const mode: string = AppStorage.get<string>('themeMode') ?? THEME_AUTO;
     if (isApplyingColorMode()) {
       return;
     }
-    const mode: string = AppStorage.get<string>('themeMode') ?? THEME_AUTO;
     if (mode !== THEME_AUTO) {
       return;
     }
     if (newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
       newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
       const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      console.info('DSH_THEME cfgUpdate mode=' + mode + ' sysDark=' + isDark);
       AppStorage.setOrCreate('sysDark', isDark);
       AppStorage.setOrCreate('sysConfigTick', Date.now());
     }
@@ -89,25 +92,44 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     AppCtx.bindAbility(this.context);
-    void this.setupWindow(windowStage);
+    void this.setupWindowAndLoad(windowStage);
   }
 
-  private async setupWindow(windowStage: window.WindowStage): Promise<void> {
+  private async setupWindowAndLoad(windowStage: window.WindowStage): Promise<void> {
     try {
       const win: window.Window = windowStage.getMainWindowSync();
       AppCtx.bindWindow(win);
+      // 1. 预注入上次真实安全区高度与主题底色，在系统启动屏退场前完成全部窗口几何与配色就绪
+      SafeArea.preloadSavedInsets(this.context);
       const sysDark: boolean = AppStorage.get<boolean>('sysDark') === true;
+      let savedTheme: string = THEME_AUTO;
       try {
-        await win.setWindowLayoutFullScreen(true);
-      } catch (e) {
-        hilog.error(0x0000, TAG, 'layoutFullScreen failed: %{public}s', JSON.stringify(e));
+        const pref: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'dsh_mobile_cfg' });
+        savedTheme = pref.getSync('theme', THEME_AUTO) as string;
+      } catch (_e) {
+        savedTheme = THEME_AUTO;
+      }
+      applyTheme(savedTheme, sysDark);
+      try {
+        win.setWindowBackgroundColor(Tokens.bg);
+      } catch (_e) {
       }
       SafeArea.attach(win);
-      SafeArea.syncSystemBar(sysDark, sysDark ? '#0A0C10' : '#E9EDF4');
+
+      // 2. 等待全屏沉浸、系统栏隐藏与前景色全部落定后再 loadContent，彻底消除首帧安全区跳动与微闪
+      const initTasks: Array<Promise<void>> = [
+        win.setWindowLayoutFullScreen(true).catch((e: BusinessError) => {
+          hilog.error(0x0000, TAG, 'layoutFullScreen failed: %{public}s', JSON.stringify(e));
+        }),
+        win.setWindowSystemBarEnable(['status']).catch((e: BusinessError) => {
+          hilog.error(0x0000, TAG, 'barEnable failed: %{public}s', JSON.stringify(e));
+        }),
+        SafeArea.syncSystemBarAsync(Tokens.isDark, Tokens.bg)
+      ];
+      await Promise.all(initTasks);
+      SafeArea.refreshInsets(win);
       Adaptive.attach(win);
-      win.setWindowSystemBarEnable(['status']).catch((e: BusinessError) => {
-        hilog.error(0x0000, TAG, 'barEnable failed: %{public}s', JSON.stringify(e));
-      });
+
       windowStage.loadContent('pages/Index', (err) => {
         if (err.code) {
           hilog.error(0x0000, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));

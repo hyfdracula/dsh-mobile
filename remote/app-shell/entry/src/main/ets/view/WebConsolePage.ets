@@ -8,7 +8,7 @@ import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
 import { Toast } from '../common/Toast';
 import { Tokens } from '../common/Tokens';
-import { EmptyState, RowSwitch, SheetHeader } from '../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState, RowSwitch, SheetHeader } from '../common/Widgets';
 
 const UNAVAILABLE_HINT: string = '请确认电脑端服务与网页控制台运行后重试';
 const PREF_STORE: string = 'dsh_mobile_cfg';
@@ -403,6 +403,7 @@ export struct WebConsolePage {
           subPageDepth: 2,
           rightKind: 'glyph',
           rightGlyph: '\u21bb',
+          rightBusy: this.loading || this.pageLoading,
           onBack: () => {
             this.onExit();
           },
@@ -418,23 +419,19 @@ export struct WebConsolePage {
       Divider().color(Tokens.lineSoft)
 
       if (this.loading) {
-        Column({ space: 12 }) {
-          LoadingProgress()
-            .width(30)
-            .height(30)
-            .color(Tokens.accent)
-          Text('正在申请电脑端免密会话…')
-            .fontSize(Tokens.fsBody)
-            .fontColor(Tokens.dim2)
+        Column() {
+          PageLoadingState({
+            label: '正在申请电脑端免密会话…',
+            fillHeight: true
+          })
         }
         .width('100%')
         .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
       } else if (this.errTitle !== '') {
         Column() {
           EmptyState({
-            icon: $r('app.media.ic_pc'),
+            useSymbol: true,
+            symbol: $r('sys.symbol.display'),
             title: this.errTitle,
             hint: this.errHint,
             action: '重试打开',
@@ -487,20 +484,13 @@ export struct WebConsolePage {
             .height('100%')
 
           if (this.pageLoading) {
-            Row({ space: 6 }) {
-              LoadingProgress()
-                .width(14)
-                .height(14)
-                .color(Tokens.accent)
-              Text('正在加载电脑端控制台…')
-                .fontSize(Tokens.fsCaption)
-                .fontColor(Tokens.dim)
+            Column() {
+              InlineLoadingPill({
+                label: '正在加载电脑端控制台…',
+                floating: true
+              })
             }
-            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
             .margin({ top: 10 })
-            .backgroundColor(Tokens.popBg)
-            .border({ width: 1, color: Tokens.lineSoft })
-            .borderRadius(Tokens.rPill)
           }
         }
         .width('100%')

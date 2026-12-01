@@ -82,6 +82,8 @@ export class NotifyMonitor {
   private readonly deps: NotifyMonitorDeps
   private readonly tracked = new Map<string, TrackedSession>()
   private readonly dedupe = new Map<string, number>()
+  private readonly lastPushBySession = new Map<string, number>()
+  private readonly lastNotifiedTurnKeyBySession = new Map<string, string>()
   private readonly gatewayStartedAt = Date.now()
   private baselined = false
   private polling = false
@@ -116,6 +118,8 @@ export class NotifyMonitor {
     this.deps.backendRegistry.setNotifyListener(null)
     this.tracked.clear()
     this.dedupe.clear()
+    this.lastPushBySession.clear()
+    this.lastNotifiedTurnKeyBySession.clear()
   }
 
   updatePresence(online: boolean, activeSessionId: string): void {
@@ -159,18 +163,31 @@ export class NotifyMonitor {
     return true
   }
 
-  private inspectDshTurn(sessionId: string): { turnKey: string; status: string; finishedAt: number } | null {
+  private inspectDshTurn(sessionId: string): { turnKey: string; status: string; finishedAt: number; structuralOk: boolean } | null {
     const file = findSessionFile(sessionId)
     if (file === null) return null
     try {
       const hist = historyOf(file)
       const tail = hist.messages.length > 0 ? hist.messages[hist.messages.length - 1] : undefined
-      const status = hist.lastTurn || tail?.turn?.status || ''
-      const finishedAt = tail?.turn?.finishedAt || tail?.time || 0
-      const seq = tail?.seq ?? 0
-      if (status === '' && seq === 0) return null
+      if (!tail || tail.role !== 'assistant') {
+        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+      }
+      // 严禁在工具执行中或空正文中间步骤触发完成通知
+      if (tail.tools && tail.tools.some((t) => t.status === 'run')) {
+        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+      }
+      const status = hist.lastTurn || tail.turn?.status || ''
+      const isFailure = status === 'error' || status === 'interrupted'
+      if (!isFailure && tail.text.trim() === '') {
+        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+      }
+      const finishedAt = tail.turn?.finishedAt || tail.time || 0
+      const seq = tail.seq ?? 0
+      if (status === '' && seq === 0) {
+        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+      }
       const turnKey = `${status || 'done'}:${String(seq)}:${String(finishedAt)}`
-      return { turnKey, status: status || 'completed', finishedAt }
+      return { turnKey, status: status || 'completed', finishedAt, structuralOk: true }
     } catch {
       return null
     }
@@ -207,15 +224,15 @@ export class NotifyMonitor {
         const fastTurnUpdated = prev !== undefined && !prev.running && !nowRunning && row.updatedAt > prev.updatedAt
         if (stoppedRunning || fastTurnUpdated) {
           const info = this.inspectDshTurn(row.id)
-          if (info !== null) {
-            const genuinelyNew = stoppedRunning || (
+          if (info !== null && info.structuralOk) {
+            const genuinelyNew = (stoppedRunning || info.finishedAt >= this.gatewayStartedAt) &&
               info.turnKey !== lastTurnId &&
-              info.finishedAt >= this.gatewayStartedAt
-            )
+              this.lastNotifiedTurnKeyBySession.get(row.id) !== info.turnKey
             if (genuinelyNew) {
               lastTurnId = info.turnKey
               lastTurnStatus = info.status
               lastDoneAt = Date.now()
+              this.lastNotifiedTurnKeyBySession.set(row.id, info.turnKey)
               if (allowDispatch) {
                 void this.dispatchPush('done', row.id, row.title, info.turnKey, info.status)
               }
@@ -223,15 +240,18 @@ export class NotifyMonitor {
               lastTurnId = info.turnKey
               lastTurnStatus = info.status
             }
-          } else if (stoppedRunning) {
-            const fallbackKey = `idle:${String(row.updatedAt || Date.now())}`
-            lastTurnId = fallbackKey
-            lastTurnStatus = 'completed'
-            lastDoneAt = Date.now()
-            if (allowDispatch) {
-              void this.dispatchPush('done', row.id, row.title, fallbackKey, 'completed')
-            }
           }
+        }
+      } else {
+        // 外部引擎从运行中自然落定为空闲时同步刷新 lastTurnStatus，避免旧状态（如历史 interrupted）滞留
+        const extStopped = prev !== undefined && prev.running && !nowRunning
+        if (extStopped) {
+          const st = (row.lastTurnStatus && row.lastTurnStatus.trim() !== '') ? row.lastTurnStatus.trim() : 'completed'
+          lastTurnStatus = st
+          lastDoneAt = Date.now()
+          lastTurnId = `ext:${st}:${String(Math.floor(Date.now() / 20_000))}`
+        } else if (!nowRunning && row.lastTurnStatus && row.lastTurnStatus.trim() !== '' && lastTurnStatus === '') {
+          lastTurnStatus = row.lastTurnStatus.trim()
         }
       }
 
@@ -258,7 +278,17 @@ export class NotifyMonitor {
     const title = ev.title || prev?.title || '会话'
     if (ev.kind === 'done') {
       const status = ev.status || 'completed'
-      const turnKey = `ext:${status}:${String(Date.now())}`
+      const bucket = Math.floor(Date.now() / 20_000)
+      const turnKey = (ev.turnKey && ev.turnKey.trim() !== '')
+        ? ev.turnKey.trim()
+        : `ext:${status}:${String(bucket)}`
+      // 同一确定性 turnKey 绝不重复通知（跨时间窗口永久去重，直至下一轮真实新回复）
+      if (ev.turnKey && this.lastNotifiedTurnKeyBySession.get(ev.sessionId) === turnKey) {
+        return
+      }
+      if (ev.turnKey) {
+        this.lastNotifiedTurnKeyBySession.set(ev.sessionId, turnKey)
+      }
       this.setTracked(ev.sessionId, {
         running: false,
         asking: prev?.asking ?? false,
@@ -294,12 +324,21 @@ export class NotifyMonitor {
 
   enrichRows<T extends ObservableSessionRow>(rows: T[]): T[] {
     return rows.map((row) => {
+      if (row.running === true) {
+        return row
+      }
       const s = this.tracked.get(row.id)
       if (s === undefined || s.lastTurnId === '') return row
+      // 若外部驱动已给出更新后的完成态且晚于旧记录，优先采信驱动权威结果
+      const fresherBackendStatus =
+        row.lastTurnStatus
+        && row.lastTurnStatus.trim() !== ''
+        && s.lastDoneAt > 0
+        && row.updatedAt > s.lastDoneAt + 3000
       return {
         ...row,
         lastTurnId: s.lastTurnId,
-        lastTurnStatus: s.lastTurnStatus || undefined,
+        lastTurnStatus: (fresherBackendStatus ? row.lastTurnStatus : s.lastTurnStatus) || undefined,
         lastDoneAt: s.lastDoneAt > 0 ? s.lastDoneAt : undefined,
       }
     })
@@ -337,45 +376,77 @@ export class NotifyMonitor {
     if (!this.markDedupe(`${event}:${sessionId}:${dedupeKey}`)) {
       return
     }
-    const targets = pushTargets().filter((t) => t.enabled)
-    if (targets.length === 0) return
+    // 同一会话按事件类型强制冷却（done 25s / asking 15s），防止多步任务或双通路重复触发多条推送
+    const sessionCooldownMs = event === 'done' ? 25_000 : 15_000
+    const sessionKey = `${event}:${sessionId}`
+    const nowMs = Date.now()
+    const lastSent = this.lastPushBySession.get(sessionKey) ?? 0
+    if (nowMs - lastSent < sessionCooldownMs) {
+      return
+    }
+    this.lastPushBySession.set(sessionKey, nowMs)
+    while (this.lastPushBySession.size > MAX_DEDUPE) {
+      const oldest = this.lastPushBySession.keys().next().value
+      if (oldest === undefined) break
+      this.lastPushBySession.delete(oldest)
+    }
+    const rawTargets = pushTargets().filter((t) => t.enabled)
+    if (rawTargets.length === 0) return
 
     const phoneOnline = this.presence.online && (Date.now() - this.presence.updatedAt < PRESENCE_TTL_MS)
     if (phoneOnline && this.presence.activeSessionId === sessionId) {
       return
     }
 
-    const safeTitle = (title.trim() || '会话').slice(0, 32)
-    for (const target of targets) {
-      if (phoneOnline && target.bgOnly) {
-        continue
-      }
-      const isErr = status === 'error' || status === 'interrupted'
-      const pushTitle = event === 'asking'
-        ? '等你回答'
-        : (isErr ? '回合已结束' : '任务完成')
-      const pushBody = event === 'asking'
-        ? (target.showTitle ? `「${safeTitle}」有一个问题需要你确认` : '智能体有一个问题需要你确认，点开查看')
-        : (target.showTitle ? `「${safeTitle}」已经回复，点开看看` : '有一条智能体回复已完成，点开查看')
+    const seenTokens = new Set<string>()
+    const eligible = rawTargets.filter((target) => {
+      if (phoneOnline && target.bgOnly) return false
+      if (seenTokens.has(target.pushToken)) return false
+      seenTokens.add(target.pushToken)
+      return true
+    })
+    if (eligible.length === 0) return
 
-      await this.postToRelay(target.relayUrl, target.relaySecret, {
-        pushToken: target.pushToken,
-        event,
-        sessionId,
-        notifyId: notifyIdOf(sessionId),
-        title: pushTitle,
-        body: pushBody,
-        foregroundShow: false,
-        badgeAdd: 1,
-      })
-    }
+    const safeTitle = (title.trim() || '会话').slice(0, 32)
+    const isErr = status === 'error' || status === 'interrupted'
+    const pushTitle = event === 'asking'
+      ? '等你回答'
+      : (isErr ? '回合已结束' : '任务完成')
+
+    await Promise.allSettled(
+      eligible.map((target) => {
+        const pushBody = event === 'asking'
+          ? (target.showTitle ? `「${safeTitle}」有一个问题需要你确认` : '智能体有一个问题需要你确认，点开查看')
+          : (target.showTitle ? `「${safeTitle}」已经回复，点开看看` : '有一条智能体回复已完成，点开查看')
+
+        return this.postToRelay(
+          target.relayUrl,
+          target.relaySecret,
+          {
+            pushToken: target.pushToken,
+            event,
+            sessionId,
+            notifyId: notifyIdOf(sessionId),
+            title: pushTitle,
+            body: pushBody,
+            foregroundShow: false,
+            badgeAdd: 1,
+          },
+          target.deviceId,
+        )
+      }),
+    )
   }
 
   private async postToRelay(
     relayUrl: string,
     relaySecret: string,
     payload: Record<string, unknown>,
+    deviceId?: string,
   ): Promise<PushRelayResult> {
+    const devTag = (deviceId && deviceId.trim() !== '')
+      ? deviceId.trim().slice(0, 8)
+      : (typeof payload.pushToken === 'string' ? payload.pushToken.slice(0, 8) : '-')
     const cleanSecret = relaySecret.trim()
     if (cleanSecret.length < 32) {
       return {
@@ -406,19 +477,27 @@ export class NotifyMonitor {
       const hwCode = data?.hwCode !== undefined ? String(data.hwCode) : undefined
       const msg = String(data?.message ?? (res.ok ? 'ok' : `HTTP ${String(res.status)}`))
       if (res.ok && data?.ok === true) {
-        void record(this.deps.logFile, `push sent event=${String(payload.event)} id=${String(payload.notifyId)}`)
+        void record(this.deps.logFile, `push sent dev=${devTag} event=${String(payload.event)} id=${String(payload.notifyId)}`)
         return { ok: true, code, hwCode, requestId: data.requestId ? String(data.requestId) : undefined, message: '已发送后台测试推送' }
       }
-      if (code === 'invalid_token' && typeof payload.pushToken === 'string') {
+      const shouldPrune =
+        code === 'invalid_token'
+        || code === 'invalid_relay_secret'
+        || code === 'bad_token'
+        || code === 'missing_relay_secret'
+        || res.status === 401
+        || res.status === 403
+        || res.status === 410
+      if (shouldPrune && typeof payload.pushToken === 'string') {
         removePushTarget(payload.pushToken)
-        void record(this.deps.logFile, 'push removed invalid_token')
+        void record(this.deps.logFile, `push removed stale target dev=${devTag} code=${code || String(res.status)}`)
       } else {
-        void record(this.deps.logFile, `push relay failed code=${code} hw=${hwCode ?? '-'} msg=${msg}`)
+        void record(this.deps.logFile, `push relay failed dev=${devTag} code=${code} hw=${hwCode ?? '-'} msg=${msg}`)
       }
       return { ok: false, code, hwCode, message: msg }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      void record(this.deps.logFile, `push relay error: ${msg}`)
+      void record(this.deps.logFile, `push relay error dev=${devTag}: ${msg}`)
       return { ok: false, code: 'network_error', message: msg }
     }
   }
@@ -465,14 +544,19 @@ export class NotifyMonitor {
           : '尚未收到手机上传的 Push Token',
       }
     }
-    return await this.postToRelay(relayUrl || target.relayUrl, target.relaySecret, {
-      pushToken: target.pushToken,
-      event: 'test',
-      notifyId: 990002,
-      title: 'Agent Mobile 后台推送测试',
-      body: target.showTitle ? '若能收到此通知，说明 Push Kit 与云端中继通道已打通' : '收到一条后台推送测试消息',
-      foregroundShow: true,
-      badgeAdd: 0,
-    })
+    return await this.postToRelay(
+      relayUrl || target.relayUrl,
+      target.relaySecret,
+      {
+        pushToken: target.pushToken,
+        event: 'test',
+        notifyId: 990002,
+        title: 'Agent Mobile 后台推送测试',
+        body: target.showTitle ? '若能收到此通知，说明 Push Kit 与云端中继通道已打通' : '收到一条后台推送测试消息',
+        foregroundShow: true,
+        badgeAdd: 0,
+      },
+      target.deviceId,
+    )
   }
 }

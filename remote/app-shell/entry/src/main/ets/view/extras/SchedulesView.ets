@@ -1,7 +1,8 @@
 import { Api, HostTaskRow } from '../../common/Api';
 import { AppCtx } from '../../common/AppCtx';
+import { Mat } from '../../common/Mat';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState } from '../../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { Haptics } from '../../common/Haptics';
 import { Toast } from '../../common/Toast';
 import { GATEWAY_404_HINT, GATEWAY_404_TITLE, isGateway404 } from './ExtrasCommon';
@@ -22,8 +23,10 @@ export struct SchedulesView {
   api: Api = new Api('', '');
   @Prop @Watch('onReload') reloadTick: number = 0;
   @Prop topPad: number = 140;
+  onBusyChange: (busy: boolean) => void = () => {};
 
   @StorageLink('bottomInset') bottomInset: number = 20;
+  @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
 
   @State private busy: boolean = false;
@@ -80,6 +83,7 @@ export struct SchedulesView {
 
   private async loadSchedules(): Promise<void> {
     this.busy = true;
+    this.onBusyChange(true);
     this.missing404 = false;
     try {
       const list: HostTaskRow[] = await this.api.hostSchedules();
@@ -105,6 +109,7 @@ export struct SchedulesView {
       }
     } finally {
       this.busy = false;
+      this.onBusyChange(false);
     }
   }
 
@@ -155,141 +160,154 @@ export struct SchedulesView {
   }
 
   build() {
-    Scroll() {
-      Column() {
-        if (this.busy) {
-          Row({ space: 8 }) {
-            LoadingProgress().width(18).height(18).color(Tokens.accent)
-            Text('读取自动化任务...')
-              .fontSize(Tokens.fsFoot)
-              .fontColor(Tokens.dim2)
-          }
-          .width('100%')
-          .padding({ top: 8, bottom: 12 })
-        }
-
-        if (this.err !== '') {
-          Text(this.err)
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.err)
-            .width('100%')
-            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-            .backgroundColor(Tokens.surface)
-            .borderRadius(Tokens.rMd)
-            .margin({ bottom: 10 })
-        }
-
-        if (this.missing404) {
-          EmptyState({
-            icon: $r('app.media.ic_now'),
-            title: GATEWAY_404_TITLE,
-            hint: GATEWAY_404_HINT
-          })
-        } else if (this.taskVms.length === 0 && !this.busy && this.err === '') {
-          EmptyState({
-            icon: $r('app.media.ic_now'),
-            title: '这台电脑上还没有自动化任务',
-            hint: '在对话或电脑端创建的定时巡检、周期汇报任务会显示在这里'
-          })
-        } else {
-          ForEach(this.taskVms, (vm: TaskRowVm) => {
-            Column() {
-              Row() {
-                Text(vm.raw.title !== '' ? vm.raw.title : vm.raw.id)
-                  .fontSize(Tokens.fsBody)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(Tokens.fg)
-                  .layoutWeight(1)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(vm.raw.active ? '启用' : '已暂停')
-                  .fontSize(Tokens.fsCaption)
-                  .fontColor(vm.raw.active ? Tokens.accent : Tokens.dim2)
-                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                  .backgroundColor(vm.raw.active ? Tokens.accentGlass : Tokens.chip)
-                  .borderRadius(Tokens.rPill)
-                  .margin({ left: 8 })
-              }
-              .width('100%')
-              .alignItems(VerticalAlign.Top)
-
-              Row() {
-                Text(vm.kindLabel)
-                  .fontSize(Tokens.fsCaption)
-                  .fontColor(Tokens.dim2)
-                if (vm.whenLabel !== '') {
-                  Text(vm.whenLabel)
-                    .fontSize(Tokens.fsCaption)
-                    .fontColor(Tokens.dim2)
-                    .margin({ left: 8 })
-                }
-                Blank()
-
-                if (this.acting === vm.raw.id) {
-                  Text('处理中...')
-                    .fontSize(Tokens.fsFoot)
-                    .fontColor(Tokens.dim2)
-                } else {
-                  Text(vm.raw.active ? '暂停' : '恢复')
-                    .fontSize(Tokens.fsFoot)
-                    .fontColor(Tokens.accent)
-                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                    .backgroundColor(Tokens.accentGlass)
-                    .borderRadius(Tokens.rPill)
-                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-                    .onClick(() => {
-                      void this.act(vm.raw.id, vm.raw.active ? 'pause' : 'resume');
-                    })
-
-                  Text('立即运行')
-                    .fontSize(Tokens.fsFoot)
-                    .fontColor(Tokens.fg)
-                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                    .backgroundColor(Tokens.chip)
-                    .borderRadius(Tokens.rPill)
-                    .margin({ left: 6 })
-                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-                    .onClick(() => {
-                      void this.act(vm.raw.id, 'run');
-                    })
-
-                  Stack({ alignContent: Alignment.Center }) {
-                    Image($r('app.media.ic_trash'))
-                      .width(15)
-                      .height(15)
-                      .fillColor(Tokens.dim)
-                      .objectFit(ImageFit.Contain)
-                  }
-                  .width(30)
-                  .height(28)
-                  .margin({ left: 4 })
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-                  .onClick(() => {
-                    this.confirmDelete(vm.raw);
-                  })
-                }
-              }
-              .width('100%')
-              .margin({ top: 10 })
-              .alignItems(VerticalAlign.Center)
+    if (this.busy && this.taskVms.length === 0) {
+      PageLoadingState({
+        label: '正在读取自动化任务…',
+        fillHeight: true
+      })
+    } else {
+      Scroll() {
+        Column() {
+          if (this.busy) {
+            Row() {
+              InlineLoadingPill({ label: '正在刷新自动化任务…' })
             }
             .width('100%')
-            .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-            .margin({ bottom: 8 })
-            .backgroundColor(Tokens.surface)
-            .borderRadius(Tokens.rMd)
-            .border({ width: 1, color: Tokens.lineSoft })
-          }, (vm: TaskRowVm) => vm.key)
+            .justifyContent(FlexAlign.Center)
+            .margin({ bottom: 10 })
+          }
+
+          if (this.err !== '') {
+            Text(this.err)
+              .fontSize(Tokens.fsFoot)
+              .fontColor(Tokens.err)
+              .width('100%')
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .backgroundColor(Tokens.surface)
+              .borderRadius(Tokens.rMd)
+              .margin({ bottom: 10 })
+          }
+
+          if (this.missing404) {
+            EmptyState({
+              useSymbol: true,
+              symbol: $r('sys.symbol.clock_fill'),
+              title: GATEWAY_404_TITLE,
+              hint: GATEWAY_404_HINT
+            })
+          } else if (this.taskVms.length === 0 && !this.busy && this.err === '') {
+            EmptyState({
+              useSymbol: true,
+              symbol: $r('sys.symbol.clock_fill'),
+              title: '这台电脑上还没有自动化任务',
+              hint: '在对话或电脑端创建的定时巡检、周期汇报任务会显示在这里'
+            })
+          } else {
+            ForEach(this.taskVms, (vm: TaskRowVm) => {
+              Column() {
+                Row() {
+                  Text(vm.raw.title !== '' ? vm.raw.title : vm.raw.id)
+                    .fontSize(Tokens.fsBody)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Tokens.fg)
+                    .layoutWeight(1)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(vm.raw.active ? '启用' : '已暂停')
+                    .fontSize(Tokens.fsCaption)
+                    .fontColor(vm.raw.active ? Tokens.accent : Tokens.dim2)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .backgroundColor(vm.raw.active ? Tokens.accentGlass : Tokens.chip)
+                    .borderRadius(Tokens.rPill)
+                    .margin({ left: 8 })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Top)
+
+                Row() {
+                  Text(vm.kindLabel)
+                    .fontSize(Tokens.fsCaption)
+                    .fontColor(Tokens.dim2)
+                  if (vm.whenLabel !== '') {
+                    Text(vm.whenLabel)
+                      .fontSize(Tokens.fsCaption)
+                      .fontColor(Tokens.dim2)
+                      .margin({ left: 8 })
+                  }
+                  Blank()
+
+                  if (this.acting === vm.raw.id) {
+                    Row({ space: 6 }) {
+                      LoadingProgress()
+                        .width(14)
+                        .height(14)
+                        .color(Tokens.accent)
+                      Text('处理中…')
+                        .fontSize(Tokens.fsFoot)
+                        .fontColor(Tokens.dim2)
+                    }
+                    .alignItems(VerticalAlign.Center)
+                  } else {
+                    Text(vm.raw.active ? '暂停' : '恢复')
+                      .fontSize(Tokens.fsFoot)
+                      .fontColor(Tokens.accent)
+                      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                      .backgroundColor(Tokens.accentGlass)
+                      .borderRadius(Tokens.rPill)
+                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                      .onClick(() => {
+                        void this.act(vm.raw.id, vm.raw.active ? 'pause' : 'resume');
+                      })
+
+                    Text('立即运行')
+                      .fontSize(Tokens.fsFoot)
+                      .fontColor(Tokens.fg)
+                      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                      .backgroundColor(Tokens.chip)
+                      .borderRadius(Tokens.rPill)
+                      .margin({ left: 6 })
+                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                      .onClick(() => {
+                        void this.act(vm.raw.id, 'run');
+                      })
+
+                    Stack({ alignContent: Alignment.Center }) {
+                      SymbolGlyph($r('sys.symbol.trash_fill'))
+                        .fontSize(15)
+                        .fontColor([Tokens.dim])
+                    }
+                    .width(30)
+                    .height(28)
+                    .margin({ left: 4 })
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                    .onClick(() => {
+                      this.confirmDelete(vm.raw);
+                    })
+                  }
+                }
+                .width('100%')
+                .margin({ top: 10 })
+                .alignItems(VerticalAlign.Center)
+              }
+              .width('100%')
+              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+              .margin({ bottom: 8 })
+              .backgroundColor(Mat.cardBg(this.hdsOn))
+              .borderRadius(Tokens.rRow)
+              .border(Mat.cardBorder(this.hdsOn))
+              .shadow(Mat.rowShadow(this.hdsOn))
+            }, (vm: TaskRowVm) => vm.key)
+          }
         }
+        .width('100%')
+        .constraintSize({ maxWidth: 820 })
+        .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 820 })
-      .padding({ left: 16, right: 16, top: this.topPad, bottom: this.bottomInset + 32 })
-      .alignItems(HorizontalAlign.Start)
+      .height('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
     }
-    .width('100%')
-    .height('100%')
-    .align(Alignment.Top)
-    .scrollBar(BarState.Off)
   }
 }

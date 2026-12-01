@@ -1,7 +1,7 @@
 import { Api } from '../common/Api';
 import { Tokens } from '../common/Tokens';
 import { Motion } from '../common/Motion';
-import { PageHeader, TopFade } from '../common/Chrome';
+import { PageHeader } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
 import { ExtrasTabOpt } from './extras/ExtrasCommon';
 import { PluginsView } from './extras/PluginsView';
@@ -11,18 +11,21 @@ import { WorkspaceFilesView } from './extras/WorkspaceFilesView';
 import { GitChangesView } from './extras/GitChangesView';
 import { TerminalView } from './extras/TerminalView';
 import { LoopbackPreviewView } from './extras/LoopbackPreviewView';
+import { RemoteDesktopView } from './extras/RemoteDesktopView';
 
 const SESSION_MODES: ExtrasTabOpt[] = [
   { key: 'files', label: '文件', title: '工作区文件', subtitle: '浏览、上传、重命名与预览电脑工作区文件' },
   { key: 'git', label: 'Git', title: 'Git 变更', subtitle: '分支状态与红绿 Unified Diff 代码审阅' },
   { key: 'terminal', label: '终端', title: '工作区终端', subtitle: '受控远程交互式 Shell 与快捷指令' },
+  { key: 'rd', label: '桌面', title: '远程桌面', subtitle: '查看并操控电脑屏幕、剪贴板与窗口切换' },
   { key: 'preview', label: '预览', title: '本机服务预览', subtitle: '实时内嵌预览电脑端白名单 localhost 端口' },
   { key: 'team', label: '团队', title: '智能体团队', subtitle: '多智能体协作开关、成员与任务板进度' }
 ];
 
 const GLOBAL_MODES: ExtrasTabOpt[] = [
   { key: 'plugins', label: '插件', title: '电脑端插件', subtitle: '管理宿主插件启停与动态参数配置' },
-  { key: 'schedules', label: '定时', title: '自动化任务', subtitle: '查看、启停或立即执行电脑端计划任务' }
+  { key: 'schedules', label: '定时', title: '自动化任务', subtitle: '查看、启停或立即执行电脑端计划任务' },
+  { key: 'rd', label: '桌面', title: '远程桌面', subtitle: '查看并操控电脑屏幕、剪贴板与窗口切换' }
 ];
 
 /**
@@ -35,8 +38,10 @@ const GLOBAL_MODES: ExtrasTabOpt[] = [
 export struct ExtrasPanel {
   @Prop @Watch('onExternalMode') mode: string = 'plugins';
   @Prop sessionId: string = '';
+  @Prop exitRdTick: number = 0;
   api: Api = new Api('', '');
   onExit: () => void = () => {};
+  onRdFullscreen: (v: boolean) => void = () => {};
 
   @StorageLink('topInset') topInset: number = 40;
   @StorageLink('bottomInset') bottomInset: number = 20;
@@ -45,6 +50,8 @@ export struct ExtrasPanel {
 
   @State private curMode: string = 'plugins';
   @State private reloadTick: number = 0;
+  @State private childBusy: boolean = false;
+  @State private rdFullscreen: boolean = false;
 
   aboutToAppear(): void {
     this.curMode = this.resolveValidMode(this.mode);
@@ -53,11 +60,23 @@ export struct ExtrasPanel {
   onExternalMode(): void {
     const resolved: string = this.resolveValidMode(this.mode);
     if (resolved !== this.curMode) {
+      this.setRdFullscreen(false);
       this.curMode = resolved;
     }
   }
 
+  private setRdFullscreen(v: boolean): void {
+    if (this.rdFullscreen === v) {
+      return;
+    }
+    this.rdFullscreen = v;
+    this.onRdFullscreen(v);
+  }
+
   private showModeSwitcher(): boolean {
+    if (this.curMode === 'rd' && this.rdFullscreen) {
+      return false;
+    }
     return this.sessionId !== '' && this.curMode !== 'plugins' && this.curMode !== 'schedules';
   }
 
@@ -66,7 +85,7 @@ export struct ExtrasPanel {
   }
 
   private resolveValidMode(raw: string): string {
-    if (raw === 'plugins' || raw === 'schedules') {
+    if (raw === 'plugins' || raw === 'schedules' || raw === 'rd') {
       return raw;
     }
     const list: ExtrasTabOpt[] = this.availableModes();
@@ -113,6 +132,7 @@ export struct ExtrasPanel {
       return;
     }
     Haptics.tap();
+    this.childBusy = false;
     this.curMode = next;
   }
 
@@ -189,6 +209,26 @@ export struct ExtrasPanel {
         .height('100%')
         .backgroundColor(this.themeBg)
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
+      } else if (this.curMode === 'rd') {
+        Column() {
+          RemoteDesktopView({
+            api: this.api,
+            reloadTick: this.reloadTick,
+            exitTick: this.exitRdTick,
+            topPad: this.rdFullscreen ? 0 : this.contentTopPad(),
+            onFullscreenChange: (v: boolean) => {
+              this.setRdFullscreen(v);
+            },
+            onIdleExit: () => {
+              this.setRdFullscreen(false);
+              this.onExit();
+            }
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.rdFullscreen ? '#0B0E14' : this.themeBg)
+        .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
       } else if (this.curMode === 'preview' && this.sessionId !== '') {
         Column() {
           LoopbackPreviewView({
@@ -219,7 +259,10 @@ export struct ExtrasPanel {
           SchedulesView({
             api: this.api,
             reloadTick: this.reloadTick,
-            topPad: this.contentTopPad()
+            topPad: this.contentTopPad(),
+            onBusyChange: (b: boolean): void => {
+              this.childBusy = b;
+            }
           })
         }
         .width('100%')
@@ -231,7 +274,10 @@ export struct ExtrasPanel {
           PluginsView({
             api: this.api,
             reloadTick: this.reloadTick,
-            topPad: this.contentTopPad()
+            topPad: this.contentTopPad(),
+            onBusyChange: (b: boolean): void => {
+              this.childBusy = b;
+            }
           })
         }
         .width('100%')
@@ -240,41 +286,38 @@ export struct ExtrasPanel {
         .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
       }
 
-      // 顶部渐隐层
-      Column() {
-        TopFade({ fadeHeight: this.showModeSwitcher() ? (this.topInset + 108) : (this.topInset + 68) })
-      }
-      .width('100%')
-      .hitTestBehavior(HitTestMode.None)
-
-      // 统一顶栏（仅会话工作区工具显示横向切换胶囊栏，插件与自动化任务保持独立）
-      Column() {
+      // 统一顶栏（远程桌面横屏全屏时隐藏，释放全部画面空间）
+      if (!(this.curMode === 'rd' && this.rdFullscreen)) {
         Column() {
-          PageHeader({
-            title: this.title(),
-            subtitle: this.subtitle(),
-            padTop: true,
-            subPageDepth: 2,
-            rightKind: 'glyph',
-            rightGlyph: '\u21bb',
-            onBack: () => {
-              this.onExit();
-            },
-            onRight: () => {
-              this.reloadCurrent();
-            }
-          })
+          Column() {
+            PageHeader({
+              title: this.title(),
+              subtitle: this.subtitle(),
+              padTop: true,
+              subPageDepth: 2,
+              rightKind: 'glyph',
+              rightGlyph: '\u21bb',
+              rightBusy: this.childBusy,
+              onBack: () => {
+                this.setRdFullscreen(false);
+                this.onExit();
+              },
+              onRight: () => {
+                this.reloadCurrent();
+              }
+            })
 
-          if (this.showModeSwitcher()) {
-            this.modeSwitcherBar()
+            if (this.showModeSwitcher()) {
+              this.modeSwitcherBar()
+            }
           }
+          .width('100%')
+          .constraintSize({ maxWidth: 860 })
+          .padding({ left: 16, right: 16 })
         }
         .width('100%')
-        .constraintSize({ maxWidth: 860 })
-        .padding({ left: 16, right: 16 })
+        .alignItems(HorizontalAlign.Center)
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')

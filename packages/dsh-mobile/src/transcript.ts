@@ -19,6 +19,8 @@ import {
   cloneTaskSteps,
   normalizeTaskStatus,
   parseTaskStepArray,
+  settleTasksOnTurnEnd,
+  shouldResetTasksOnNewUserTurn,
   type TaskStep,
 } from './task-steps.ts'
 
@@ -424,6 +426,7 @@ interface SessionFoldEntry {
   teamTasks: Map<string, Record<string, unknown>>
   // 统一步骤/任务清单（来自 DSH `todo/write` 事件与 todo/task 类工具调用）
   todoSteps: TaskStep[]
+  todoShadowSteps: TaskStep[]
   // 活跃上下文窗口分类估算（在每次 compaction/summary 时重置）
   windowBuckets: ContextRawBuckets
   lastContextWindow: number
@@ -466,6 +469,7 @@ function createEmptyFoldEntry(size: number, mtimeMs: number, headLen: number, fi
     teamMembers: new Map(),
     teamTasks: new Map(),
     todoSteps: [],
+    todoShadowSteps: [],
     windowBuckets: createEmptyContextBuckets(),
     lastContextWindow: 0,
     lastContextModel: '',
@@ -605,7 +609,9 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
   if (type === 'todo/write') {
     const rawTodos = ev.data?.todos ?? ev.data?.steps ?? ev.data?.items
     if (Array.isArray(rawTodos)) {
-      entry.todoSteps = parseTaskStepArray(rawTodos)
+      const parsed = parseTaskStepArray(rawTodos)
+      entry.todoSteps = parsed
+      entry.todoShadowSteps = cloneTaskSteps(parsed)
     }
     return
   }
@@ -690,6 +696,17 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
     } else {
       entry.lastErr = null
     }
+    const isAborted =
+      entry.lastTurn === 'cancelled'
+      || entry.lastTurn === 'interrupted'
+      || entry.lastTurn === 'aborted'
+    if (isAborted) {
+      entry.todoSteps = []
+    } else {
+      const cleanEnd = errText === '' && entry.lastTurn !== 'error'
+      entry.todoSteps = settleTasksOnTurnEnd(entry.todoSteps, cleanEnd)
+      entry.todoShadowSteps = cloneTaskSteps(entry.todoSteps)
+    }
     const row = entry.turnReplyAt >= 0 ? entry.messages[entry.turnReplyAt] : undefined
     if (row !== undefined) {
       // 若本轮最后几跳是纯工具调用而未再发新文本，将其思考与工具并入本轮最后一条可见回复。
@@ -744,8 +761,12 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
       entry.skillToolCalls.add(callId)
     }
     if (name !== '') {
-      const mut = applyTaskToolCall(entry.todoSteps, name, rawArgs)
-      if (mut.changed) entry.todoSteps = mut.tasks
+      const base = entry.todoSteps.length > 0 ? entry.todoSteps : entry.todoShadowSteps
+      const mut = applyTaskToolCall(base, name, rawArgs)
+      if (mut.changed) {
+        entry.todoSteps = mut.tasks
+        entry.todoShadowSteps = cloneTaskSteps(mut.tasks)
+      }
     }
     return
   }
@@ -800,6 +821,26 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
     if (text.startsWith('<system-reminder>')) {
       entry.windowBuckets.system += estimateTextTokens(text)
       return
+    }
+    if (entry.todoSteps.length > 0) {
+      if (shouldResetTasksOnNewUserTurn(entry.todoSteps)) {
+        entry.todoShadowSteps = []
+      }
+      entry.todoSteps = []
+    }
+    if (entry.teamTasks.size > 0) {
+      let hasActiveTeamTask = false
+      for (const t of entry.teamTasks.values()) {
+        if (t.status === 'deleted') continue
+        const norm = normalizeTaskStatus(t.status)
+        if (norm === 'in_progress') {
+          hasActiveTeamTask = true
+          break
+        }
+      }
+      if (!hasActiveTeamTask) {
+        entry.teamTasks.clear()
+      }
     }
     const images = imagesOf(ev.data?.content)
     entry.windowBuckets.user += estimateTextTokens(text) + images.length * 258

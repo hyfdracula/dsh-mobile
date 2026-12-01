@@ -8,6 +8,7 @@
 
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 
 /** One image part, already base64-encoded, ready for `POST …/images`. */
@@ -19,6 +20,96 @@ export interface ImagePart {
 
 /** Largest single image we allow through; the server caps the batch too. */
 const MAX_IMAGE_BYTES: number = 12 * 1024 * 1024;
+/** Compress large camera/gallery photos above 600 KB so cellular uploads stay fast and reliable. */
+const COMPRESS_TRIGGER_BYTES: number = 600 * 1024;
+const COMPRESS_MAX_DIM: number = 2048;
+const COMPRESS_SOFT_TARGET_BYTES: number = 1536 * 1024;
+
+interface CompressedResult {
+  bytes: Uint8Array;
+  mediaType: string;
+  name: string;
+}
+
+function replaceExtJpg(name: string): string {
+  const dot: number = name.lastIndexOf('.');
+  if (dot > 0) {
+    return name.slice(0, dot) + '.jpg';
+  }
+  return name + '.jpg';
+}
+
+/**
+ * 对超大相册/相机图片（非 GIF 且 > 600 KB）自动按长边 2048px + JPEG 质量压缩，
+ * 将动辄 4~10 MB 的原图降至 ~300~800 KB，大幅缩短移动网络公网上传耗时并避免超时。
+ */
+async function compressIfNeeded(rawBuf: ArrayBuffer, rawLen: number, mediaType: string,
+  name: string): Promise<CompressedResult> {
+  const fallback: CompressedResult = {
+    bytes: new Uint8Array(rawBuf, 0, rawLen),
+    mediaType: mediaType,
+    name: name
+  };
+  if (mediaType === 'image/gif' || rawLen <= COMPRESS_TRIGGER_BYTES) {
+    return fallback;
+  }
+  let src: image.ImageSource | null = null;
+  let pm: image.PixelMap | null = null;
+  let packer: image.ImagePacker | null = null;
+  try {
+    const exactBuf: ArrayBuffer = rawLen === rawBuf.byteLength ? rawBuf : rawBuf.slice(0, rawLen);
+    src = image.createImageSource(exactBuf);
+    const info: image.ImageInfo = await src.getImageInfo();
+    const w: number = info.size.width;
+    const h: number = info.size.height;
+    if (w <= 0 || h <= 0) {
+      return fallback;
+    }
+    const maxSide: number = w > h ? w : h;
+    const decOpts: image.DecodingOptions = {};
+    if (maxSide > COMPRESS_MAX_DIM) {
+      const scale: number = COMPRESS_MAX_DIM / maxSide;
+      const targetW: number = Math.max(1, Math.round(w * scale));
+      const targetH: number = Math.max(1, Math.round(h * scale));
+      decOpts.desiredSize = { width: targetW, height: targetH };
+    }
+    pm = await src.createPixelMap(decOpts);
+    packer = image.createImagePacker();
+    let packed: ArrayBuffer = await packer.packToData(pm, { format: 'image/jpeg', quality: 84 });
+    if (packed.byteLength > COMPRESS_SOFT_TARGET_BYTES) {
+      const smaller: ArrayBuffer = await packer.packToData(pm, { format: 'image/jpeg', quality: 72 });
+      if (smaller.byteLength > 0 && smaller.byteLength < packed.byteLength) {
+        packed = smaller;
+      }
+    }
+    if (packed.byteLength > 0 && packed.byteLength < rawLen) {
+      return {
+        bytes: new Uint8Array(packed),
+        mediaType: 'image/jpeg',
+        name: replaceExtJpg(name)
+      };
+    }
+    return fallback;
+  } catch (_e) {
+    return fallback;
+  } finally {
+    if (packer !== null) {
+      try {
+        await packer.release();
+      } catch (_e1) {}
+    }
+    if (pm !== null) {
+      try {
+        await pm.release();
+      } catch (_e2) {}
+    }
+    if (src !== null) {
+      try {
+        await src.release();
+      } catch (_e3) {}
+    }
+  }
+}
 
 /** Map a file extension onto one of the media types the server accepts. */
 function mediaTypeOf(uri: string): string {
@@ -66,9 +157,11 @@ async function readOne(uri: string): Promise<ImagePart | undefined> {
     if (offset <= 0) {
       return undefined;
     }
-    const bytes: Uint8Array = new Uint8Array(buf, 0, offset);
-    const data: string = new util.Base64Helper().encodeToStringSync(bytes);
-    return { mediaType: mediaTypeOf(uri), data: data, name: nameOf(uri) };
+    const rawType: string = mediaTypeOf(uri);
+    const rawName: string = nameOf(uri);
+    const res: CompressedResult = await compressIfNeeded(buf, offset, rawType, rawName);
+    const data: string = new util.Base64Helper().encodeToStringSync(res.bytes);
+    return { mediaType: res.mediaType, data: data, name: res.name };
   } finally {
     try {
       await fileIo.close(file);

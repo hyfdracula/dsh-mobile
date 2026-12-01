@@ -39,7 +39,7 @@ export struct ChangelogPanel {
     this.showDevEntries = this.isDevBuild;
     this.resetExpandedToRecent();
 
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;

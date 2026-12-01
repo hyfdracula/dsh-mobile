@@ -170,6 +170,30 @@ export class Pairing {
     return { base: Pairing.normalizeBase(base), code: code, alts: alts };
   }
 
+  private static sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
+  private static isRetryableHttpsFailure(msg: string): boolean {
+    const low: string = msg.toLowerCase();
+    return low.indexOf('http 502') >= 0 ||
+      low.indexOf('http 503') >= 0 ||
+      low.indexOf('http 504') >= 0 ||
+      low.indexOf('http 530') >= 0 ||
+      msg.indexOf('隧道') >= 0 ||
+      low.indexOf('timeout') >= 0 ||
+      low.indexOf('timed out') >= 0 ||
+      low.indexOf('eof') >= 0 ||
+      low.indexOf('reset') >= 0 ||
+      low.indexOf('2300028') >= 0 ||
+      low.indexOf('2300052') >= 0 ||
+      low.indexOf('2300056') >= 0;
+  }
+
   private static async req(base: string, path: string, method: string, payload: string): Promise<RawResp> {
     const client = http.createHttp();
     const t0: number = Date.now();
@@ -178,8 +202,8 @@ export class Pairing {
       const opts: http.HttpRequestOptions = {
         method: method === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET,
         header: { 'Content-Type': 'application/json' },
-        connectTimeout: isHttps ? 4000 : 2200,
-        readTimeout: 6000,
+        connectTimeout: isHttps ? 8000 : 2500,
+        readTimeout: isHttps ? 10000 : 6000,
         expectDataType: http.HttpDataType.STRING
       };
       if (method === 'POST') {
@@ -198,9 +222,28 @@ export class Pairing {
     }
   }
 
-  /** 探一台电脑：拿到名字、版本与它对外的局域网地址。 */
+  /** 探一台电脑：拿到名字、版本与它对外的局域网地址；公网隧道瞬时 502/503/504 或超时自动退避重试一次。 */
   static async info(base: string): Promise<PairInfo> {
-    const r = await Pairing.req(Pairing.normalizeBase(base), '/api/pair/info', 'GET', '');
+    const norm: string = Pairing.normalizeBase(base);
+    const isHttps: boolean = norm.toLowerCase().startsWith('https://');
+    let r: RawResp;
+    try {
+      r = await Pairing.req(norm, '/api/pair/info', 'GET', '');
+      if (isHttps && (r.status === 502 || r.status === 503 || r.status === 504 || r.status === 530)) {
+        LinkLog.record('PAIR', 'pair/info retry after HTTP ' + String(r.status));
+        await Pairing.sleep(1500);
+        r = await Pairing.req(norm, '/api/pair/info', 'GET', '');
+      }
+    } catch (e) {
+      const msg: string = (e as Error).message ?? '';
+      if (isHttps && Pairing.isRetryableHttpsFailure(msg)) {
+        LinkLog.record('PAIR', 'pair/info retry after err: ' + msg);
+        await Pairing.sleep(1500);
+        r = await Pairing.req(norm, '/api/pair/info', 'GET', '');
+      } else {
+        throw new Error(msg !== '' ? msg : 'network error');
+      }
+    }
     if (r.status < 200 || r.status >= 300) {
       throw new Error('这台电脑没有开启手机连接（HTTP ' + r.status + '）');
     }
@@ -226,7 +269,9 @@ export class Pairing {
   static async claimAny(bases: readonly string[], code: string,
     onStage?: (stage: number, detail: string) => void): Promise<PairClaim> {
     const tried: string[] = [];
+    const retryHttps: string[] = [];
     let last: string = '';
+    let tunnelHint: string = '';
     for (let i = 0; i < bases.length; i++) {
       const one = Pairing.normalizeBase(bases[i]);
       if (one === '' || tried.indexOf(one) >= 0) {
@@ -243,19 +288,62 @@ export class Pairing {
         }
         return res;
       } catch (e) {
-        const msg = (e as Error).message;
+        const msg = (e as Error).message ?? '';
         if (e instanceof PairError) {
           // 对面答了：说明路是通的，把这个答复原样交给界面，别去撞下一个地址
           console.info('DSH_PAIR reject ' + one + ' status=' + e.status);
           throw new PairError(e.status, e.message);
         }
         last = msg;
+        if (one.toLowerCase().startsWith('https://')) {
+          if (msg.indexOf('隧道') >= 0 || msg.indexOf('HTTP 5') >= 0) {
+            tunnelHint = msg;
+          }
+          if (Pairing.isRetryableHttpsFailure(msg) && retryHttps.indexOf(one) < 0) {
+            retryHttps.push(one);
+          }
+        }
         console.info('DSH_PAIR unreachable ' + one + ' :: ' + msg);
       }
     }
+    if (retryHttps.length > 0) {
+      if (onStage !== undefined) {
+        onStage(0, '公网通道瞬时波动，1.5 秒后自动重试…');
+      }
+      LinkLog.record('PAIR', 'https transient retry count=' + String(retryHttps.length));
+      await Pairing.sleep(1500);
+      for (let i = 0; i < retryHttps.length; i++) {
+        const one: string = retryHttps[i];
+        try {
+          const res: PairClaim = await Pairing.claim(one, code);
+          if (onStage !== undefined) {
+            onStage(1, '通道已连通，正在校验安全身份…');
+          }
+          return res;
+        } catch (e) {
+          const msg = (e as Error).message ?? '';
+          if (e instanceof PairError) {
+            console.info('DSH_PAIR reject(retry) ' + one + ' status=' + e.status);
+            throw new PairError(e.status, e.message);
+          }
+          last = msg;
+          if (msg.indexOf('隧道') >= 0 || msg.indexOf('HTTP 5') >= 0) {
+            tunnelHint = msg;
+          }
+          console.info('DSH_PAIR retry unreachable ' + one + ' :: ' + msg);
+        }
+      }
+    }
+    if (tunnelHint !== '') {
+      throw new Error(
+        '暂时连不上电脑（已尝试 ' + String(tried.length) + ' 条通道）：' + tunnelHint +
+          '。若在局域网内，请确认手机与电脑连接同一 Wi-Fi 且未被路由器隔离。'
+      );
+    }
+    const reasonSuffix: string = last !== '' ? ('（' + last + '）') : '';
     throw new Error(
-      '暂时连不上电脑（已自动尝试 ' + tried.length + ' 条通道）。' +
-        '请确认电脑上的 DSH 正在运行，网络畅通后点击下方「重新连接」即可。'
+      '暂时连不上电脑（已尝试 ' + String(tried.length) + ' 条通道）' + reasonSuffix + '。' +
+        '请确认电脑上的 DSH 正在运行且手机与电脑网络互通后，点击下方「重新连接」。'
     );
   }
 
@@ -292,17 +380,36 @@ export class Pairing {
     throw new PairError(r.status, '配对失败（HTTP ' + r.status + '）');
   }
 
-  /** 向电脑端发起远程配对申请：返回 4 位人工核对码及轮询凭据。 */
+  /** 向电脑端发起远程配对申请：返回 4 位人工核对码及轮询凭据；公网隧道瞬时 502/503/504 或超时自动退避重试一次。 */
   static async requestRemotePair(base: string, deviceName: string): Promise<RemotePairStartResp> {
     const norm: string = Pairing.normalizeBase(base);
     const body: RemoteReqBody = { deviceName: deviceName };
-    const r: RawResp = await Pairing.req(norm, '/api/pair/remote/request', 'POST', JSON.stringify(body));
+    const payload: string = JSON.stringify(body);
+    const isHttps: boolean = norm.toLowerCase().startsWith('https://');
+    let r: RawResp;
+    try {
+      r = await Pairing.req(norm, '/api/pair/remote/request', 'POST', payload);
+      if (isHttps && (r.status === 502 || r.status === 503 || r.status === 504 || r.status === 530)) {
+        LinkLog.record('PAIR', 'remote/request retry after HTTP ' + String(r.status));
+        await Pairing.sleep(1500);
+        r = await Pairing.req(norm, '/api/pair/remote/request', 'POST', payload);
+      }
+    } catch (e) {
+      const msg: string = (e as Error).message ?? '';
+      if (isHttps && Pairing.isRetryableHttpsFailure(msg)) {
+        LinkLog.record('PAIR', 'remote/request retry after err: ' + msg);
+        await Pairing.sleep(1500);
+        r = await Pairing.req(norm, '/api/pair/remote/request', 'POST', payload);
+      } else {
+        throw new Error(msg !== '' ? msg : 'network error');
+      }
+    }
     let o: RemotePairStartResp;
     try {
       o = JSON.parse(r.body) as RemotePairStartResp;
     } catch (e) {
       if (r.status === 530 || r.status === 502 || r.status === 503 || r.status === 504) {
-        throw new PairError(r.status, '公网隧道暂时离线（HTTP ' + String(r.status) + '），请确认电脑端 Cloudflare 隧道正在运行并稍后重试');
+        throw new PairError(r.status, '公网隧道暂时离线（HTTP ' + String(r.status) + '），请确认电脑端公网隧道正在运行并稍后重试');
       }
       throw new PairError(r.status, '无法解析电脑返回（HTTP ' + String(r.status) + '），请确认地址正确且电脑网关已更新');
     }

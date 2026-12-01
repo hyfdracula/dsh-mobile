@@ -1,6 +1,7 @@
 import preferences from '@ohos.data.preferences';
 import ConfigurationConstant from '@ohos.app.ability.ConfigurationConstant';
 import { Configuration } from '@ohos.app.ability.Configuration';
+import { image } from '@kit.ImageKit';
 import { HdsNavDestination } from '@kit.UIDesignKit';
 import { Api } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
@@ -8,10 +9,11 @@ import { AppIcon, ICON_DARK } from '../common/AppIcon';
 import { isLanUrl } from '../common/ApiUtil';
 import { Tokens } from '../common/Tokens';
 import { ChatParam } from '../common/Types';
-import { applyTheme, resolveDark, THEME_AUTO } from '../common/Theme';
+import { applyTheme, bumpThemeRevNow, markThemeTransition, resolveDark, THEME_AUTO } from '../common/Theme';
 import { LegalDocKind } from '../common/LegalDocs';
 import { LegalSheet } from '../view/LegalSheet';
 import { ChatPage } from '../view/ChatPage';
+import { ExtrasPanel } from '../view/ExtrasPanel';
 import { PresetsPage } from '../view/PresetsPage';
 import { PairPage } from '../view/PairPage';
 import { ShellPage } from '../view/ShellPage';
@@ -44,6 +46,7 @@ struct Index {
   @StorageLink('bigImgGeoId') bigImgGeoId: string = '';
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('themeBg') themeBg: string = Tokens.bg;
+  @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('themeRev') themeRev: number = 0;
   @StorageLink('sysConfigTick') @Watch('onSysConfigTick') sysConfigTick: number = 0;
   @StorageLink('netBearerTick') @Watch('onNetBearerTick') netBearerTick: number = 0;
@@ -54,6 +57,13 @@ struct Index {
   @State private token: string = DEFAULT_TOKEN;
   @State private api: Api = new Api(DEFAULT_BASE, DEFAULT_TOKEN, LAN_BASE);
   @State private themeMode: string = THEME_AUTO;
+  /** 深浅主题平滑溶解过渡幕布：在后台原生 Ace 色彩与组件树重构期间无缝承接旧帧，再柔和淡出 */
+  @State private themeVeilOn: boolean = false;
+  @State private themeVeilOpacity: number = 0;
+  @State private themeVeilSnap: image.PixelMap | null = null;
+  @State private themeVeilBg: string = Tokens.bg;
+  private themeSwapSeq: number = 0;
+  private themeSwapTimers: number[] = [];
   /** 网络策略：auto（自动）/ lan（仅局域网）/ wan（仅公网）。 */
   @State private netMode: string = 'auto';
   /** 当前连着的电脑名字（多台电脑共用同一套界面，切换时整体换地址与令牌）。 */
@@ -65,6 +75,8 @@ struct Index {
   @State private privacyAccepted: boolean = false;
   @State private legalKind: LegalDocKind = 'privacy';
   @State private legalOpen: boolean = false;
+  @State private rdFullscreen: boolean = false;
+  @State private rdFsExitTick: number = 0;
   /** 每次重建导航栈自增，40ms 延迟里若已变化就放弃回填 */
   private navRev: number = 0;
   /** 在线心跳定时器，-1 表示没在跑 */
@@ -98,16 +110,147 @@ struct Index {
     this.sendPresenceOnce();
   }
 
+  private clearThemeSwapTimers(): void {
+    for (let i = 0; i < this.themeSwapTimers.length; i++) {
+      clearTimeout(this.themeSwapTimers[i]);
+    }
+    this.themeSwapTimers = [];
+  }
+
+  private releaseThemeSnap(): void {
+    if (this.themeVeilSnap !== null) {
+      const old: image.PixelMap = this.themeVeilSnap;
+      this.themeVeilSnap = null;
+      try {
+        void old.release();
+      } catch (_e) {
+      }
+    }
+  }
+
+  /**
+   * 统一平滑切换深浅主题：
+   * 1) 若有效深浅色未变（例如仅更新模式标签或等待异步系统回调），直接静默落定、零闪烁；
+   * 2) 后台切深浅色时静默原地更新，回到前台即 100% 匹配系统色与原生液态玻璃；
+   * 3) 前台切深浅色时先同步抓取上一帧 GPU 快照铺满顶层，再通知系统 setColorMode 并等待
+   *    Ace UpdateConfiguration（约 46ms）落定后再重建外壳与导航栈，最后 260ms 柔和淡出旧帧，
+   *    彻底消除半黑半白材质错位、设置子页被踢回根目录与卡片重新绽放跳闪。
+   */
+  private performThemeSwitch(mode: string, sysDark: boolean, trustSysDark: boolean): void {
+    const prevDark: boolean = Tokens.isDark;
+    const prevBg: string = Tokens.bg;
+    const nextDark: boolean = resolveDark(mode, sysDark);
+    if (nextDark === prevDark) {
+      applyTheme(mode, sysDark, trustSysDark, false);
+      return;
+    }
+    this.themeSwapSeq++;
+    const seq: number = this.themeSwapSeq;
+    this.clearThemeSwapTimers();
+
+    const isBg: boolean = AppStorage.get<boolean>('appFg') === false;
+    if (isBg || !this.cfgLoaded) {
+      markThemeTransition(900);
+      applyTheme(mode, sysDark, trustSysDark, true);
+      const tBg: number = setTimeout(() => {
+        if (seq !== this.themeSwapSeq) {
+          return;
+        }
+        bumpThemeRevNow();
+        this.rebuildNav(true);
+      }, 56);
+      this.themeSwapTimers.push(tBg);
+      return;
+    }
+
+    this.releaseThemeSnap();
+    this.themeVeilBg = prevBg;
+    try {
+      this.themeVeilSnap = this.getUIContext().getComponentSnapshot().getSync('app_theme_root', {
+        waitUntilRenderFinished: false
+      });
+    } catch (_e) {
+      this.themeVeilSnap = null;
+    }
+    this.themeVeilOpacity = 1;
+    this.themeVeilOn = true;
+    markThemeTransition(1200);
+
+    // 帧 1（16ms）：旧帧快照已在 Rosen GPU 上屏后下发 setColorMode 与调色板更新
+    const tApply: number = setTimeout(() => {
+      if (seq !== this.themeSwapSeq) {
+        return;
+      }
+      applyTheme(mode, sysDark, trustSysDark, true);
+    }, 16);
+    this.themeSwapTimers.push(tApply);
+
+    // 帧 2（76ms）：等待 HarmonyOS 原生 Ace UpdateConfiguration 完成（约 46ms），再挂载全新外壳与子页
+    const tRebuild: number = setTimeout(() => {
+      if (seq !== this.themeSwapSeq) {
+        return;
+      }
+      bumpThemeRevNow();
+      this.rebuildNav(true);
+    }, 76);
+    this.themeSwapTimers.push(tRebuild);
+
+    // 帧 3（140ms）：新主题页面与原生 HDS 液态玻璃已完成首帧绘制，柔和溶解淡出旧帧快照
+    const tFade: number = setTimeout(() => {
+      if (seq !== this.themeSwapSeq) {
+        return;
+      }
+      try {
+        this.getUIContext().animateTo({ duration: 260, curve: Curve.EaseInOut }, () => {
+          this.themeVeilOpacity = 0;
+        });
+      } catch (_e) {
+        this.themeVeilOpacity = 0;
+      }
+    }, 140);
+    this.themeSwapTimers.push(tFade);
+
+    // 帧 4（430ms）：溶解结束，卸载幕布并释放 PixelMap 显存
+    const tDone: number = setTimeout(() => {
+      if (seq !== this.themeSwapSeq) {
+        return;
+      }
+      this.themeVeilOn = false;
+      this.themeVeilOpacity = 0;
+      this.releaseThemeSnap();
+    }, 430);
+    this.themeSwapTimers.push(tDone);
+  }
+
   private onSysConfigTick(): void {
     if (this.themeMode !== THEME_AUTO) {
       return;
     }
-    const nextDark: boolean = resolveDark(this.themeMode, this.systemDark());
+    const sysDarkNow: boolean = this.systemDark();
+    const nextDark: boolean = resolveDark(this.themeMode, sysDarkNow);
     if (nextDark !== Tokens.isDark) {
-      this.applyThemeNow();
-      AppStorage.setOrCreate('settingsBack', Date.now());
-      AppStorage.setOrCreate('settingsSub', '');
-      this.rebuildNav();
+      this.performThemeSwitch(this.themeMode, sysDarkNow, true);
+    }
+  }
+
+  /**
+   * 回到前台时兜底校准一次系统深浅色，避免在系统设置页或锁屏期间切换深浅色后与原生材质脱节。
+   */
+  private reconcileSystemThemeOnForeground(): void {
+    if (this.themeMode !== THEME_AUTO) {
+      return;
+    }
+    try {
+      const cfg: Configuration = AppCtx.ability().config;
+      if (cfg.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
+        cfg.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
+        const isDark: boolean = cfg.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+        AppStorage.setOrCreate('sysDark', isDark);
+        if (isDark !== Tokens.isDark) {
+          this.performThemeSwitch(this.themeMode, isDark, true);
+        }
+      }
+    } catch (_e) {
     }
   }
 
@@ -126,6 +269,7 @@ struct Index {
       AppStorage.setOrCreate('fgProbe', Date.now());
     }
     AppStorage.setOrCreate('appFg', true);
+    this.reconcileSystemThemeOnForeground();
     if (!this.privacyAccepted) {
       return;
     }
@@ -135,6 +279,7 @@ struct Index {
     if (!fromBg) {
       AppStorage.setOrCreate('fgProbe', Date.now());
     }
+    Unread.syncBadgeNow();
   }
 
   onPageHide(): void {
@@ -142,6 +287,7 @@ struct Index {
     AppStorage.setOrCreate('appFg', false);
     LinkLog.record('APP', 'bg');
     this.stopPresence(true);
+    Unread.syncBadgeNow();
   }
 
   /**
@@ -242,6 +388,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.clearThemeSwapTimers();
+    this.releaseThemeSnap();
     this.stopPresence(false);
     AppCtx.clearWindow();
   }
@@ -388,6 +536,9 @@ struct Index {
         curHostId,
         curE2eePub
       );
+      if (curE2eePub !== '') {
+        AppStorage.setOrCreate('linkEncrypted', true);
+      }
       this.applyNetMode();
       PushBridge.bindApi(this.api);
       this.machineName = Machines.displayName();
@@ -421,6 +572,8 @@ struct Index {
       const wmc: string = p.getSync('wcMobileCompat', '1') as string;
       const wmp: string = p.getSync('wcAutoDismissPromo', '0') as string;
       const mm: string = p.getSync('motionMode', MOTION_VIVID) as string;
+      const fg: string = p.getSync('flowGlowOn', '1') as string;
+      AppStorage.setOrCreate('flowGlowOn', fg !== '0');
       const b: string = p.getSync('base', DEFAULT_BASE) as string;
       const t: string = p.getSync('token', DEFAULT_TOKEN) as string;
       const sec: string = Secret.load();
@@ -463,6 +616,8 @@ struct Index {
       const wmc = await p.get('wcMobileCompat', '1') as string;
       const wmp = await p.get('wcAutoDismissPromo', '0') as string;
       const mm = await p.get('motionMode', MOTION_VIVID) as string;
+      const fg = await p.get('flowGlowOn', '1') as string;
+      AppStorage.setOrCreate('flowGlowOn', fg !== '0');
       const b = await p.get('base', DEFAULT_BASE) as string;
       const t = await p.get('token', DEFAULT_TOKEN) as string;
       const sec: string = Secret.load();
@@ -713,10 +868,7 @@ struct Index {
 
   private async saveTheme(mode: string): Promise<void> {
     this.themeMode = mode;
-    this.applyThemeNow();
-    AppStorage.setOrCreate('settingsBack', Date.now());
-    AppStorage.setOrCreate('settingsSub', '');
-    this.rebuildNav();
+    this.performThemeSwitch(mode, this.systemDark(), false);
     try {
       const p = await preferences.getPreferences(AppCtx.ability(), PREF_STORE);
       await p.put('theme', mode);
@@ -726,8 +878,8 @@ struct Index {
     }
   }
 
-  /** 换主题后让被压栈的页面用新配色重建，但不把用户送回首页 */
-  private rebuildNav(): void {
+  /** 换主题后让被压栈的页面用新配色重建，但不把用户送回首页（平滑幕布遮罩期间快速无闪回填） */
+  private rebuildNav(fast: boolean = false): void {
     try {
       const names: string[] = this.stack.getAllPathName();
       if (names.length === 0) {
@@ -749,7 +901,7 @@ struct Index {
           }
           this.stack.pushPathByName(names[i], params[i], false);
         }
-      }, 40);
+      }, fast ? 16 : 40);
     } catch (e) {
       console.error('DSH_THEME rebuild nav failed :: ' + (e as Error).message);
     }
@@ -930,6 +1082,32 @@ struct Index {
       ChatPage({ api: this.api, param: param })
     } else if (name === 'presets') {
       PresetsPage({ api: this.api, param: param })
+    } else if (name === 'remote_desktop') {
+      HdsNavDestination() {
+        ExtrasPanel({
+          mode: 'rd',
+          sessionId: '',
+          exitRdTick: this.rdFsExitTick,
+          api: this.api,
+          onRdFullscreen: (v: boolean) => {
+            this.rdFullscreen = v;
+          },
+          onExit: () => {
+            this.rdFullscreen = false;
+            this.stack.pop();
+          }
+        })
+      }
+      .hideTitleBar(true)
+      .hideBackButton(true)
+      .backgroundColor(this.themeBg)
+      .onBackPressed(() => {
+        if (this.rdFullscreen) {
+          this.rdFsExitTick += 1;
+          return true;
+        }
+        return false;
+      })
     } else if (name === 'pair_prepare' || name === 'pair_connect') {
       HdsNavDestination() {
         PairPage({
@@ -1045,8 +1223,31 @@ struct Index {
         .hideTitleBar(true)
         .hideToolBar(true)
         .backgroundColor(this.themeBg)
+        .id('app_theme_root')
         .width('100%')
         .height('100%')
+      }
+
+      // 深浅主题平滑溶解幕布（GPU 快照承接旧帧，零触控拦截，柔滑淡出）
+      if (this.themeVeilOn) {
+        Stack() {
+          if (this.themeVeilSnap !== null) {
+            Image(this.themeVeilSnap)
+              .width('100%')
+              .height('100%')
+              .objectFit(ImageFit.Fill)
+              .syncLoad(true)
+          } else {
+            Row()
+              .width('100%')
+              .height('100%')
+              .backgroundColor(this.themeVeilBg)
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .opacity(this.themeVeilOpacity)
+        .hitTestBehavior(HitTestMode.None)
       }
 
       // 旗舰液态玻璃弹簧 Toast 顶层宿主（外层声明 HitTestMode.None 彻底透传全部触控）
@@ -1079,5 +1280,6 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(this.themeBg)
   }
 }

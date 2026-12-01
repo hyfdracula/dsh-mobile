@@ -308,6 +308,5 @@ export struct ComposerPlusMenu {
     .width('100%')
     .padding({ left: 10, right: 10, top: 8, bottom: 10 })
     .alignItems(HorizontalAlign.Start)
-    .transition(Motion.panelTransition(this.motionMode))
   }
 }

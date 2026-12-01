@@ -61,6 +61,36 @@ export class Haptics {
     Haptics.fire('haptic.effect.hard', [26], 'physicalFeedback');
   }
 
+  /** 发送消息：明快上升双轻震 */
+  static sendPop(): void {
+    Haptics.fire('haptic.effect.sharp', [9, 30, 15], 'touch');
+  }
+
+  /** 卡片/思考过程/长消息展开与收起：清脆机械微震 */
+  static cardExpand(): void {
+    Haptics.fire('haptic.clock.timer', [8, 22, 6], 'physicalFeedback');
+  }
+
+  /** 消息地图定位跳转 / 沉底回落：精准定位刻度 */
+  static mapJump(): void {
+    Haptics.fire('haptic.effect.hard', [12], 'physicalFeedback');
+  }
+
+  /** 左滑操作 / 右滑清除临界触发：轻盈挡位刻度 */
+  static swipeTick(): void {
+    Haptics.fire('haptic.clock.timer', [10], 'physicalFeedback');
+  }
+
+  /** 置顶 / 取消置顶飞升：轻弹双拍 */
+  static pinFly(): void {
+    Haptics.fire('haptic.notice.success', [8, 38, 12], 'physicalFeedback');
+  }
+
+  /** 底部标签页切换：微光轻触 */
+  static tabSwitch(): void {
+    Haptics.fire('haptic.clock.timer', [6], 'touch');
+  }
+
   private static isPresetSupported(effectId: string): boolean {
     const cached: boolean | undefined = Haptics.supportCache.get(effectId);
     if (cached !== undefined) {

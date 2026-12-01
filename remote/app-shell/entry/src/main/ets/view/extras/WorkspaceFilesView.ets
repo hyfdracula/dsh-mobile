@@ -2,7 +2,7 @@ import { Api, FsEntry, FsFile, FsListing, FsUploadItem, FsUploadResp } from '../
 import { AppCtx } from '../../common/AppCtx';
 import { Mat } from '../../common/Mat';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState } from '../../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { bytes, stamp } from '../../common/Format';
 import { copyText } from '../../common/Clipboard';
 import { Saver } from '../../common/Saver';
@@ -779,15 +779,18 @@ export struct WorkspaceFilesView {
               })
             }
 
-            if (this.busy) {
-              Row({ space: 8 }) {
-                LoadingProgress().width(18).height(18).color(Tokens.accent)
-                Text('读取目录中...')
-                  .fontSize(Tokens.fsFoot)
-                  .fontColor(Tokens.dim2)
+            if (this.busy && this.entries.length === 0) {
+              PageLoadingState({
+                label: '正在读取工作区目录…',
+                fillHeight: false
+              })
+            } else if (this.busy) {
+              Row() {
+                InlineLoadingPill({ label: '正在刷新目录…' })
               }
               .width('100%')
-              .padding({ top: 8, bottom: 12 })
+              .justifyContent(FlexAlign.Center)
+              .margin({ bottom: 10 })
             }
 
             if (this.err !== '') {

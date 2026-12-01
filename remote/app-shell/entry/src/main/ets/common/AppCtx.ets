@@ -41,6 +41,10 @@ export class AppCtx {
     AppCtx.uiCtx = null;
   }
 
+  static windowOrNull(): window.Window | null {
+    return AppCtx.mainWin;
+  }
+
   static ability(): common.UIAbilityContext {
     if (AppCtx.abilityCtx === null) {
       throw new Error('AppCtx.abilityCtx not initialized');

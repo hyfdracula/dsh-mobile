@@ -346,6 +346,18 @@ export class E2eeClient {
     let resp: E2eeRawHttpResp;
     try {
       resp = await caller.rawPostJson('/api/e2ee/handshake', bodyText, 8000);
+      if (resp.code === 502 || resp.code === 503 || resp.code === 504) {
+        LinkLog.record('E2EE', 'handshake HTTP ' + String(resp.code) + ' -> retry once');
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(resolve, 260);
+        });
+        if (this.epoch !== myEpoch) {
+          initiator.destroy();
+          lane.reset();
+          return false;
+        }
+        resp = await caller.rawPostJson('/api/e2ee/handshake', bodyText, 10000);
+      }
     } catch (e) {
       if (this.epoch !== myEpoch) {
         initiator.destroy();
@@ -354,6 +366,9 @@ export class E2eeClient {
       }
       // 隧道偶发首次 TLS 握手抖动，握手接口完全幂等，自动补试一次
       LinkLog.record('E2EE', 'handshake net err -> retry once');
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(resolve, 220);
+      });
       resp = await caller.rawPostJson('/api/e2ee/handshake', bodyText, 10000);
     }
     if (this.epoch !== myEpoch) {
@@ -510,7 +525,16 @@ export class E2eeClient {
           if (this.epoch !== myEpoch) {
             throw new Error('连接已切换');
           }
-          throw new Error((e as Error).message ?? 'network error');
+          const netMsg: string = (e as Error).message ?? 'network error';
+          // 隧道长连接断开 / 5G 切网 EOF 等瞬时错误：幂等请求（含带 idem 的发消息）自动重握手补试一次
+          if (attempt === 0 && isIdempotent && !netMsg.startsWith('这台电脑拒绝')) {
+            LinkLog.record('E2EE', 'rpc net err -> re-handshake & retry: ' + netMsg);
+            await new Promise<void>((resolve: () => void) => {
+              setTimeout(resolve, 220);
+            });
+            continue;
+          }
+          throw new Error(netMsg);
         }
         if (this.epoch !== myEpoch) {
           lane.reset();
@@ -542,6 +566,13 @@ export class E2eeClient {
 
         if (resp.code < 200 || resp.code >= 300) {
           lane.reset();
+          if ((resp.code === 502 || resp.code === 503 || resp.code === 504) && attempt === 0 && isIdempotent) {
+            LinkLog.record('E2EE', 'rpc ' + String(resp.code) + ' -> re-handshake & retry');
+            await new Promise<void>((resolve: () => void) => {
+              setTimeout(resolve, 180);
+            });
+            continue;
+          }
           return { fallback: false, status: resp.code, text: resp.text };
         }
 

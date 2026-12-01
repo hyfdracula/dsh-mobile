@@ -168,6 +168,12 @@ export class Motion {
     return stored !== MOTION_CLASSIC;
   }
 
+  /** 深浅主题平滑切换窗口内禁止子页/顶栏重播入场绽放动画，保持原地溶解。 */
+  static isEnterSuppressed(): boolean {
+    const until: number | undefined = AppStorage.get<number>('themeSuppressUntil');
+    return until !== undefined && Date.now() < until;
+  }
+
   /**
    * 基础动效总开关：P0 + P1 基础能力已全面下沉为「经典」基线，经典与灵动两档均常驻启用。
    */
@@ -224,6 +230,31 @@ export class Motion {
   /** 键盘弹出/收起时底部输入框的物理弹簧动画参数（与顶栏及页内卡片绽放一致） */
   static kbComposerAnim(_mode: string): AnimateParam {
     return Motion.baseElastic();
+  }
+
+  /**
+   * 底部堆栈（输入框 / 计划横幅 / 任务步骤 / 待发抽屉 / 沉底按钮 / 消息气泡）依次排排队跟随弹簧参数：
+   * 灵动档采用统一欠阻尼物理弹簧 unifiedElastic 按错峰毫秒级联起播，经典档采用零过冲利落短弹簧。
+   */
+  static kbSlotAnim(delayMs: number = 0, mode?: string): AnimateParam {
+    const d: number = delayMs > 0 ? Math.round(delayMs) : 0;
+    if (!Motion.isFlagship(mode)) {
+      if (d > 0) {
+        const classicDelayed: AnimateParam = { delay: d, curve: Motion.springPhysics };
+        return classicDelayed;
+      }
+      return Motion.flagshipSpring();
+    }
+    return Motion.baseElastic(d);
+  }
+
+  /**
+   * 列表行 / 步骤项 / 排队消息 one-by-one 依次入列弹簧动画参数（最多前 12 项阶梯错拍，避免长列表拖沓）。
+   */
+  static oneByOneAnim(idx: number, mode?: string, stepMs: number = 34, baseDelayMs: number = 12): AnimateParam {
+    const clampedIdx: number = idx < 0 ? 0 : (idx > 11 ? 11 : idx);
+    const delay: number = baseDelayMs + clampedIdx * stepMs;
+    return Motion.kbSlotAnim(delay, mode);
   }
 
   /** 键盘推动消息气泡列表上移/回落的跟随曲线（与顶部控件 unifiedElastic 严格同曲线） */

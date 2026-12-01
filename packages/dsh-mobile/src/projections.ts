@@ -2,6 +2,7 @@
  * 会话投影、模型目录、预设列表、定时任务归一与有界 deepContext 缓存。
  */
 import { record } from './state.ts'
+import { parseTaskStepArray, type TaskStep } from './task-steps.ts'
 
 export interface ContextBreakdownItem {
   key: string
@@ -74,6 +75,7 @@ export interface SessionRow {
   model: ModelRef | null
   agents: AgentSummary
   plan?: PlanState
+  liveTasks?: TaskStep[]
   backend?: string
   lastTurnId?: string
   lastTurnStatus?: string
@@ -237,6 +239,24 @@ export function planOf(values: Record<string, unknown> | undefined): PlanState {
   }
 }
 
+/** 提取宿主内存中尚未落盘压缩的实时任务清单投影（兼容 todos / todo / todoList 命名）。 */
+export function liveTasksOf(values: Record<string, unknown> | undefined): TaskStep[] {
+  if (!values) return []
+  const direct = values.todos
+  if (Array.isArray(direct)) return parseTaskStepArray(direct)
+  const todoObj = values.todo as Record<string, unknown> | undefined
+  if (todoObj && typeof todoObj === 'object') {
+    const nested = todoObj.todos ?? todoObj.items ?? todoObj.steps
+    if (Array.isArray(nested)) return parseTaskStepArray(nested)
+  }
+  const todoListObj = values.todoList as Record<string, unknown> | undefined
+  if (todoListObj && typeof todoListObj === 'object') {
+    const nested = todoListObj.items ?? todoListObj.todos
+    if (Array.isArray(nested)) return parseTaskStepArray(nested)
+  }
+  return []
+}
+
 /** 提取会话当前选中的模型引用。 */
 export function modelOf(values: Record<string, unknown> | undefined): ModelRef | null {
   const selection = (values?.modelSelection ?? {}) as Record<string, unknown>
@@ -292,6 +312,7 @@ export function projectSessions(payload: unknown, liveAsking?: ReadonlySet<strin
       model: modelOf(projectedValues),
       agents: agentsOf(projectedValues),
       plan: planOf(projectedValues),
+      liveTasks: liveTasksOf(projectedValues),
     })
   }
   rows.sort((a, b) => b.updatedAt - a.updatedAt)

@@ -642,7 +642,11 @@ export class ApiTransport {
     const req = http.createHttp();
     const isLanReq: boolean = isLanUrl(base);
     const connectMs: number = isLanReq ? 5000 : 18000;
-    const readMs: number = isLanReq ? Math.max(20000, connectMs + extraReadMs) : (connectMs + extraReadMs);
+    const sizeBoostMs: number = payload.length > 262144
+      ? Math.min(160000, 35000 + Math.ceil(payload.length / 80000) * 1000)
+      : 0;
+    const baseReadMs: number = isLanReq ? Math.max(20000, connectMs + extraReadMs) : (connectMs + extraReadMs);
+    const readMs: number = Math.max(baseReadMs, connectMs + sizeBoostMs);
     try {
       const header: Record<string, string> = {
         'Authorization': 'Bearer ' + this.token,
@@ -731,7 +735,12 @@ export class ApiTransport {
     const req = http.createHttp();
     const isLanReq: boolean = isLanUrl(base);
     const connectMs: number = isLanReq ? 5000 : 18000;
-    const readMs: number = isLanReq ? Math.max(20000, connectMs + extraReadMs) : (connectMs + extraReadMs);
+    const payloadLen: number = payload !== undefined ? payload.length : 0;
+    const sizeBoostMs: number = payloadLen > 262144
+      ? Math.min(160000, 35000 + Math.ceil(payloadLen / 80000) * 1000)
+      : 0;
+    const baseReadMs: number = isLanReq ? Math.max(20000, connectMs + extraReadMs) : (connectMs + extraReadMs);
+    const readMs: number = Math.max(baseReadMs, connectMs + sizeBoostMs);
     try {
       const header: Record<string, string> = {
         'Authorization': 'Bearer ' + this.token,
@@ -783,7 +792,8 @@ export class ApiTransport {
   async call<T>(path: string, method: string, payload?: string, idem?: string,
     stageCb?: StageCallback, extraReadMs: number = 8000): Promise<T> {
     const canRetryPost: boolean = idem !== undefined && idem !== '';
-    const attempts: number = method === 'GET' ? 3 : (canRetryPost ? 2 : 1);
+    // 带幂等键的消息发送允许 4 次容错（覆盖：失效局域网即刻切公网 + 公网重握手 + 隧道瞬断恢复），杜绝单次切换后直接报失败
+    const attempts: number = method === 'GET' ? 3 : (canRetryPost ? 4 : 1);
     let last: Error = new Error('unknown');
     for (let i = 1; i <= attempts; i++) {
       try {
@@ -818,10 +828,12 @@ export class ApiTransport {
           }
         } else if (this.isLan()) {
           this.lanFailStreak++;
-          // 局域网首次瞬时抖动（如 Wi-Fi 休眠唤醒）先在局域网原址重试 1 次；连续 2 次失败再降级公网
-          const hardUnreachable: boolean = msg.indexOf('ECONNREFUSED') >= 0 || msg.indexOf('ENETUNREACH') >= 0 ||
-            msg.indexOf('Couldn\'t connect') >= 0;
-          if (this.lanFailStreak >= 2 || (hardUnreachable && i >= 2)) {
+          // 若当前为蜂窝网络或遇明确不可达（如离家刚切网），首轮即刻降级公网；Wi-Fi 轻抖则最多原址重试 1 次后切公网
+          const hardUnreachable: boolean = Net.isCellularOnly() ||
+            msg.indexOf('ECONNREFUSED') >= 0 || msg.indexOf('ENETUNREACH') >= 0 ||
+            msg.indexOf('EHOSTUNREACH') >= 0 || msg.indexOf('Couldn\'t connect') >= 0 ||
+            msg.indexOf('timed out') >= 0 || msg.indexOf('Timeout') >= 0;
+          if (this.lanFailStreak >= 2 || (hardUnreachable && this.wanBase !== '' && !isLanUrl(this.wanBase))) {
             this.lanFailStreak = 0;
             this.lanDownUntil = Date.now() + 45000;
             this.chosen = this.wanBase;

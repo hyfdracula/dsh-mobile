@@ -6,16 +6,24 @@
  */
 import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
+import type { BridgeBus, BridgeHookEvent } from '../bridge/bridge-bus.ts'
 import {
   buildContextUsage,
   createEmptyContextBuckets,
   estimateTextTokens,
 } from '../context-usage.ts'
 import type { ContextUsage, SessionStats } from '../projections.ts'
-import { applyTaskToolCall, cloneTaskSteps, type TaskStep } from '../task-steps.ts'
+import { clearExternalSessionMeta, getExternalSessionMeta, patchExternalSessionMeta } from '../state.ts'
+import {
+  applyTaskToolCall,
+  cloneTaskSteps,
+  settleTasksOnTurnEnd,
+  shouldResetTasksOnNewUserTurn,
+  type TaskStep,
+} from '../task-steps.ts'
 import type { ChatMessage, ToolTrace } from '../transcript.ts'
 import {
   killProcessTree,
@@ -34,6 +42,7 @@ import {
   type BackendMessagesResult,
   type BackendModelOption,
   type BackendNotifyEvent,
+  type BackendPendingAsk,
   type BackendProbeResult,
   type BackendSessionRow,
   type BackendStreamEvent,
@@ -43,7 +52,7 @@ export const CLAUDE_CAPABILITIES: BackendCapabilities = {
   listExistingSessions: true,
   historyReplay: true,
   streamDelta: true,
-  approval: false,
+  approval: true,
   abort: true,
   images: false,
   files: false,
@@ -53,8 +62,10 @@ export const CLAUDE_CAPABILITIES: BackendCapabilities = {
   goalMode: false,
   compact: false,
   fork: false,
-  archivePin: false,
+  archivePin: true,
   webConsole: false,
+  renameSession: true,
+  deleteSession: true,
 }
 
 interface ClaudeRuntimeSession {
@@ -163,6 +174,10 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
       cwd = o.cwd.trim()
     }
     const typ = typeof o.type === 'string' ? o.type : ''
+    if (typ === 'custom-title' && typeof o.customTitle === 'string' && o.customTitle.trim() !== '') {
+      title = o.customTitle.trim()
+      continue
+    }
     if (typ === 'ai-title' && typeof o.aiTitle === 'string' && o.aiTitle.trim() !== '') {
       title = o.aiTitle.trim()
       continue
@@ -212,6 +227,9 @@ function parseClaudeJsonl(filePath: string, fullHistory: boolean): ParsedClaudeF
       if (!title) title = txt.replace(/\s+/g, ' ').slice(0, 48)
       if (!preview) preview = txt.replace(/\s+/g, ' ').slice(0, 120)
       if (fullHistory) {
+        if (shouldResetTasksOnNewUserTurn(tasks)) {
+          tasks = []
+        }
         stats.turns += 1
         buckets.user += estimateTextTokens(txt)
         messages.push({
@@ -324,10 +342,92 @@ export class ClaudeBackend implements AgentBackend {
   readonly capabilities = CLAUDE_CAPABILITIES
 
   private cli: ResolvedCli | null = null
+  private bridgeBus: BridgeBus | null = null
   private readonly runtime = new Map<string, ClaudeRuntimeSession>()
   private readonly summaryCache = new Map<string, { sig: string; parsed: ParsedClaudeFile }>()
   private readonly listeners = new Map<string, Set<(ev: BackendStreamEvent) => void>>()
   private notifyHook: ((ev: BackendNotifyEvent) => void) | null = null
+
+  attachBridgeBus(bus: BridgeBus | null): void {
+    this.bridgeBus = bus
+  }
+
+  handleBridgeHookEvent(ev: BridgeHookEvent): void {
+    if (!ev.rawId) return
+    let rt = this.runtime.get(ev.rawId)
+    if (!rt) {
+      const fp = this.locateSessionFile(ev.rawId)
+      rt = {
+        rawId: ev.rawId,
+        filePath: fp,
+        cwd: ev.cwd || homedir(),
+        title: getExternalSessionMeta('claude', ev.rawId).title || 'Claude 会话',
+        model: ev.model || '',
+        updatedAt: Date.now(),
+        isNew: !fp,
+        running: false,
+        activeChild: null,
+        localMessages: [],
+        liveAssistant: null,
+        tasks: [],
+      }
+      this.runtime.set(ev.rawId, rt)
+    }
+    rt.updatedAt = Date.now()
+    if (ev.cwd) rt.cwd = ev.cwd
+    if (ev.model) rt.model = ev.model
+
+    // 若当前由本网关自己拉起的 activeChild 正在流式推送，避免重复触发 done
+    const ownedByGateway = rt.activeChild !== null
+
+    if (ev.isStop) {
+      if (!ownedByGateway) {
+        rt.running = false
+        rt.liveAssistant = null
+        this.emit(ev.rawId, { type: 'done', running: false })
+        this.emitNotify(ev.rawId, 'done', ev.error ? 'error' : 'completed')
+      }
+      return
+    }
+
+    const evLower = ev.event.toLowerCase()
+    if (evLower === 'pretooluse' && ev.toolName && !ownedByGateway) {
+      rt.running = true
+      this.emit(ev.rawId, {
+        type: 'tool',
+        toolId: ev.toolId,
+        toolName: ev.toolName,
+        toolInput: ev.toolInput,
+        toolStatus: 'running',
+        running: true,
+      })
+      return
+    }
+
+    if (evLower === 'posttooluse' && ev.toolName && !ownedByGateway) {
+      rt.running = true
+      this.emit(ev.rawId, {
+        type: 'tool',
+        toolId: ev.toolId,
+        toolName: ev.toolName,
+        toolStatus: ev.error ? 'error' : 'done',
+        running: true,
+      })
+      return
+    }
+
+    if (!ownedByGateway && evLower !== 'sessionstart') {
+      rt.running = true
+      this.emit(ev.rawId, { type: 'status', running: true })
+    }
+  }
+
+  handleBridgeApprovalChanged(rawId: string, ask: BackendPendingAsk | null): void {
+    this.emit(rawId, { type: 'ask', asking: ask !== null, ask })
+    if (ask !== null) {
+      this.emitNotify(rawId, 'asking')
+    }
+  }
 
   private readSummaryCached(filePath: string, mtimeMs: number, size: number): ParsedClaudeFile {
     const sig = `${String(mtimeMs)}:${String(size)}`
@@ -429,13 +529,20 @@ export class ClaudeBackend implements AgentBackend {
     return { installed: true, version: version || 'installed', binaryPath: cli.displayPath }
   }
 
-  async listSessions(limit = 40): Promise<BackendSessionRow[]> {
-    const files = this.scanSessionFiles().slice(0, Math.max(limit, 50))
-    const rows: BackendSessionRow[] = []
+  async listSessions(limit = 40, opts?: { includeArchived?: boolean }): Promise<BackendSessionRow[]> {
+    const includeArchived = opts?.includeArchived === true
+    const files = this.scanSessionFiles().slice(0, Math.max(limit * 3, 80))
+    const activeRows: BackendSessionRow[] = []
+    const archivedRows: BackendSessionRow[] = []
     const seen = new Set<string>()
 
     for (const f of files) {
       seen.add(f.rawId)
+      const meta = getExternalSessionMeta('claude', f.rawId)
+      if (meta.deleted) continue
+      const archived = meta.archived === true
+      if (archived && !includeArchived) continue
+
       const parsed = this.readSummaryCached(f.filePath, f.mtimeMs, f.size)
       const fallbackCwd = decodeProjectDirName(f.dirName)
       const cwd = parsed.cwd || (existsSync(fallbackCwd) ? fallbackCwd : homedir())
@@ -445,7 +552,7 @@ export class ClaudeBackend implements AgentBackend {
           rawId: f.rawId,
           filePath: f.filePath,
           cwd,
-          title: parsed.title,
+          title: meta.title || parsed.title,
           model: parsed.model,
           updatedAt: Math.round(f.mtimeMs),
           isNew: false,
@@ -459,43 +566,59 @@ export class ClaudeBackend implements AgentBackend {
       } else {
         rt.filePath = f.filePath
         rt.isNew = false
-        if (parsed.title && parsed.title !== 'Claude 会话') rt.title = parsed.title
+        if (meta.title) rt.title = meta.title
+        else if (parsed.title && parsed.title !== 'Claude 会话') rt.title = parsed.title
         if (parsed.model) rt.model = parsed.model
         if (cwd) rt.cwd = cwd
         if (f.mtimeMs > rt.updatedAt) rt.updatedAt = Math.round(f.mtimeMs)
       }
-      rows.push({
+      const row: BackendSessionRow = {
         id: formatSessionId('claude', f.rawId),
         rawId: f.rawId,
         backend: 'claude',
-        title: rt.title,
+        title: meta.title || rt.title,
         cwd: rt.cwd,
         updatedAt: rt.updatedAt,
-        running: rt.running,
-        asking: false,
+        running: this.isRunning(f.rawId),
+        asking: this.getAsk(f.rawId).pending !== null,
+        archived,
+        pinned: meta.pinned === true,
         preview: parsed.preview,
         model: rt.model ? { provider: 'claude', model: rt.model, reasoningEffort: '' } : null,
-      })
+      }
+      if (archived) archivedRows.push(row)
+      else activeRows.push(row)
     }
 
     // 合并手机端刚新建、尚未发第一条消息落盘的会话
     for (const rt of this.runtime.values()) {
       if (seen.has(rt.rawId)) continue
-      rows.push({
+      const meta = getExternalSessionMeta('claude', rt.rawId)
+      if (meta.deleted) continue
+      const archived = meta.archived === true
+      if (archived && !includeArchived) continue
+      const row: BackendSessionRow = {
         id: formatSessionId('claude', rt.rawId),
         rawId: rt.rawId,
         backend: 'claude',
-        title: rt.title,
+        title: meta.title || rt.title,
         cwd: rt.cwd,
         updatedAt: rt.updatedAt,
-        running: rt.running,
-        asking: false,
+        running: this.isRunning(rt.rawId),
+        asking: this.getAsk(rt.rawId).pending !== null,
+        archived,
+        pinned: meta.pinned === true,
         model: rt.model ? { provider: 'claude', model: rt.model, reasoningEffort: '' } : null,
-      })
+      }
+      if (archived) archivedRows.push(row)
+      else activeRows.push(row)
     }
 
-    rows.sort((a, b) => b.updatedAt - a.updatedAt)
-    return rows.slice(0, limit)
+    activeRows.sort((a, b) => b.updatedAt - a.updatedAt)
+    archivedRows.sort((a, b) => b.updatedAt - a.updatedAt)
+    return includeArchived
+      ? [...activeRows.slice(0, limit), ...archivedRows.slice(0, Math.min(limit, 30))]
+      : activeRows.slice(0, limit)
   }
 
   async getMessages(
@@ -552,6 +675,11 @@ export class ClaudeBackend implements AgentBackend {
       }
     }
 
+    const isRunningNow = this.isRunning(rawId)
+    if (!isRunningNow && tasks.length > 0) {
+      tasks = settleTasksOnTurnEnd(tasks, true)
+    }
+
     const lim = opts?.limit && opts.limit > 0 ? opts.limit : all.length
     const start = Math.max(0, all.length - lim)
     return {
@@ -560,8 +688,8 @@ export class ClaudeBackend implements AgentBackend {
       hasMore: start > 0,
       model: model || undefined,
       cwd,
-      running: rt?.running === true,
-      asking: false,
+      running: isRunningNow,
+      asking: this.getAsk(rawId).pending !== null,
       tasks,
       context,
       stats,
@@ -659,6 +787,10 @@ export class ClaudeBackend implements AgentBackend {
     }
     args.push(trimmed)
 
+    if (shouldResetTasksOnNewUserTurn(rt.tasks)) {
+      rt.tasks = []
+      this.emit(rawId, { type: 'tasks', tasks: [], running: true })
+    }
     rt.localMessages.push({
       seq: rt.localMessages.length + 1,
       role: 'user',
@@ -848,6 +980,10 @@ export class ClaudeBackend implements AgentBackend {
       const fp = this.locateSessionFile(rawId)
       if (fp) rt!.filePath = fp
       const hadErr = code !== 0 && code !== null && !accText
+      if (!hadErr && rt!.tasks.length > 0) {
+        rt!.tasks = settleTasksOnTurnEnd(rt!.tasks, true)
+        this.emit(rawId, { type: 'tasks', tasks: cloneTaskSteps(rt!.tasks), running: false })
+      }
       if (hadErr) {
         const hint = stderrText.trim().slice(0, 260) || `Claude Code 退出码 ${String(code)}`
         this.emit(rawId, { type: 'error', error: hint, running: false })
@@ -869,6 +1005,7 @@ export class ClaudeBackend implements AgentBackend {
   }
 
   async abort(rawId: string): Promise<boolean> {
+    this.bridgeBus?.cancelPendingApproval('claude', rawId)
     const rt = this.runtime.get(rawId)
     if (rt?.activeChild) {
       killProcessTree(rt.activeChild)
@@ -879,6 +1016,56 @@ export class ClaudeBackend implements AgentBackend {
       rt.liveAssistant = null
       this.emit(rawId, { type: 'done', running: false })
       this.emitNotify(rawId, 'done', 'interrupted')
+    }
+    return true
+  }
+
+  async renameSession(rawId: string, title: string): Promise<boolean> {
+    const clean = title.trim()
+    if (!clean) return false
+    patchExternalSessionMeta('claude', rawId, { title: clean })
+    const rt = this.runtime.get(rawId)
+    if (rt) rt.title = clean
+    const fp = this.locateSessionFile(rawId)
+    if (fp && existsSync(fp)) {
+      try {
+        appendFileSync(fp, `${JSON.stringify({ type: 'custom-title', customTitle: clean, sessionId: rawId })}\n`, 'utf8')
+      } catch {
+        // metadata state already persisted
+      }
+    }
+    return true
+  }
+
+  async archiveSession(rawId: string, archived: boolean): Promise<boolean> {
+    patchExternalSessionMeta('claude', rawId, { archived })
+    return true
+  }
+
+  async pinSession(rawId: string, pinned: boolean): Promise<boolean> {
+    patchExternalSessionMeta('claude', rawId, { pinned })
+    return true
+  }
+
+  async deleteSession(rawId: string): Promise<boolean> {
+    await this.abort(rawId).catch(() => false)
+    const fp = this.locateSessionFile(rawId)
+    if (fp && existsSync(fp)) {
+      const root = resolve(claudeProjectsDir())
+      const resolvedFp = resolve(fp)
+      if (resolvedFp.startsWith(root + sep)) {
+        try {
+          rmSync(resolvedFp, { force: true })
+          this.summaryCache.delete(fp)
+        } catch {
+          // fallback to deleted tombstone below
+        }
+      }
+    }
+    this.runtime.delete(rawId)
+    clearExternalSessionMeta('claude', rawId)
+    if (fp && existsSync(fp)) {
+      patchExternalSessionMeta('claude', rawId, { deleted: true })
     }
     return true
   }
@@ -898,12 +1085,12 @@ export class ClaudeBackend implements AgentBackend {
     }
   }
 
-  getAsk(_rawId: string): BackendAskState {
-    return { pending: null }
+  getAsk(rawId: string): BackendAskState {
+    return { pending: this.bridgeBus?.getPendingApproval('claude', rawId) ?? null }
   }
 
-  async answerAsk(_rawId: string, _askId: string, _answers: Record<string, string>): Promise<boolean> {
-    return false
+  async answerAsk(rawId: string, askId: string, answers: Record<string, string>): Promise<boolean> {
+    return this.bridgeBus?.answerPendingApproval('claude', rawId, askId, answers) === true
   }
 
   async listModels(): Promise<BackendModelOption[]> {
@@ -917,7 +1104,8 @@ export class ClaudeBackend implements AgentBackend {
   }
 
   isRunning(rawId: string): boolean {
-    return this.runtime.get(rawId)?.running === true
+    if (this.runtime.get(rawId)?.running === true) return true
+    return this.bridgeBus?.isSessionRunningViaBridge('claude', rawId) === true
   }
 
   dispose(): void {

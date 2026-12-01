@@ -18,6 +18,16 @@ export class HttpError extends Error {
   }
 }
 
+/** 判断网卡名是否属于 Clash/Mihomo 等代理 TUN 或本机虚拟交换机网卡。 */
+function isVirtualTunInterface(name: string): boolean {
+  const clean = name.trim()
+  if (clean === '') return false
+  if (/^(?:meta|mihomo|clash|flclash|sing-?box|v2rayn|nekoray|hiddify|loopback)$/i.test(clean)) return true
+  if (/^(?:clash|mihomo|sing-?box|flclash|vmware\s+network\s+adapter|virtualbox\s+host-only)/i.test(clean)) return true
+  if (/^vethernet\s*\((?:wsl|default\s+switch|nat)/i.test(clean)) return true
+  return false
+}
+
 /** 判断是否为 Clash/Mihomo 等 TUN 虚拟网卡（198.18.0.0/15）或 APIPA 链路本地地址（169.254.0.0/16）。 */
 function isVirtualOrLinkLocalV4(address: string): boolean {
   const parts = address.split('.').map((p) => Number.parseInt(p, 10))
@@ -29,22 +39,39 @@ function isVirtualOrLinkLocalV4(address: string): boolean {
   return false
 }
 
+/** 判断 IPv6 地址是否为链路本地（fe80::/10）、ULA 私有网段（fc00::/7，如 Clash TUN 的 fdfe:...）或非全局可达地址。 */
+function isNonGlobalV6(address: string): boolean {
+  const bare = (address.split('%')[0] ?? '').trim().toLowerCase()
+  if (bare === '' || bare.startsWith('::')) return true
+  if (/^fe[89ab]/i.test(bare)) return true
+  if (/^f[cd]/i.test(bare)) return true
+  if (/^ff/i.test(bare)) return true
+  return false
+}
+
 /** 枚举本机所有非回环 IPv4（过滤 TUN 虚拟网卡与链路本地地址）与全局可达 IPv6 地址。 */
 export function lanAddresses(): string[] {
   const out: string[] = []
+  const seen = new Set<string>()
   const nets = networkInterfaces()
-  for (const entries of Object.values(nets)) {
-    if (entries === undefined) continue
+  for (const [ifaceName, entries] of Object.entries(nets)) {
+    if (entries === undefined || isVirtualTunInterface(ifaceName)) continue
     for (const entry of entries) {
       if (entry.internal) continue
+      const addr = entry.address.trim()
+      if (addr === '' || seen.has(addr)) continue
       const v4 = entry.family === 'IPv4'
       const v6 = entry.family === 'IPv6'
       if (v4) {
-        if (isVirtualOrLinkLocalV4(entry.address)) continue
-        out.push(entry.address)
+        if (isVirtualOrLinkLocalV4(addr)) continue
+        seen.add(addr)
+        out.push(addr)
         continue
       }
-      if (v6 && !entry.address.startsWith('fe80')) out.push(entry.address)
+      if (v6 && !isNonGlobalV6(addr)) {
+        seen.add(addr)
+        out.push(addr)
+      }
     }
   }
   return out

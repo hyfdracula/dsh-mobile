@@ -1,5 +1,6 @@
 import { bundleManager, OpenLinkOptions } from '@kit.AbilityKit';
 import { AppCtx } from '../../common/AppCtx';
+import { CardIcon } from '../../common/CardIcon';
 import { copyText } from '../../common/Clipboard';
 import { appVersion } from '../../common/Feedback';
 import { Haptics } from '../../common/Haptics';
@@ -121,8 +122,16 @@ export struct FeedbackEntryView {
   }
 
   @Builder
-  entryRow(title: string, sub: string, waveKey: string, fallbackDistVp: number, act: () => void) {
+  entryRow(title: string, sub: string, iconSymbol: Resource, waveKey: string, fallbackDistVp: number,
+    busy: boolean, act: () => void) {
     Row() {
+      CardIcon({
+        symbol: iconSymbol,
+        entered: this.entered,
+        distanceVp: this.wave.distanceOf(waveKey, fallbackDistVp)
+      })
+      .margin({ right: 12 })
+
       Column() {
         Text(title)
           .fontSize(Tokens.fsBodyLg)
@@ -140,8 +149,14 @@ export struct FeedbackEntryView {
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
+      .margin({ right: 10 })
 
-      if (Motion.isFlagship(this.motionMode)) {
+      if (busy) {
+        LoadingProgress()
+          .width(16)
+          .height(16)
+          .color(Tokens.accent)
+      } else if (Motion.isFlagship(this.motionMode)) {
         SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(14)
           .fontColor([Tokens.dim2])
@@ -206,25 +221,30 @@ export struct FeedbackEntryView {
           ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('fb:hdr', 0), this.motionMode)
           : null)
 
-      this.entryRow('提交反馈', '填写描述并默认自动附带脱敏运行诊断日志', 'fb:submit', 72, () => {
+      this.entryRow('提交反馈', '填写描述并默认自动附带脱敏运行诊断日志', $r('sys.symbol.square_and_pencil'),
+        'fb:submit', 72, false, () => {
         Haptics.tap();
         this.onGoSubmit();
       })
-      this.entryRow('我的反馈', '查看本机提交过的工单与处理进展', 'fb:mine', 150, () => {
+      this.entryRow('我的反馈', '查看本机提交过的工单与处理进展', $r('sys.symbol.ellipsis_message_fill'),
+        'fb:mine', 150, false, () => {
         Haptics.tap();
         this.onGoMine();
       })
       this.entryRow(
         this.exporting ? '正在导出运行诊断日志…' : '导出运行诊断日志',
         String(this.logCount) + ' 条脱敏记录 · 网络/引擎/运行状态，不含令牌与正文',
+        $r('sys.symbol.doc_text_fill'),
         'fb:diag',
         228,
+        this.exporting,
         () => {
           void this.exportDiagLog();
         }
       )
       if (QQ_GROUP !== '') {
-        this.entryRow('交流群 ' + QQ_GROUP, '点此复制群号并跳转 QQ 进群交流', 'fb:qq', 306, () => {
+        this.entryRow('交流群 ' + QQ_GROUP, '点此复制群号并跳转 QQ 进群交流', $r('sys.symbol.person_2_fill'),
+          'fb:qq', 306, false, () => {
           void this.openQqGroup(QQ_GROUP);
         })
       }

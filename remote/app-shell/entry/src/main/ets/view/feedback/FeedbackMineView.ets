@@ -3,7 +3,7 @@ import { Haptics } from '../../common/Haptics';
 import { Mat } from '../../common/Mat';
 import { Motion, MOTION_VIVID } from '../../common/Motion';
 import { Tokens } from '../../common/Tokens';
-import { EmptyState } from '../../common/Widgets';
+import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { feedbackKindName, ticketStatusBg, ticketStatusInk } from './FeedbackTypes';
 
 /**
@@ -63,22 +63,14 @@ export struct FeedbackMineView {
       }
 
       if (!this.loaded && this.busy) {
-        Column() {
-          LoadingProgress()
-            .width(28)
-            .height(28)
-            .color(Tokens.accent)
-          Text('正在读取工单列表…')
-            .fontSize(Tokens.fsBody)
-            .fontColor(Tokens.dim2)
-            .margin({ top: 10 })
-        }
-        .width('100%')
-        .padding({ top: 72, bottom: 48 })
-        .alignItems(HorizontalAlign.Center)
+        PageLoadingState({
+          label: '正在读取工单列表…',
+          fillHeight: false
+        })
       } else if (this.rows.length === 0) {
         EmptyState({
-          icon: $r('app.media.ic_chat'),
+          useSymbol: true,
+          symbol: $r('sys.symbol.ellipsis_message_fill'),
           title: '还没有提交过反馈',
           hint: '遇到连接异常、界面细节问题或新功能建议，欢迎随时提交',
           action: '去提交反馈',
@@ -87,6 +79,14 @@ export struct FeedbackMineView {
           }
         })
       } else {
+        if (this.busy) {
+          Row() {
+            InlineLoadingPill({ label: '正在刷新工单列表…' })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .margin({ bottom: 10 })
+        }
         ForEach(this.rows, (t: Ticket, idx: number) => {
           Column() {
             Row() {

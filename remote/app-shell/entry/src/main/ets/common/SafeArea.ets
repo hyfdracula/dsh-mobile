@@ -1,6 +1,10 @@
+import preferences from '@ohos.data.preferences';
+import { common } from '@kit.AbilityKit';
 import { KeyboardAvoidMode, UIContext, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AppCtx } from './AppCtx';
+
+const INSET_PREF_STORE: string = 'dsh_mobile_cfg';
 
 /**
  * 窗口安全区、系统状态栏/导航条前景色与默认软键盘避让。
@@ -14,8 +18,47 @@ export class SafeArea {
   private static hasPendingBar: boolean = false;
   private static lastDark: boolean = true;
   private static lastBg: string = '#0A0C10';
+  private static barApplied: boolean = false;
+  private static appliedBarDark: boolean = true;
+  private static appliedBarBg: string = '';
   private static kbNoneTokenSeq: number = 0;
   private static kbNoneHolders: Set<number> = new Set<number>();
+
+  /** 冷启动 loadContent 前同步预注入上次测得的真实状态栏/底部安全区高度，消除首帧 8~12vp 纵向微跳。 */
+  static preloadSavedInsets(ctx: common.UIAbilityContext): void {
+    try {
+      const p: preferences.Preferences = preferences.getPreferencesSync(ctx, { name: INSET_PREF_STORE });
+      const topRaw: number = Number(p.getSync('lastTopInset', '0') as string);
+      const botRaw: number = Number(p.getSync('lastBottomInset', '0') as string);
+      if (Number.isFinite(topRaw) && topRaw >= 28 && topRaw <= 72) {
+        AppStorage.setOrCreate('topInset', Math.ceil(topRaw));
+      }
+      if (Number.isFinite(botRaw) && botRaw >= 12 && botRaw <= 44) {
+        AppStorage.setOrCreate('bottomInset', Math.ceil(botRaw));
+      }
+    } catch (_e) {
+    }
+  }
+
+  private static persistInsets(topVp: number, bottomVp: number): void {
+    try {
+      const ctx: common.UIAbilityContext | null = AppCtx.abilityOrNull();
+      if (ctx === null) {
+        return;
+      }
+      const p: preferences.Preferences = preferences.getPreferencesSync(ctx, { name: INSET_PREF_STORE });
+      const prevTop: string = p.getSync('lastTopInset', '') as string;
+      const prevBot: string = p.getSync('lastBottomInset', '') as string;
+      const nextTop: string = String(topVp);
+      const nextBot: string = String(bottomVp);
+      if (prevTop !== nextTop || prevBot !== nextBot) {
+        p.putSync('lastTopInset', nextTop);
+        p.putSync('lastBottomInset', nextBot);
+        void p.flush();
+      }
+    } catch (_e) {
+    }
+  }
 
   private static readonly onAvoidChange: (opts: window.AvoidAreaOptions) => void =
     (opts: window.AvoidAreaOptions): void => {
@@ -110,6 +153,7 @@ export class SafeArea {
 
     AppStorage.setOrCreate('topInset', topVp);
     AppStorage.setOrCreate('bottomInset', bottomVp);
+    SafeArea.persistInsets(topVp, bottomVp);
   }
 
   /**
@@ -148,13 +192,18 @@ export class SafeArea {
       SafeArea.avoidBound = false;
     }
     SafeArea.kbNoneHolders.clear();
+    SafeArea.barApplied = false;
     SafeArea.mainWin = null;
   }
 
   /**
-   * 同步状态栏与底部导航条的前景文字/图标颜色。
+   * 同步状态栏与底部导航条的前景文字/图标颜色（同值幂等，避免冷启动重复重绘合成层）。
    */
   static syncSystemBar(dark: boolean, bg: string = ''): void {
+    void SafeArea.syncSystemBarAsync(dark, bg);
+  }
+
+  static async syncSystemBarAsync(dark: boolean, bg: string = ''): Promise<void> {
     SafeArea.lastDark = dark;
     if (bg !== '') {
       SafeArea.lastBg = bg;
@@ -163,6 +212,12 @@ export class SafeArea {
     if (SafeArea.mainWin === null) {
       return;
     }
+    if (SafeArea.barApplied && SafeArea.appliedBarDark === dark && SafeArea.appliedBarBg === SafeArea.lastBg) {
+      return;
+    }
+    SafeArea.barApplied = true;
+    SafeArea.appliedBarDark = dark;
+    SafeArea.appliedBarBg = SafeArea.lastBg;
     const contentColor: string = dark ? '#F2F4FA' : '#10131A';
     const props: window.SystemBarProperties = {
       statusBarColor: '#00000000',
@@ -173,11 +228,10 @@ export class SafeArea {
       isNavigationBarLightIcon: dark
     };
     try {
-      SafeArea.mainWin.setWindowSystemBarProperties(props).catch((e: BusinessError) => {
-        console.info('DSH_SAFE systemBar failed: ' + JSON.stringify(e));
-      });
+      await SafeArea.mainWin.setWindowSystemBarProperties(props);
     } catch (e) {
-      console.info('DSH_SAFE systemBar throw: ' + JSON.stringify(e));
+      SafeArea.barApplied = false;
+      console.info('DSH_SAFE systemBar failed: ' + JSON.stringify(e));
     }
   }
 

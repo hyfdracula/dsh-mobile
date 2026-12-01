@@ -5,7 +5,7 @@ import { Api, ApiInfo, SessionRow } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
 import { AppIcon, ICON_DARK } from '../common/AppIcon';
 import { CardIcon } from '../common/CardIcon';
-import { PageHeader, TopFade, buildTransparentHdsTitle } from '../common/Chrome';
+import { PageHeader, buildTransparentHdsTitle } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
 import { LegalDocKind } from '../common/LegalDocs';
 import { LinkLog } from '../common/LinkLog';
@@ -149,6 +149,9 @@ export struct SettingsPage {
   private linkTimer: number = -1;
   private saveTimer: number = -1;
   private subStack: NavPathStack = new NavPathStack();
+  private static cachedInfo: ApiInfo | null = null;
+  private static cachedBase: string = '';
+  private static cachedLan: boolean = false;
 
   private onConnProp(): void {
     if (this.wanBase !== '') {
@@ -186,6 +189,7 @@ export struct SettingsPage {
 
   private syncSubFromStack(): void {
     const names: string[] = this.subStack.getAllPathName();
+    AppStorage.setOrCreate('settingsSubStack', names.join('|'));
     if (names.length > 0) {
       this.sub = names[names.length - 1];
     } else if (this.readingMounted && this.readingRoute !== '') {
@@ -255,6 +259,26 @@ export struct SettingsPage {
     const ts: number | undefined = AppStorage.get<number>('textScale');
     this.textScaleUi = ts !== undefined && ts > 0 ? ts : 1;
     this.readVersion();
+    const suppressEnter: boolean = Motion.isEnterSuppressed();
+    if (suppressEnter) {
+      // 主题平滑重建时无动画还原用户当前停留的设置子页栈，绝不踢回根目录
+      const savedStack: string = AppStorage.get<string>('settingsSubStack') ?? '';
+      if (savedStack !== '') {
+        const parts: string[] = savedStack.split('|');
+        for (let i = 0; i < parts.length; i++) {
+          const p: string = parts[i].trim();
+          if (p !== '') {
+            this.subStack.pushPathByName(p, null, false);
+          }
+        }
+      }
+      if (SettingsPage.cachedInfo !== null) {
+        this.info = SettingsPage.cachedInfo;
+        this.base = SettingsPage.cachedBase;
+        this.lan = SettingsPage.cachedLan;
+        this.loading = false;
+      }
+    }
     this.syncSubFromStack();
     const nd: boolean | undefined = AppStorage.get<boolean>('notifyDone');
     const nb: boolean | undefined = AppStorage.get<boolean>('notifyBgOnly');
@@ -265,7 +289,7 @@ export struct SettingsPage {
     this.editBase = this.wanBase;
     this.editToken = this.token0;
     this.lastTab = this.shellTab;
-    if (!Motion.isFlagship(this.motionMode)) {
+    if (!Motion.isFlagship(this.motionMode) || suppressEnter) {
       this.rootEntered = true;
     } else if (this.shellTab === 1) {
       this.rootEntered = false;
@@ -349,11 +373,16 @@ export struct SettingsPage {
   }
 
   private async load(): Promise<void> {
-    this.loading = true;
+    if (this.info === null) {
+      this.loading = true;
+    }
     try {
       this.info = await this.api.info();
       this.base = this.api.currentBase();
       this.lan = this.api.isLan();
+      SettingsPage.cachedInfo = this.info;
+      SettingsPage.cachedBase = this.base;
+      SettingsPage.cachedLan = this.lan;
       this.err = '';
     } catch (e) {
       this.err = (e as Error).message;
@@ -588,13 +617,13 @@ export struct SettingsPage {
     return 'neutral';
   }
 
-  private navIconRes(id: string): Resource {
-    if (id === 'connect') return $r('app.media.ic_pc');
-    if (id === 'agents') return $r('app.media.ic_set_agent');
-    if (id === 'appearance') return $r('app.media.ic_set_look');
-    if (id === 'notify') return $r('app.media.ic_set_bell');
-    if (id === 'data') return $r('app.media.ic_set_disk');
-    return $r('app.media.ic_set_info');
+  private navIconSymbol(id: string): Resource {
+    if (id === 'connect') return $r('sys.symbol.display');
+    if (id === 'agents') return $r('sys.symbol.wand_and_stars');
+    if (id === 'appearance') return $r('sys.symbol.paintbrush_pointed_circle_fill');
+    if (id === 'notify') return $r('sys.symbol.bell_fill');
+    if (id === 'data') return $r('sys.symbol.externaldrive_fill');
+    return $r('sys.symbol.info_circle_fill');
   }
 
   private aboutRows(): AboutRow[] {
@@ -615,9 +644,9 @@ export struct SettingsPage {
         .fontColor(Tokens.fg)
         .animation(null)
         .opacity(this.rootEntered ? 1 : 0)
-        .animation(this.rootEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_SUB_TITLE, this.motionMode, 220) : null)
-        .translate({ x: this.rootEntered ? 0 : Motion.HEADER_SLIDE_SUB_TITLE_X })
-        .animation(this.rootEntered ? Motion.headerTitleSlideAnim(Motion.HEADER_DELAY_SUB_TITLE, this.motionMode) : null)
+        .animation(this.rootEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode, 220) : null)
+        .translate({ x: this.rootEntered ? 0 : Math.abs(Motion.HEADER_SLIDE_RIGHT_OUTER_X) })
+        .animation(this.rootEntered ? Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode) : null)
       Blank()
     }
     .width('100%').height(52).padding({ left: 16, right: 16 })
@@ -655,8 +684,7 @@ export struct SettingsPage {
   navRowCard(r: NavRow, fallbackDistVp: number) {
     Row() {
       CardIcon({
-        imageRes: this.navIconRes(r.id),
-        useImage: true,
+        symbol: this.navIconSymbol(r.id),
         badgeSize: 24,
         glyphSize: 22,
         entered: this.rootEntered,
@@ -755,7 +783,21 @@ export struct SettingsPage {
       }
       .alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 12 })
 
-      if (!this.loading && this.err === '') {
+      if (this.loading) {
+        Row({ space: 5 }) {
+          LoadingProgress()
+            .width(13)
+            .height(13)
+            .color(Tokens.accent)
+          Text('检测中')
+            .fontSize(Tokens.fsCaption)
+            .fontColor(Tokens.accent)
+        }
+        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .borderRadius(Tokens.rPill)
+        .backgroundColor(Tokens.accentSoft)
+        .alignItems(VerticalAlign.Center)
+      } else if (this.err === '') {
         Row() {
           Row().width(7).height(7).borderRadius(Tokens.rPill).backgroundColor(Tokens.ok)
           Text(this.lan ? '局域网' : '公网')
@@ -766,7 +808,7 @@ export struct SettingsPage {
         .padding({ left: 8, right: 8, top: 4, bottom: 4 })
         .borderRadius(Tokens.rPill)
         .backgroundColor(Tokens.doneBg)
-      } else if (!this.loading && this.err !== '') {
+      } else {
         Row() {
           Row().width(7).height(7).borderRadius(Tokens.rPill).backgroundColor(Tokens.err)
           Text('未连接')
@@ -1068,14 +1110,8 @@ export struct SettingsPage {
         padTop: true,
         immersive: true,
         subPageDepth: (name === 'agent_engines' || name === 'connect_address' || name === 'about_changelog') ? 2 : 1,
-        rightKind: name === 'connect' ? 'icon' : 'none',
-        rightIcon: $r('app.media.ic_scan'),
-        onBack: () => { this.closeSub(); },
-        onRight: () => {
-          this.pairEntry = 'scan';
-          this.subStack.pushPathByName('pair_connect', null);
-          this.syncSubFromStack();
-        }
+        rightKind: 'none',
+        onBack: () => { this.closeSub(); }
       })
     }
     .width('100%')
@@ -1105,8 +1141,6 @@ export struct SettingsPage {
           }
           .width('100%').height('100%').scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
-
-          TopFade({ fadeHeight: this.topInset + 68 })
         }
         .width('100%').height('100%').backgroundColor(this.themeBg)
       }
@@ -1166,7 +1200,6 @@ export struct SettingsPage {
             .width('100%').height('100%').scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring).align(Alignment.Top)
 
-            TopFade({ fadeHeight: this.topInset + 68 })
             this.rootHeader()
           }
           .width('100%').height('100%').backgroundColor(this.themeBg)

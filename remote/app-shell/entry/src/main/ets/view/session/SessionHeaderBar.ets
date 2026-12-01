@@ -34,6 +34,7 @@ export struct SessionHeaderBar {
   onOpenNewWs: () => void = () => {};
   onExitArchived: () => void = () => {};
   onPickMachine: (id: string) => void = () => {};
+  onOpenRemoteDesktop: () => void = () => {};
   onSelectGroupBy: (g: string) => void = () => {};
   onSelectSortBy: (sb: string) => void = () => {};
   onSetArchived: (want: boolean) => void = () => {};
@@ -51,7 +52,7 @@ export struct SessionHeaderBar {
   @StorageLink('wideScreen') wideScreen: boolean = false;
   @StorageLink('shellTab') @Watch('onShellTabChange') shellTab: number = 0;
 
-  @State private hdrEntered: boolean = false;
+  @State private hdrEntered: boolean = true;
   @State private searchGrow: number = 1;
   @State private searchGlyphTrigger: number = -1;
   @State private wsMenuOn: boolean = false;
@@ -59,10 +60,14 @@ export struct SessionHeaderBar {
   @State private devOn: boolean = false;
   private hdrTimer: number = -1;
   private lastTab: number = 0;
+  private static coldMountDone: boolean = false;
 
   aboutToAppear(): void {
     this.lastTab = this.shellTab;
-    if (!Motion.isFlagship(this.motionMode)) {
+    // 冷启动首帧或深浅主题平滑切换窗口内直接以稳态呈现顶栏，消除启动屏退场及换肤时的空顶栏弹入闪烁；
+    // 后续切页返回首页时仍保留完整的旗舰弹簧横扫入场动效。
+    if (!SessionHeaderBar.coldMountDone || !Motion.isFlagship(this.motionMode) || Motion.isEnterSuppressed()) {
+      SessionHeaderBar.coldMountDone = true;
       this.hdrEntered = true;
       return;
     }
@@ -419,7 +424,7 @@ export struct SessionHeaderBar {
                     .fontColor(Tokens.fg)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: this.wideScreen ? 220 : 144 })
+                    .constraintSize({ maxWidth: this.wideScreen ? 220 : 122 })
                   Image($r('app.media.ic_down'))
                     .width(13)
                     .height(13)
@@ -480,6 +485,31 @@ export struct SessionHeaderBar {
 
             Blank()
 
+            // 远程桌面直达圆钮（首页顶栏设备级入口，尺寸对齐 46x46 顶栏圆钮）
+            Stack() {
+              Image($r('app.media.ic_remote_desktop'))
+                .width(20).height(20)
+                .fillColor(Tokens.fg)
+                .objectFit(ImageFit.Contain)
+            }
+            .width(46).height(46).borderRadius(Tokens.rPill)
+            .backgroundColor(this.pillBg())
+            .backdropBlur(this.pillBlur())
+            .border({ width: 1, color: this.pillBorderColor() })
+            .shadow(this.pillShadow())
+            .systemMaterial(this.pillMat())
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+            .accessibilityText('远程桌面')
+            .onClick(() => {
+              Haptics.tap();
+              this.onOpenRemoteDesktop();
+            })
+            .animation(null)
+            .opacity(this.hdrEntered ? 1 : 0)
+            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(145, this.motionMode, 205) : null)
+            .translate({ x: this.hdrEntered ? 0 : -148 })
+            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(145, this.motionMode) : null)
+
             // 切换电脑圆钮（F05 统一弹出卡片，尺寸对齐聊天页 46x46 顶部控件）
             Stack() {
               Image($r('app.media.ic_pc'))
@@ -487,7 +517,7 @@ export struct SessionHeaderBar {
                 .fillColor((this.machinesVer >= 0 && Machines.list().length > 1) ? Tokens.accent : Tokens.fg)
                 .objectFit(ImageFit.Contain)
             }
-            .width(46).height(46).borderRadius(Tokens.rPill)
+            .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 7 })
             .backgroundColor(this.pillBg())
             .backdropBlur(this.pillBlur())
             .border({ width: 1, color: this.pillBorderColor() })
@@ -525,7 +555,7 @@ export struct SessionHeaderBar {
                 .fillColor(this.archivedView ? Tokens.accent : Tokens.fg)
                 .objectFit(ImageFit.Contain)
             }
-            .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 9 })
+            .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 7 })
             .backgroundColor(this.pillBg())
             .backdropBlur(this.pillBlur())
             .border({ width: 1, color: this.pillBorderColor() })
@@ -556,30 +586,33 @@ export struct SessionHeaderBar {
               Motion.popupMenuTransition(this.motionMode, true)
             ))
 
-            // 搜索圆钮（灵动档与展开搜索栏共享 geometryTransition 实现一镜到底）
+            // 搜索圆钮（外层承接横扫入场，内层挂载 geometryTransition，避免两者在离屏切 Tab 时冲突卡位）
             Stack() {
-              if (Motion.isVivid(this.motionMode)) {
-                SymbolGlyph($r('sys.symbol.magnifyingglass'))
-                  .fontSize(20)
-                  .fontColor([Tokens.fg])
-              } else {
-                Image($r('app.media.ic_search'))
-                  .width(20).height(20).fillColor(Tokens.fg).objectFit(ImageFit.Contain)
+              Stack() {
+                if (Motion.isVivid(this.motionMode)) {
+                  SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                    .fontSize(20)
+                    .fontColor([Tokens.fg])
+                } else {
+                  Image($r('app.media.ic_search'))
+                    .width(20).height(20).fillColor(Tokens.fg).objectFit(ImageFit.Contain)
+                }
               }
+              .width(46).height(46).borderRadius(Tokens.rPill)
+              .backgroundColor(this.pillBg())
+              .backdropBlur(this.pillBlur())
+              .border({ width: 1, color: this.pillBorderColor() })
+              .shadow(this.pillShadow())
+              .systemMaterial(this.pillMat())
+              .geometryTransition(Motion.geoId('session_search_bar', this.motionMode), { follow: true })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+              .accessibilityText('搜索会话')
+              .onClick(() => {
+                Haptics.tap();
+                this.openSearch();
+              })
             }
-            .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 9 })
-            .backgroundColor(this.pillBg())
-            .backdropBlur(this.pillBlur())
-            .border({ width: 1, color: this.pillBorderColor() })
-            .shadow(this.pillShadow())
-            .systemMaterial(this.pillMat())
-            .geometryTransition(Motion.geoId('session_search_bar', this.motionMode), { follow: true })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-            .accessibilityText('搜索会话')
-            .onClick(() => {
-              Haptics.tap();
-              this.openSearch();
-            })
+            .width(46).height(46).margin({ left: 7 })
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
             .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(Motion.HEADER_DELAY_RIGHT_OUTER, this.motionMode, 220) : null)

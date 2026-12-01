@@ -31,7 +31,7 @@ export struct AboutPanel {
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
-    if (Motion.isFlagship(this.motionMode)) {
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
       this.entered = false;
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;

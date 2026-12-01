@@ -1,14 +1,42 @@
 /**
- * 多 Agent 后端统一契约与能力矩阵（与 Cordis / DSH 解耦，未来可直接抽成独立常驻网关）。
+ * 多 Agent 后端统一契约与能力矩阵（与 Cordis / DSH 解耦，支持动态注册自定义 ACP 引擎与配套桥接插件）。
  */
 import type { TaskStep } from '../task-steps.ts'
 import type { ChatMessage } from '../transcript.ts'
-import type { ContextUsage, SessionRow, SessionStats } from '../projections.ts'
+import type { ContextUsage, SessionStats } from '../projections.ts'
 
-export type BackendId = 'dsh' | 'codex' | 'claude' | 'opencode' | 'antigravity'
+export type BuiltinBackendId = 'dsh' | 'codex' | 'claude' | 'opencode' | 'antigravity' | 'openclaw' | 'deveco'
+export type BackendId = BuiltinBackendId | (string & {})
 
-export const EXTERNAL_BACKEND_IDS: readonly BackendId[] = ['codex', 'claude', 'opencode', 'antigravity']
-export const ALL_BACKEND_IDS: readonly BackendId[] = ['dsh', 'codex', 'claude', 'opencode', 'antigravity']
+export const BUILTIN_EXTERNAL_BACKEND_IDS: readonly BuiltinBackendId[] = ['codex', 'claude', 'opencode', 'antigravity', 'openclaw', 'deveco']
+export const EXTERNAL_BACKEND_IDS: readonly BackendId[] = BUILTIN_EXTERNAL_BACKEND_IDS
+export const ALL_BACKEND_IDS: readonly BackendId[] = ['dsh', ...BUILTIN_EXTERNAL_BACKEND_IDS]
+
+const VALID_CUSTOM_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
+const RESERVED_BACKEND_IDS = new Set([
+  'dsh',
+  'codex',
+  'claude',
+  'opencode',
+  'antigravity',
+  'openclaw',
+  'deveco',
+  'all',
+  'custom',
+  'templates',
+  'plugin',
+  'plugins',
+  'bridge',
+  'http',
+  'https',
+  'file',
+  'ws',
+  'wss',
+])
+
+export function isValidCustomBackendId(id: string): boolean {
+  return VALID_CUSTOM_ID_RE.test(id) && !RESERVED_BACKEND_IDS.has(id)
+}
 
 /** 各后端逐项声明的能力，客户端据此动态隐藏不支持的功能，绝不做硬编码猜测。 */
 export interface BackendCapabilities {
@@ -27,6 +55,50 @@ export interface BackendCapabilities {
   fork: boolean
   archivePin: boolean
   webConsole: boolean
+  renameSession?: boolean
+  deleteSession?: boolean
+}
+
+/** 宿主配套增强桥接插件描述（如 Antigravity `agent-mobile-bridge`）。 */
+export interface CompanionPluginInfo {
+  id: string
+  backendId: BackendId
+  name: string
+  supported: boolean
+  installed: boolean
+  enabled: boolean
+  version: string
+  upToDate: boolean
+  remoteApproval: boolean
+  liveConnected: boolean
+  installDir: string
+  features: string[]
+}
+
+/** 用户自定义 ACP 引擎持久化配置（零代码接入任意兼容 ACP v1 的 CLI Agent）。 */
+export interface CustomAcpBackendSpec {
+  id: string
+  label: string
+  command: string
+  args: string[]
+  autoApprove: boolean
+  templateId?: string
+  createdAt: number
+}
+
+/** 预置一键添加的常见 ACP 智能体模板。 */
+export interface AcpAgentTemplate {
+  id: string
+  label: string
+  command: string
+  args: string[]
+  autoApprove: boolean
+  description: string
+}
+
+export interface BackendModelEffort {
+  id: string
+  name: string
 }
 
 export interface BackendModelOption {
@@ -34,6 +106,8 @@ export interface BackendModelOption {
   name: string
   provider: string
   description?: string
+  efforts?: BackendModelEffort[]
+  defaultEffort?: string
 }
 
 export interface BackendProbeResult {
@@ -46,12 +120,17 @@ export interface BackendProbeResult {
 export interface BackendInfo {
   id: BackendId
   label: string
+  kind?: 'builtin' | 'custom_acp'
   installed: boolean
   enabled: boolean
   version: string
   status: 'ready' | 'disabled' | 'unavailable' | 'error'
   sessionCount: number
   error?: string
+  command?: string
+  args?: string[]
+  autoApprove?: boolean
+  companionPlugin?: CompanionPluginInfo | null
   capabilities: BackendCapabilities
 }
 
@@ -108,6 +187,7 @@ export interface BackendNotifyEvent {
   title: string
   kind: 'done' | 'asking'
   status?: string
+  turnKey?: string
 }
 
 /** 推送给客户端 SSE 流的统一事件结构（兼容现有 ChatPage 增量消费）。 */
@@ -133,6 +213,7 @@ export interface BackendMessagesResult {
   total: number
   hasMore: boolean
   model?: string
+  reasoningEffort?: string
   cwd?: string
   running: boolean
   asking: boolean
@@ -144,10 +225,11 @@ export interface BackendMessagesResult {
 export interface AgentBackend {
   readonly id: BackendId
   readonly label: string
+  readonly kind?: 'builtin' | 'custom_acp'
   readonly capabilities: BackendCapabilities
 
   probe(force?: boolean): Promise<BackendProbeResult>
-  listSessions(limit?: number): Promise<BackendSessionRow[]>
+  listSessions(limit?: number, opts?: { includeArchived?: boolean }): Promise<BackendSessionRow[]>
   getMessages(rawId: string, opts?: { limit?: number; offset?: number; compact?: boolean }): Promise<BackendMessagesResult>
   createSession(cwd: string, opts?: { title?: string; model?: string }): Promise<BackendSessionRow>
   sendMessage(
@@ -160,21 +242,33 @@ export interface AgentBackend {
   getAsk(rawId: string): BackendAskState
   answerAsk(rawId: string, askId: string, answers: Record<string, string>): Promise<boolean>
   listModels(): Promise<BackendModelOption[]>
-  setModel?(rawId: string, model: string): Promise<boolean>
+  setModel?(rawId: string, model: string, reasoningEffort?: string): Promise<boolean>
+  renameSession?(rawId: string, title: string): Promise<boolean>
+  archiveSession?(rawId: string, archived: boolean): Promise<boolean>
+  pinSession?(rawId: string, pinned: boolean): Promise<boolean>
+  deleteSession?(rawId: string): Promise<boolean>
+  forkSession?(rawId: string, opts?: { atSeq?: number }): Promise<string>
+  compactSession?(rawId: string): Promise<boolean>
   setNotifyHook?(fn: ((ev: BackendNotifyEvent) => void) | null): void
+  getLastTurnStatus?(rawId: string): string | null
   isRunning(rawId: string): boolean
   dispose(): void
 }
 
-const PREFIX_RE = /^(codex|claude|opencode|antigravity):(.+)$/
+const PREFIX_RE = /^([a-z][a-z0-9_-]{1,31}):(.+)$/
+const NON_BACKEND_SCHEMES = new Set(['dsh', 'http', 'https', 'file', 'ws', 'wss'])
 
-/** 解析带前缀的跨后端会话 ID；无已知前缀时默认归属 DSH，保证老路径 100% 兼容。 */
+/** 解析带前缀的跨后端会话 ID；无已知外部前缀时默认归属 DSH，保证老路径 100% 兼容。 */
 export function parseSessionId(sid: string): { backend: BackendId; rawId: string } {
   const m = PREFIX_RE.exec(sid)
   if (!m) {
     return { backend: 'dsh', rawId: sid }
   }
-  return { backend: m[1] as BackendId, rawId: m[2] }
+  const prefix = m[1] as string
+  if (NON_BACKEND_SCHEMES.has(prefix)) {
+    return { backend: 'dsh', rawId: sid }
+  }
+  return { backend: prefix, rawId: m[2] as string }
 }
 
 /** 生成对外统一的会话 ID：DSH 保持原样，外部后端使用 `<backend>:<rawId>`。 */
@@ -199,4 +293,6 @@ export const DSH_CAPABILITIES: BackendCapabilities = {
   fork: true,
   archivePin: true,
   webConsole: true,
+  renameSession: true,
+  deleteSession: false,
 }
