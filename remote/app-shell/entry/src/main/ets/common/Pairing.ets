@@ -25,6 +25,7 @@ export interface PairClaim {
   ok: boolean;
   token: string;
   base: string;
+  publicUrl?: string;
   host: string;
   hostId?: string;
   e2eePub?: string;
@@ -66,6 +67,7 @@ export interface RemotePairPollResp {
   expiresAt?: number;
   token?: string;
   base?: string;
+  publicUrl?: string;
   host?: string;
   hostId?: string;
   e2eePub?: string;

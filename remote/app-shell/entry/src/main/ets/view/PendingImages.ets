@@ -62,6 +62,7 @@ export struct PendingImages {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.Start)
     .width('100%')
     .height(84)
     .padding({ top: 8, bottom: 2 })

@@ -491,23 +491,37 @@ export function apply(ctx: any, rawConfig?: Config): void {
       const forwarded = req.headers['x-forwarded-proto']
       const scheme = typeof forwarded === 'string' && forwarded.toLowerCase() === 'https' ? 'https' : 'http'
       const lan = lanBases(port)
+      const lanV4 = lan.filter((u) => !u.includes('['))
+      const tunnelUrl = prefs.allowRemote ? prefs.publicUrl.trim() : ''
       const base =
         typeof headerHost === 'string' && headerHost.length > 0
           ? `${scheme}://${headerHost}`
           : (lan[0] ?? `http://127.0.0.1:${String(port)}`)
+      const claimLan: string[] = []
+      if (prefs.allowLan) {
+        for (const u of (lanV4.length > 0 ? lanV4 : lan)) {
+          if (!claimLan.includes(u)) claimLan.push(u)
+        }
+        // 兼容旧版客户端（<= 3.3.0）：旧版尚未读取 publicUrl 字段，会从 lan[] 提取非局域网地址作为公网入口
+        if (tunnelUrl !== '' && !claimLan.includes(tunnelUrl)) {
+          claimLan.push(tunnelUrl)
+        }
+      }
+      const qrAlts = tunnelUrl !== '' ? [tunnelUrl, ...lan.slice(1)] : lan.slice(1)
       await record(logFile, `200 PAIR claim base=${base} from ${peer} local=${String(local)}`)
       send(res, 200, {
         ok: true,
         token,
         base,
+        publicUrl: tunnelUrl,
         host: hostname(),
         hostId,
         e2eePub,
         e2ee: true,
         version: VERSION,
         port,
-        lan: prefs.allowLan ? lan : [],
-        qr: pairPayload(base, pairing.ensurePair().code, lan.slice(1)),
+        lan: claimLan,
+        qr: pairPayload(base, pairing.ensurePair().code, qrAlts),
       })
       return
     }
@@ -584,22 +598,34 @@ export function apply(ctx: any, rawConfig?: Config): void {
       const forwarded = req.headers['x-forwarded-proto']
       const scheme = typeof forwarded === 'string' && forwarded.toLowerCase() === 'https' ? 'https' : 'http'
       const lan = lanBases(port)
+      const lanV4 = lan.filter((u) => !u.includes('['))
+      const tunnelUrl = prefs.allowRemote ? prefs.publicUrl.trim() : ''
       const base =
         typeof headerHost === 'string' && headerHost.length > 0
           ? `${scheme}://${headerHost}`
-          : (prefs.publicUrl || lan[0] || `http://127.0.0.1:${String(port)}`)
+          : (tunnelUrl || lan[0] || `http://127.0.0.1:${String(port)}`)
+      const pollLan: string[] = []
+      if (prefs.allowLan) {
+        for (const u of (lanV4.length > 0 ? lanV4 : lan)) {
+          if (!pollLan.includes(u)) pollLan.push(u)
+        }
+        if (tunnelUrl !== '' && !pollLan.includes(tunnelUrl)) {
+          pollLan.push(tunnelUrl)
+        }
+      }
       send(res, 200, {
         ok: true,
         status: 'approved',
         token,
         base,
+        publicUrl: tunnelUrl,
         host: hostname(),
         hostId,
         e2eePub,
         e2ee: true,
         version: VERSION,
         port,
-        lan: prefs.allowLan ? lan : [],
+        lan: pollLan,
       })
       return
     }
@@ -663,6 +689,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
       }
 
       if (path === '/api/info') {
+        const infoPrefs = pairPrefs()
         send(res, 200, {
           ok: true,
           version: VERSION,
@@ -672,6 +699,8 @@ export function apply(ctx: any, rawConfig?: Config): void {
           e2ee: true,
           addresses: lanAddresses(),
           port,
+          publicUrl: infoPrefs.allowRemote ? infoPrefs.publicUrl.trim() : '',
+          allowRemote: infoPrefs.allowRemote,
           sessions: true,
           messages: zstdDecompressSync !== undefined,
           send: true,

@@ -50,7 +50,7 @@
 3. **每完成任务必更新常驻文档**：
    - 同步更新 `docs/DEVELOPMENT.md`（架构/约定/避坑录）、`HANDOFF.md`（版本记录与交付信息），必要时同步 `AGENTS.md` 与 `CLAUDE.md`，且确保同步到公开开发仓的文档同样严格零 Emoji、零本机路径与密钥。
 4. **发版边界（严守）**：
-   - 日常迭代完成后，统一递增 App（`AppScope/app.json5`、`Changelog.ets` `channel: 'dev'`）与网关（`gateway/package.json`、`gateway/src/state.ts`）第三位小版本号，运行 `scripts/push-dev.ps1` 自动扫描脱敏并双推至 `hyfdracula/dsh-mobile-dev` 与 `hyfdracula/dsh-mobile-connect-dev`。
+   - **开发仓推送以用户明确授权为准**：日常迭代正常统一递增 App（`AppScope/app.json5`、`Changelog.ets` `channel: 'dev'`）与网关（`gateway/package.json`、`gateway/src/state.ts`）第三位小版本号、完成本地构建/热重启与模拟器验收并更新常驻文档；`v3.3.4` 已按用户明确指令经 `scripts/push-dev.ps1` 推送至 `hyfdracula/dsh-mobile-dev` 与 `hyfdracula/dsh-mobile-connect-dev`，后续小版本是否自动推送 `-dev` 仓须遵从用户最新指示。
    - **未经用户明确指令，严禁推送正式主仓（`dsh-mobile` / `dsh-mobile-connect`）或发布 npm，严禁向桌面复制 `.hap` 文件，严禁在任何提交物中带入本机用户目录名或密钥。**
 
-完整架构细节、多引擎协议差异与 55 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。
+完整架构细节、多引擎协议差异与 59 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。

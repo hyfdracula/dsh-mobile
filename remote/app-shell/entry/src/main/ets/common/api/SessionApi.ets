@@ -179,6 +179,7 @@ export class SessionApi {
       context: r.context,
       running: r.running,
       firstSeq: r.firstSeq,
+      lastSeq: r.lastSeq,
       lastTurn: r.lastTurn,
       lastErr: r.lastErr,
       queue: r.queue,

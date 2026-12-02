@@ -12,6 +12,7 @@ import { Marks } from '../common/Marks';
 import { Unread } from '../common/Unread';
 import { SessionList } from './SessionList';
 import { SettingsPage } from './SettingsPage';
+import { DeskTabPage } from './desk/DeskTabPage';
 
 /** 连续单会话盯梢失败达到此次数后才放弃，避免偶发网络抖动误丢弃盯梢任务。 */
 const MAX_WATCH_FAILS: number = 5;
@@ -70,6 +71,42 @@ export struct ShellPage {
   @StorageLink('fgProbe') @Watch('onForegroundProbe') fgProbe: number = 0;
   @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
   @StorageLink('pendingOpenSession') pendingOpenSession: string = '';
+  @StorageLink('deskUnlocked') @Watch('onDeskUnlocked') deskUnlocked: boolean = false;
+  @StorageLink('deskUnread') deskUnread: number = 0;
+  @StorageLink('jumpToDeskTab') @Watch('onJumpToDesk') jumpToDeskTab: number = 0;
+
+  private settingsTabIdx(): number {
+    return this.deskUnlocked ? 2 : 1;
+  }
+
+  private onDeskUnlocked(): void {
+    const maxIdx: number = this.settingsTabIdx();
+    if (this.deskUnlocked && this.idx === 1) {
+      // 刚在设置页（原索引 1）完成解锁，将设置索引平移到 2
+      this.idx = 2;
+      AppStorage.setOrCreate('shellTab', 2);
+    } else if (!this.deskUnlocked && this.idx > maxIdx) {
+      this.idx = maxIdx;
+      AppStorage.setOrCreate('shellTab', maxIdx);
+    }
+  }
+
+  private onJumpToDesk(): void {
+    if (!this.deskUnlocked) {
+      return;
+    }
+    AppStorage.setOrCreate('settingsBack', Date.now());
+    AppStorage.setOrCreate('settingsSub', '');
+    AppStorage.setOrCreate('settingsSubStack', '');
+    this.idx = 1;
+    AppStorage.setOrCreate('shellTab', 1);
+    setTimeout(() => {
+      try {
+        this.tc.changeIndex(1);
+      } catch (_e) {
+      }
+    }, 32);
+  }
 
   private onMachineEpoch(): void {
     this.lastTurnId.clear();
@@ -100,8 +137,9 @@ export struct ShellPage {
   aboutToAppear(): void {
     // 换主题会重建本组件：同步恢复用户原所在 tab，HdsTabs 直接以目标 index 挂载，杜绝首帧闪回首页。
     const saved: number | undefined = AppStorage.get<number>('shellTab');
+    const maxIdx: number = this.settingsTabIdx();
     if (saved !== undefined && saved >= 0) {
-      this.idx = saved;
+      this.idx = saved <= maxIdx ? saved : maxIdx;
     }
     try {
       const sup: boolean = uiMaterial.isImmersiveMaterialSupported();
@@ -455,20 +493,42 @@ export struct ShellPage {
       .objectFit(ImageFit.Contain)
   }
 
+  /** 工单图标：文档徽标 + 未读红点 */
+  @Builder
+  iconDesk() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      SymbolGlyph($r('sys.symbol.doc_text_fill'))
+        .fontSize(22)
+        .fontColor([this.tint(1)])
+      if (this.deskUnread > 0) {
+        Row()
+          .width(7)
+          .height(7)
+          .borderRadius(Tokens.rPill)
+          .backgroundColor(Tokens.err)
+          .translate({ x: 3, y: -1 })
+      }
+    }
+    .width(24)
+    .height(23)
+  }
+
   /** 设置图标：齿轮 */
   @Builder
   iconSettings() {
     Image($r('app.media.ic_gear'))
       .width(23)
       .height(23)
-      .fillColor(this.tint(1))
+      .fillColor(this.tint(this.settingsTabIdx()))
       .objectFit(ImageFit.Contain)
   }
 
   /** 底部浮岛样式：中小大屏自适应宽度，受全局沉浸光感开关控制。 */
   private floatStyle(): HdsTabsFloatingStyle {
     const _darkSync: boolean = this.themeDark;
-    const w: HdsBarWidthRangeOptions = { smallWidth: 264, mediumWidth: 300, largeWidth: 340 };
+    const w: HdsBarWidthRangeOptions = this.deskUnlocked
+      ? { smallWidth: 304, mediumWidth: 344, largeWidth: 384 }
+      : { smallWidth: 264, mediumWidth: 300, largeWidth: 340 };
     const style: HdsTabsFloatingStyle = { barWidth: w, barBottomMargin: 18 };
     if (this.hdsOn && Mat.isImmersiveReady()) {
       const mat: SystemMaterialParams = {
@@ -484,11 +544,13 @@ export struct ShellPage {
   }
 
   @Builder
-  tabPill(i: number, label: string) {
+  tabPill(i: number, label: string, kind: string) {
     Stack() {
       Column() {
-        if (i === 0) {
+        if (kind === 'chat') {
           this.iconChat()
+        } else if (kind === 'desk') {
+          this.iconDesk()
         } else {
           this.iconSettings()
         }
@@ -524,84 +586,98 @@ export struct ShellPage {
     })
   }
 
+  @Builder
+  settingsBody() {
+    SettingsPage({
+      api: this.api,
+      wanBase: this.wanBase,
+      token0: this.token0,
+      themeMode: this.themeMode,
+      systemDark: this.systemDark,
+      netMode: this.netMode,
+      haptics: this.haptics,
+      hdsOn: this.hdsOn,
+      defaultLan: this.defaultLan,
+      onReset: () => {
+        this.onReset();
+      },
+      onSave: (b: string, t: string) => {
+        this.onSave(b, t);
+      },
+      machineName: this.machineName,
+      onPickMachine: (id: string) => {
+        this.onPickMachine(id);
+      },
+      onRemoveMachine: (id: string) => {
+        this.onRemoveMachine(id);
+      },
+      onAddMachine: (wan: string, token: string, name: string) => {
+        this.onAddMachine(wan, token, name);
+      },
+      onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => {
+        this.onSaveLan(b, t, lan, hostId, e2eePub, hostName);
+      },
+      onTheme: (m: string) => {
+        this.onTheme(m);
+      },
+      onNetMode: (m: string) => {
+        this.onNetMode(m);
+      },
+      onHaptics: (v: boolean) => {
+        this.onHaptics(v);
+      },
+      onHds: (v: boolean) => {
+        this.onHds(v);
+      }
+    })
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      HdsTabs({ controller: this.tc, index: this.idx }) {
-        TabContent() {
-          SessionList({ api: this.api, machineName: this.machineName, onPickMachine: this.onPickMachine })
-        }
-        .tabBar(this.tabPill(0, '会话'))
+      ForEach([this.deskUnlocked ? 3 : 2], (tabCount: number) => {
+        HdsTabs({ controller: this.tc, index: this.idx }) {
+          TabContent() {
+            SessionList({ api: this.api, machineName: this.machineName, onPickMachine: this.onPickMachine })
+          }
+          .tabBar(this.tabPill(0, '会话', 'chat'))
 
-        TabContent() {
-          SettingsPage({
-            api: this.api,
-            wanBase: this.wanBase,
-            token0: this.token0,
-            themeMode: this.themeMode,
-            systemDark: this.systemDark,
-            netMode: this.netMode,
-            haptics: this.haptics,
-            hdsOn: this.hdsOn,
-            defaultLan: this.defaultLan,
-            onReset: () => {
-              this.onReset();
-            },
-            onSave: (b: string, t: string) => {
-              this.onSave(b, t);
-            },
-            machineName: this.machineName,
-            onPickMachine: (id: string) => {
-              this.onPickMachine(id);
-            },
-            onRemoveMachine: (id: string) => {
-              this.onRemoveMachine(id);
-            },
-            onAddMachine: (wan: string, token: string, name: string) => {
-              this.onAddMachine(wan, token, name);
-            },
-            onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => {
-              this.onSaveLan(b, t, lan, hostId, e2eePub, hostName);
-            },
-            onTheme: (m: string) => {
-              this.onTheme(m);
-            },
-            onNetMode: (m: string) => {
-              this.onNetMode(m);
-            },
-            onHaptics: (v: boolean) => {
-              this.onHaptics(v);
-            },
-            onHds: (v: boolean) => {
-              this.onHds(v);
+          if (tabCount === 3) {
+            TabContent() {
+              DeskTabPage()
             }
-          })
+            .tabBar(this.tabPill(1, '工单', 'desk'))
+          }
+
+          TabContent() {
+            this.settingsBody()
+          }
+          .tabBar(this.tabPill(tabCount - 1, '设置', 'settings'))
         }
-        .tabBar(this.tabPill(1, '设置'))
-      }
-      .barHeight(this.sheetOpen || this.settingsSub !== '' ? 0 : 64)
-      .barFloatingStyle(this.floatStyle())
-      .barMode(BarMode.Fixed)
-      .barPosition(BarPosition.End)
-      .vertical(false)
-      .barOverlap(true)
-      .barBackgroundColor(this.hdsOn ? (Mat.isImmersiveReady() ? Color.Transparent : Tokens.glassBar) : Tokens.surface)
-      .barBackgroundBlurStyle(this.hdsOn ? (Mat.isImmersiveReady() ? BlurStyle.NONE : BlurStyle.COMPONENT_THICK) : BlurStyle.NONE)
-      .scrollable(false)
-      .animationDuration(0)
-      .onChange((i: number) => {
-        this.idx = i;
-        AppStorage.setOrCreate('shellTab', i);
-        if (i === 0) {
-          AppStorage.setOrCreate('listDirty', Date.now());
-        }
-        if (i !== 1) {
-          AppStorage.setOrCreate('settingsBack', Date.now());
-          AppStorage.setOrCreate('settingsSub', '');
-          AppStorage.setOrCreate('settingsSubStack', '');
-        }
-      })
-      .width('100%')
-      .height('100%')
+        .barHeight(this.sheetOpen || this.settingsSub !== '' ? 0 : 64)
+        .barFloatingStyle(this.floatStyle())
+        .barMode(BarMode.Fixed)
+        .barPosition(BarPosition.End)
+        .vertical(false)
+        .barOverlap(true)
+        .barBackgroundColor(this.hdsOn ? (Mat.isImmersiveReady() ? Color.Transparent : Tokens.glassBar) : Tokens.surface)
+        .barBackgroundBlurStyle(this.hdsOn ? (Mat.isImmersiveReady() ? BlurStyle.NONE : BlurStyle.COMPONENT_THICK) : BlurStyle.NONE)
+        .scrollable(false)
+        .animationDuration(0)
+        .onChange((i: number) => {
+          this.idx = i;
+          AppStorage.setOrCreate('shellTab', i);
+          if (i === 0) {
+            AppStorage.setOrCreate('listDirty', Date.now());
+          }
+          if (i !== this.settingsTabIdx()) {
+            AppStorage.setOrCreate('settingsBack', Date.now());
+            AppStorage.setOrCreate('settingsSub', '');
+            AppStorage.setOrCreate('settingsSubStack', '');
+          }
+        })
+        .width('100%')
+        .height('100%')
+      }, (tabCount: number) => 'tabs-' + String(tabCount))
     }
     .width('100%')
     .height('100%')

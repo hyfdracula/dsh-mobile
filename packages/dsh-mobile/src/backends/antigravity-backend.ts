@@ -78,6 +78,13 @@ function normMsgText(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+function normMsgCompareKey(text: string): string {
+  return text
+    .replace(/\[已附带\s+\d+\s+张图片\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 export class AntigravityBackend extends AcpSessionBackend {
   readonly id = 'antigravity' as const
   readonly label = 'Antigravity'
@@ -1191,13 +1198,21 @@ export class AntigravityBackend extends AcpSessionBackend {
       // 合并手机刚发出但尚未落盘到 transcript_full.jsonl 的回合，防止退出重进或首秒刷盘延迟丢失消息
       const buffered = this.phoneTurnBuffer.get(realId)
       if (buffered && buffered.length > 0) {
-        const recentDisk = merged.slice(-16)
+        const recentDisk = merged.slice(-32)
+        const nowMs = Date.now()
+        let latestDiskTime = 0
+        for (const dm of recentDisk) {
+          if ((dm.time || 0) > latestDiskTime) latestDiskTime = dm.time || 0
+        }
         const unmatched: ChatMessage[] = []
         for (const pm of buffered) {
-          const pNorm = normMsgText(pm.text)
+          const pNorm = normMsgCompareKey(pm.text)
+          const pRaw = normMsgText(pm.text)
           const matchedInDisk = recentDisk.some((dm) => {
             if (dm.role !== pm.role) return false
-            const dNorm = normMsgText(dm.text)
+            const dNorm = normMsgCompareKey(dm.text)
+            const dRaw = normMsgText(dm.text)
+            if (pRaw !== '' && dRaw === pRaw) return true
             if (pNorm === '' || dNorm === '') return false
             if (dNorm === pNorm) return true
             if (pNorm.length >= 12 && (dNorm.includes(pNorm.slice(0, 60)) || pNorm.includes(dNorm.slice(0, 60)))) {
@@ -1205,16 +1220,29 @@ export class AntigravityBackend extends AcpSessionBackend {
             }
             return false
           })
-          if (!matchedInDisk) {
+          // 若磁盘已经落盘了明显晚于该缓冲消息的新回合，或超过宽限期仍未匹配，视为已由磁盘权威接管并淘汰，避免旧缓冲反复复活
+          const pmTime = pm.time || 0
+          const ageMs = pmTime > 0 ? nowMs - pmTime : 0
+          const supersededByDisk = pmTime > 0 && latestDiskTime >= pmTime + 2500
+          const expired = (!running && ageMs > 90_000) || ageMs > 300_000
+          if (!matchedInDisk && !supersededByDisk && !expired) {
             unmatched.push(pm)
           }
         }
-        if (unmatched.length === 0 && !running) {
+        // 即时按匹配结果收紧缓冲，绝不把已落盘消息留到后续回合溢出滑窗
+        if (unmatched.length === 0) {
           this.phoneTurnBuffer.delete(realId)
-        } else if (unmatched.length > 0) {
-          // 若末尾是占位空助手气泡，先移除再按序补齐真实手机回合
+        } else {
+          this.phoneTurnBuffer.set(realId, unmatched)
+          // 仅在末尾是完全空白的占位助手气泡时才移除，绝不误删真实思考/工具气泡
           const lastM = merged[merged.length - 1]
-          if (lastM && lastM.role === 'assistant' && lastM.text.trim() === '') {
+          if (
+            lastM
+            && lastM.role === 'assistant'
+            && lastM.text.trim() === ''
+            && !(lastM.thinking && lastM.thinking.trim() !== '')
+            && (!lastM.tools || lastM.tools.length === 0)
+          ) {
             merged.pop()
           }
           for (const u of unmatched) {
@@ -1224,16 +1252,7 @@ export class AntigravityBackend extends AcpSessionBackend {
               tools: u.tools ? u.tools.map((t) => ({ ...t })) : undefined,
             })
           }
-          if (running) {
-            merged.push({
-              seq: merged.length + 1,
-              role: 'assistant',
-              text: '',
-              thinking: '正在桌面端处理你的消息…',
-              tools: [],
-              time: Date.now(),
-            })
-          }
+          // 不再合成虚假的「正在桌面端处理你的消息…」助手气泡抬高 seq：running=true 且尾条为 user 时客户端会自动渲染 TypingBubble
         }
       }
 
@@ -1281,16 +1300,6 @@ export class AntigravityBackend extends AcpSessionBackend {
         seq: i + 1,
         tools: m.tools ? m.tools.map((t) => ({ ...t })) : undefined,
       }))
-      if (running && out[out.length - 1]?.role === 'user') {
-        out.push({
-          seq: out.length + 1,
-          role: 'assistant',
-          text: '',
-          thinking: '正在桌面端启动新会话…',
-          tools: [],
-          time: Date.now(),
-        })
-      }
       const presented = this.presentModelSelection(cache.pinnedModel || cache.model || '')
       return {
         messages: out,

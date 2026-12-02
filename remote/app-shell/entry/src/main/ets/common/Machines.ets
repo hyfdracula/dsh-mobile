@@ -1,6 +1,6 @@
 import preferences from '@ohos.data.preferences';
 import { AppCtx } from './AppCtx';
-import { isLanUrl } from './ApiUtil';
+import { isLanUrl, isRawIpv6Url } from './ApiUtil';
 import { LinkLog } from './LinkLog';
 import { Secret } from './Secret';
 
@@ -129,33 +129,55 @@ function sameMachineRow(a: Machine, b: Machine): boolean {
   return false;
 }
 
+/** 评估一个地址作为公网入口的优先级：0=局域网/空，1=裸 IPv6（家用路由器常默认拦截入站），2=公网 HTTP 域名/IPv4，3=公网 HTTPS 隧道。 */
+function wanPriority(u: string): number {
+  const clean: string = trimUrl(u);
+  if (clean === '' || isLanUrl(clean)) {
+    return 0;
+  }
+  if (isRawIpv6Url(clean)) {
+    return 1;
+  }
+  return clean.toLowerCase().startsWith('https://') ? 3 : 2;
+}
+
 function mergeUrlsInto(target: Machine, incomingWan: string, incomingLan: string[]): void {
   const curWan: string = trimUrl(target.wan);
   const newWan: string = trimUrl(incomingWan);
   const curLan: string[] = normalizeLanList(target.lan);
   const newLan: string[] = normalizeLanList(incomingLan);
 
-  // 非局域网公网地址保留在 wan，所有局域网地址去重并入 lan[]
+  // 优先选 HTTPS/公网域名入口写入 wan；绝不把 lan[] 中附带的裸 IPv6（如家用宽带 2409:...）提拔为公网入口
   let bestWan: string = '';
-  if (newWan !== '' && !isLanUrl(newWan)) {
-    bestWan = newWan;
-  } else if (curWan !== '' && !isLanUrl(curWan)) {
-    bestWan = curWan;
-  } else {
-    for (let i = 0; i < newLan.length; i++) {
-      if (!isLanUrl(newLan[i])) {
-        bestWan = newLan[i];
-        break;
-      }
+  let bestScore: number = 0;
+  const considerWan = (u: string, allowIpv6: boolean): void => {
+    const clean: string = trimUrl(u);
+    const score: number = wanPriority(clean);
+    if (score === 0) {
+      return;
     }
-    if (bestWan === '') {
-      for (let i = 0; i < curLan.length; i++) {
-        if (!isLanUrl(curLan[i])) {
-          bestWan = curLan[i];
-          break;
-        }
-      }
+    if (score === 1 && !allowIpv6) {
+      return;
     }
+    if (score > bestScore) {
+      bestWan = clean;
+      bestScore = score;
+    }
+  };
+
+  // 先看显式入参（新地址优先级同分时胜出，便于无缝切换新隧道），再看现有 wan
+  considerWan(newWan, false);
+  for (let i = 0; i < newLan.length; i++) {
+    considerWan(newLan[i], false);
+  }
+  considerWan(curWan, false);
+  for (let i = 0; i < curLan.length; i++) {
+    considerWan(curLan[i], false);
+  }
+  // 仅当无任何 HTTPS / 公网域名 / IPv4 入口，且调用方显式把裸 IPv6 作为主入口传入时才保底
+  if (bestWan === '') {
+    considerWan(newWan, true);
+    considerWan(curWan, true);
   }
 
   const lanMerged: string[] = [];
@@ -218,8 +240,8 @@ function dedupeRows(): boolean {
     if (aAct !== bAct) {
       return bAct - aAct;
     }
-    const aWan: number = a.wan !== '' && !isLanUrl(a.wan) ? 1 : 0;
-    const bWan: number = b.wan !== '' && !isLanUrl(b.wan) ? 1 : 0;
+    const aWan: number = wanPriority(a.wan);
+    const bWan: number = wanPriority(b.wan);
     if (aWan !== bWan) {
       return bWan - aWan;
     }
@@ -512,8 +534,15 @@ export class Machines {
     return Machines.upsertEx(wan, token, lan, name, activate, '', '');
   }
 
-  /** 回写 /api/info 探测到的 hostId / e2eePub / 新局域网候选并触发同机去重。 */
-  static updateMeta(id: string, hostId: string, e2eePub: string, lanAdd: string[] = []): Machine | null {
+  /** 回写 /api/info 探测到的 hostId / e2eePub / 新局域网候选 / 公网隧道地址并触发同机去重与公网入口自愈。 */
+  static updateMeta(
+    id: string,
+    hostId: string,
+    e2eePub: string,
+    lanAdd: string[] = [],
+    publicUrl: string = '',
+    allowReplaceWan: boolean = false
+  ): Machine | null {
     load();
     let target: Machine | null = null;
     for (let i = 0; i < rows.length; i++) {
@@ -528,6 +557,7 @@ export class Machines {
     let changed: boolean = false;
     const cleanHid: string = hostId.trim();
     const cleanPub: string = e2eePub.trim();
+    const cleanPubUrl: string = trimUrl(publicUrl);
     const oldHid: string = target.hostId !== undefined ? target.hostId.trim() : '';
     const oldPub: string = target.e2eePub !== undefined ? target.e2eePub.trim() : '';
     if (cleanHid !== '' && target.hostId !== cleanHid) {
@@ -543,10 +573,19 @@ export class Machines {
         changed = true;
       }
     }
+    if (cleanPubUrl !== '' && wanPriority(cleanPubUrl) >= 2 && target.wan !== cleanPubUrl) {
+      const curScore: number = wanPriority(target.wan);
+      const nextScore: number = wanPriority(cleanPubUrl);
+      if (nextScore > curScore || (allowReplaceWan && nextScore >= curScore)) {
+        target.wan = cleanPubUrl;
+        changed = true;
+      }
+    }
     if (lanAdd.length > 0) {
       const beforeCount: number = target.lan.length;
+      const beforeWan: string = target.wan;
       mergeUrlsInto(target, '', lanAdd);
-      if (target.lan.length !== beforeCount) {
+      if (target.lan.length !== beforeCount || target.wan !== beforeWan) {
         changed = true;
       }
     }

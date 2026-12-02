@@ -1,5 +1,6 @@
 import { copyText } from '../../common/Clipboard';
 import {
+  isDevReply,
   sizeText,
   statusText,
   Ticket,
@@ -159,10 +160,10 @@ export struct FeedbackDetailView {
           ForEach(this.cur.replies, (r: TicketReply, i: number) => {
             Column() {
               Row() {
-                Text(r.author === 'admin' ? '开发者' : '用户')
+                Text(isDevReply(r) ? '开发者' : '用户')
                   .fontSize(Tokens.fsCaption)
-                  .fontColor(r.author === 'admin' ? Tokens.accentInk : Tokens.dim)
-                  .backgroundColor(r.author === 'admin' ? Tokens.accent : Tokens.surface3)
+                  .fontColor(isDevReply(r) ? Tokens.accentInk : Tokens.dim)
+                  .backgroundColor(isDevReply(r) ? Tokens.accent : Tokens.surface3)
                   .borderRadius(Tokens.rPill)
                   .padding({ left: 8, right: 8, top: 2, bottom: 2 })
                 Text(timeText(r.at))

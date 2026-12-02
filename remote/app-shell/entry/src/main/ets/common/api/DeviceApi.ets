@@ -43,6 +43,8 @@ export class DeviceApi {
       host: r.host,
       port: r.port,
       hostId: hostId !== '' ? hostId : undefined,
+      publicUrl: r.publicUrl !== undefined && r.publicUrl.trim() !== '' ? r.publicUrl.trim() : undefined,
+      allowRemote: r.allowRemote,
       e2ee: r.e2ee,
       e2eePub: e2eePub !== '' ? e2eePub : undefined,
       plan: r.plan,

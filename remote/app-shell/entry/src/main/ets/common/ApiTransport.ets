@@ -232,6 +232,23 @@ export class ApiTransport {
     AppStorage.setOrCreate('linkEncrypted', !offline && this.isEncrypted());
   }
 
+  /** 原地更新公网隧道入口（不中断当前局域网连接与 E2EE 会话）；供 /api/info 自动自愈公网地址使用。 */
+  updateWanBase(wanBase: string): void {
+    const clean: string = wanBase.replace(/\/+$/, '');
+    if (clean === '' || clean === this.wanBase) {
+      return;
+    }
+    const prevWan: string = this.wanBase;
+    this.wanBase = clean;
+    if (this.chosen === '' || this.chosen === prevWan) {
+      this.chosen = clean;
+      this.e2ee.reset(false);
+    }
+    this.syncLinkStatus(false);
+    LinkLog.record('NET', 'wan synced -> ' + clean);
+    console.info('DSH_BASE wan synced -> ' + clean);
+  }
+
   rebase(
     wanBase: string,
     token: string,
@@ -563,6 +580,7 @@ export class ApiTransport {
     const cool: number = Date.now() + (cellOnly ? 90000 : 60000);
     this.lanDownUntil = cool;
     this.nextLanProbe = cool;
+    this.syncLinkStatus(false);
     this.emitStage(stageCb, 1, '使用公网入口 ' + this.wanBase);
     console.info('DSH_BASE poke wan ' + this.wanBase);
     if (this.autoLan && !this.forceWan && cellOnly && this.lanCands.length > 0) {
@@ -832,6 +850,7 @@ export class ApiTransport {
           const hardUnreachable: boolean = Net.isCellularOnly() ||
             msg.indexOf('ECONNREFUSED') >= 0 || msg.indexOf('ENETUNREACH') >= 0 ||
             msg.indexOf('EHOSTUNREACH') >= 0 || msg.indexOf('Couldn\'t connect') >= 0 ||
+            msg.indexOf('Failed to connect') >= 0 || msg.indexOf('Operation timeout') >= 0 ||
             msg.indexOf('timed out') >= 0 || msg.indexOf('Timeout') >= 0;
           if (this.lanFailStreak >= 2 || (hardUnreachable && this.wanBase !== '' && !isLanUrl(this.wanBase))) {
             this.lanFailStreak = 0;

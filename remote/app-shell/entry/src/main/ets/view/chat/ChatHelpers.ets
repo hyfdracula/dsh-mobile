@@ -191,10 +191,77 @@ export function clampKeyboardByContainer(
   return rawKb;
 }
 
-/** 按 seq 增量合并或原地更新消息，保证流式推送与软刷新不重排旧项、不漏掉原地增长、且运行态不回退已有正文。 */
-export function mergeMessageList(base: Message[], incoming: Message[], isRunning: boolean = false): Message[] {
-  if (incoming.length === 0) return base;
-  if (base.length === 0) return incoming.slice();
+/** 识别旧网关桌面直连阶段合成的占位助手气泡，避免任务结束后残留于底部或本地缓存。 */
+export function isDesktopPlaceholderMsg(m: Message): boolean {
+  if (m.role !== 'assistant' || m.text.trim() !== '') {
+    return false;
+  }
+  if (m.tools !== undefined && m.tools.length > 0) {
+    return false;
+  }
+  const th: string = m.thinking !== undefined ? m.thinking.trim() : '';
+  return th === '正在桌面端处理你的消息…'
+    || th === '正在桌面端处理你的消息...'
+    || th === '正在桌面端启动新会话…'
+    || th === '正在桌面端启动新会话...';
+}
+
+export function hasTrailingDesktopPlaceholder(msgs: Message[]): boolean {
+  if (msgs.length === 0) {
+    return false;
+  }
+  return isDesktopPlaceholderMsg(msgs[msgs.length - 1]);
+}
+
+/** 非运行态下剔除末尾滞留的桌面同步占位思考气泡（兼容旧网关与已落盘的旧本地缓存）。 */
+export function stripStaleDesktopPlaceholders(msgs: Message[], isRunning: boolean): Message[] {
+  if (isRunning || msgs.length === 0) {
+    return msgs;
+  }
+  let end: number = msgs.length;
+  while (end > 0 && isDesktopPlaceholderMsg(msgs[end - 1])) {
+    end--;
+  }
+  if (end === msgs.length) {
+    return msgs;
+  }
+  return msgs.slice(0, end);
+}
+
+/** 按服务端权威最大 seq 截断本地超尾残留消息（防止乐观占位/压缩回缩后尾部幽灵气泡永存）。 */
+export function trimMessagesAfterSeq(msgs: Message[], maxSeq: number): Message[] {
+  if (maxSeq < 0 || msgs.length === 0) {
+    return msgs;
+  }
+  if (maxSeq === 0) {
+    return [];
+  }
+  if (msgs[msgs.length - 1].seq <= maxSeq) {
+    return msgs;
+  }
+  const out: Message[] = [];
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i].seq <= maxSeq) {
+      out.push(msgs[i]);
+    }
+  }
+  return out;
+}
+
+/** 按 seq 增量合并或原地更新消息，保证流式推送与软刷新不重排旧项、不漏掉原地增长、运行态不回退已有正文，且按权威 maxSeq 截断超尾残留。 */
+export function mergeMessageList(
+  base: Message[],
+  incoming: Message[],
+  isRunning: boolean = false,
+  maxSeq: number = -1
+): Message[] {
+  if (incoming.length === 0) {
+    return maxSeq >= 0 ? trimMessagesAfterSeq(base, maxSeq) : base;
+  }
+  if (base.length === 0) {
+    const fresh: Message[] = incoming.slice();
+    return maxSeq >= 0 ? trimMessagesAfterSeq(fresh, maxSeq) : fresh;
+  }
   const out: Message[] = base.slice();
   for (let i = 0; i < incoming.length; i++) {
     const n: Message = incoming[i];
@@ -227,7 +294,7 @@ export function mergeMessageList(base: Message[], incoming: Message[], isRunning
       }
     }
   }
-  return out;
+  return maxSeq >= 0 ? trimMessagesAfterSeq(out, maxSeq) : out;
 }
 
 /** 提取消息数组中的图片附件 ID（上限 64），供短签名换取。 */
@@ -510,12 +577,12 @@ export async function captureCameraParts(ctx: common.UIAbilityContext): Promise<
   const profile: cameraPicker.PickerProfile = {
     cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK
   };
-  const res: cameraPicker.PickerResult = await cameraPicker.pick(
+  const res: cameraPicker.PickerResult | undefined = await cameraPicker.pick(
     ctx,
     [cameraPicker.PickerMediaType.PHOTO],
     profile
   );
-  if (res.resultCode !== 0 || res.resultUri === '') return null;
+  if (res === undefined || res === null || res.resultCode !== 0 || res.resultUri === '') return null;
   return await fromUris([res.resultUri]);
 }
 

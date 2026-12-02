@@ -231,49 +231,34 @@ export struct ChatBubbleItem {
                 blocks: this.isHeartbeat() || this.isCollapsedNow() ? [] : this.blocks
               })
             }
-            if (this.isCollapsedNow()) {
-              Row({ space: 4 }) {
-                Text('展开全文 · 共 ' + String(this.userDisplayText().length) + ' 字')
+            if (this.isLongMessage()) {
+              Row({ space: 5 }) {
+                Text(this.isCollapsedNow()
+                  ? ('展开全文 · 共 ' + String(this.userDisplayText().length) + ' 字')
+                  : '收起长文')
                   .fontSize(Tokens.fsCaption)
                   .fontWeight(FontWeight.Medium)
                   .fontColor('#FFFFFF')
-                SymbolGlyph($r('sys.symbol.chevron_down'))
+                SymbolGlyph(this.isCollapsedNow()
+                  ? $r('sys.symbol.chevron_down')
+                  : $r('sys.symbol.chevron_up'))
                   .fontSize(11)
                   .fontColor(['#E6FFFFFF'])
               }
-              .width('100%')
+              .width(270)
               .justifyContent(FlexAlign.Center)
-              .padding({ top: 7, bottom: 7, left: 10, right: 10 })
-              .margin({ top: 8 })
-              .borderRadius(Tokens.rSm)
+              .alignItems(VerticalAlign.Center)
+              .padding({ top: 8, bottom: 8, left: 12, right: 12 })
+              .margin({ top: 10 })
+              .borderRadius(Tokens.rPill)
               .backgroundColor('#2BFFFFFF')
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
               .onClick(() => {
                 Haptics.cardExpand();
                 this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
-                  this.expandedLong = true;
+                  this.expandedLong = !this.expandedLong;
                 });
               })
-            } else if (this.isLongMessage() && this.expandedLong) {
-              Row() {
-                Text('收起长文')
-                  .fontSize(Tokens.fsCaption)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#E6FFFFFF')
-                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                  .borderRadius(Tokens.rPill)
-                  .backgroundColor('#24FFFFFF')
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                  .onClick(() => {
-                    Haptics.cardExpand();
-                    this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
-                      this.expandedLong = false;
-                    });
-                  })
-              }
-              .width('100%')
-              .justifyContent(FlexAlign.End)
-              .margin({ top: 8 })
             }
           }
           .alignItems(HorizontalAlign.Start)
@@ -354,45 +339,34 @@ export struct ChatBubbleItem {
             MdBody({ blocks: this.assistantBlocks() })
           }
 
-          if (this.isCollapsedNow()) {
-            Row() {
-              Text('展开全文 · 共 ' + String(this.totalLines()) + ' 行')
+          if (this.isLongMessage()) {
+            Row({ space: 5 }) {
+              Text(this.isCollapsedNow()
+                ? ('展开全文 · 共 ' + String(this.totalLines()) + ' 行')
+                : '收起长文')
                 .fontSize(Tokens.fsFoot)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(Tokens.accent)
+                .fontColor(this.isCollapsedNow() ? Tokens.accent : Tokens.dim)
+              SymbolGlyph(this.isCollapsedNow()
+                ? $r('sys.symbol.chevron_down')
+                : $r('sys.symbol.chevron_up'))
+                .fontSize(11)
+                .fontColor([this.isCollapsedNow() ? Tokens.accent : Tokens.dim])
             }
             .width('100%')
             .justifyContent(FlexAlign.Center)
-            .padding({ top: 9, bottom: 9 })
+            .alignItems(VerticalAlign.Center)
+            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
             .margin({ top: 10 })
-            .borderRadius(Tokens.rMd)
-            .backgroundColor(Tokens.accentSoft)
+            .borderRadius(Tokens.rPill)
+            .backgroundColor(this.isCollapsedNow() ? Tokens.accentSoft : Tokens.surface2)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
             .onClick(() => {
               Haptics.cardExpand();
               this.getUIContext().animateTo(Motion.flagshipSpring(), () => {
-                this.expandedLong = true;
+                this.expandedLong = !this.expandedLong;
               });
             })
-          } else if (this.isLongMessage() && this.expandedLong) {
-            Row() {
-              Text('收起长文')
-                .fontSize(Tokens.fsCaption)
-                .fontColor(Tokens.dim)
-                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .borderRadius(Tokens.rPill)
-                .backgroundColor(Tokens.surface2)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                .onClick(() => {
-                  Haptics.tap();
-                  this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
-                    this.expandedLong = false;
-                  });
-                })
-            }
-            .width('100%')
-            .justifyContent(FlexAlign.End)
-            .margin({ top: 8 })
           }
 
           if (this.isHeartbeat()) {

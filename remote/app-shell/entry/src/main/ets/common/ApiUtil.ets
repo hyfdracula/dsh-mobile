@@ -130,6 +130,27 @@ export function isLanUrl(u: string): boolean {
   return host.indexOf('.') < 0;
 }
 
+/** 判断地址主机部分是否为裸 IPv6 字面量（如 http://[2409:...]:8901）。家用宽带路由器常默认拦截入站 IPv6，不可当作公网隧道入口。 */
+export function isRawIpv6Url(u: string): boolean {
+  const trimmed: string = u.trim();
+  if (trimmed === '') {
+    return false;
+  }
+  const noScheme: string = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const cutMatch: number = noScheme.search(/[/?#]/);
+  const hostPort: string = cutMatch >= 0 ? noScheme.substring(0, cutMatch) : noScheme;
+  let host: string = '';
+  if (hostPort.startsWith('[')) {
+    const closeIdx: number = hostPort.indexOf(']');
+    host = closeIdx > 1 ? hostPort.substring(1, closeIdx) : hostPort.substring(1);
+  } else if (hostPort.indexOf(':') !== hostPort.lastIndexOf(':')) {
+    host = hostPort;
+  } else {
+    return false;
+  }
+  return host.indexOf(':') >= 0;
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(() => resolve(), ms));
 }

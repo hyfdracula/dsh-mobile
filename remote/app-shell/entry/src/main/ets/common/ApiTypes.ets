@@ -536,6 +536,7 @@ export interface MessagesResult {
   context?: ContextUsage | null;
   stats?: SessionStats;
   firstSeq?: number;
+  lastSeq?: number;
   running?: boolean;
   /** 最后一轮的结束原因（completed / aborted / interrupted / error …） */
   lastTurn?: string;
@@ -554,6 +555,7 @@ export interface StreamUpdate {
   sessionId?: string;
   total: number;
   firstSeq?: number;
+  lastSeq?: number;
   messages: Message[];
   lastTurn?: string;
   lastErr?: TurnErr | null;
@@ -592,6 +594,8 @@ export interface ApiInfo {
   host: string;
   port: number;
   hostId?: string;
+  publicUrl?: string;
+  allowRemote?: boolean;
   e2ee?: boolean;
   e2eePub?: string;
   plan?: boolean;
@@ -625,6 +629,7 @@ export interface MessagesResp {
   context?: ContextUsage | null;
   running?: boolean;
   firstSeq?: number;
+  lastSeq?: number;
   lastTurn?: string;
   lastErr?: TurnErr;
   queue?: QueuedItem[];
@@ -731,6 +736,8 @@ export interface InfoResp {
   port: number;
   addresses?: string[];
   hostId?: string;
+  publicUrl?: string;
+  allowRemote?: boolean;
   e2ee?: boolean;
   e2eePub?: string;
   plan?: boolean;

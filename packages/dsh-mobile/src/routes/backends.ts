@@ -393,6 +393,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
       const total = merged.length > 0 ? Math.max(merged.length, merged[merged.length - 1]?.seq ?? merged.length) : 0
       const windowMsgs = merged.slice(-40)
       const firstSeq = windowMsgs.length > 0 ? (windowMsgs[0]?.seq ?? 1) : 1
+      const lastSeq = merged.length > 0 ? (merged[merged.length - 1]?.seq ?? merged.length) : 0
       const lastTurn = running
         ? null
         : (lastErr ? 'error' : (driver.getLastTurnStatus?.(rawId) ?? 'completed'))
@@ -401,6 +402,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         sessionId,
         total,
         firstSeq,
+        lastSeq,
         messages: windowMsgs,
         lastTurn,
         lastErr,
@@ -806,6 +808,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         msgs = allMsgs
       }
       const firstSeq = msgs.length > 0 ? (msgs[0]?.seq ?? 1) : (allMsgs.length > 0 ? (allMsgs[0]?.seq ?? 1) : 1)
+      const lastSeq = allMsgs.length > 0 ? (allMsgs[allMsgs.length - 1]?.seq ?? allMsgs.length) : 0
       send(res, 200, {
         ok: true,
         sessionId,
@@ -813,6 +816,7 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
         capabilities: driver.capabilities,
         total: data.total,
         firstSeq,
+        lastSeq,
         hasMore,
         messages: msgs,
         running: data.running,

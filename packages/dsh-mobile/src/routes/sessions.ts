@@ -382,11 +382,13 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         }
 
         const outMessages = compact ? applyCompactMode(all, delta) : delta
+        const lastSeq = all.length > 0 ? (all[all.length - 1]?.seq ?? 0) : 0
         const payload = {
           ok: true,
           sessionId,
           total,
           firstSeq,
+          lastSeq,
           messages: outMessages,
           lastTurn,
           lastErr,
@@ -731,6 +733,7 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         sessionId,
         total: all.length,
         firstSeq: all.length > 0 ? (all[0]?.seq ?? 0) : 0,
+        lastSeq: all.length > 0 ? (all[all.length - 1]?.seq ?? 0) : 0,
         messages: page,
         stats: { ...stats, tokens },
         lastTurn,

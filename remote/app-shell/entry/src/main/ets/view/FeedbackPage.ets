@@ -509,6 +509,12 @@ export struct FeedbackPage {
       this.syncStageFromStack();
     })
     .onBackPressed(() => {
+      const openImg: string | undefined = AppStorage.get<string>('bigImg');
+      if (openImg !== undefined && openImg !== '') {
+        AppStorage.setOrCreate('bigImg', '');
+        AppStorage.setOrCreate('bigImgGeoId', '');
+        return true;
+      }
       this.back();
       return true;
     })

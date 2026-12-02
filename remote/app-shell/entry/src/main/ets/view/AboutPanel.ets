@@ -22,11 +22,13 @@ export struct AboutPanel {
   onChangelog: () => void = () => {};
   onFeedback: () => void = () => {};
   onLegal: (kind: LegalDocKind) => void = () => {};
+  onDeveloperDesk: () => void = () => {};
 
   @State private entered: boolean = true;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('deskUnlocked') deskUnlocked: boolean = false;
   private enterTimer: number = -1;
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
@@ -245,6 +247,18 @@ export struct AboutPanel {
           $r('sys.symbol.book'), 'violet', () => {
             this.onLegal('licenses');
           })
+
+        this.actionCard(
+          '开发者工单台',
+          this.deskUnlocked ? '已登录 · 底部栏已开启「工单」入口' : '仅开发者 · 验证密码后开启底部原生工单台',
+          'act:desk',
+          32 + (this.legalStartIdx() + 3) * 68 + 56,
+          $r('sys.symbol.lock_shield_fill'),
+          'teal',
+          () => {
+            this.onDeveloperDesk();
+          }
+        )
       }
       .width('100%')
     }

@@ -119,6 +119,13 @@ export class Secret {
     return Secret.read(alias);
   }
 
+  static removeKey(alias: string): void {
+    if (alias === '') {
+      return;
+    }
+    Secret.removeAlias(alias);
+  }
+
   static save(token: string): boolean {
     if (token === '') {
       return false;

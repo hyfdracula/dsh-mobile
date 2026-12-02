@@ -23,6 +23,8 @@ import { bytes, stamp } from './Format';
 
 /** 反馈后端域名（Cloudflare Worker + D1 + R2，仅在用户主动提交反馈工单时直连）。 */
 export const FEEDBACK_BASE: string = 'https://feedback.juo.de5.net';
+/** 多应用共享工单服务中的本应用标识。 */
+export const FEEDBACK_APP_ID: string = 'agent-mobile';
 
 export function isFeedbackEnabled(): boolean {
   return FEEDBACK_BASE.trim() !== '';
@@ -44,6 +46,7 @@ export const FEEDBACK_KINDS: FeedbackKind[] = [
 /** 一条工单（列表与详情共用）。 */
 export interface Ticket {
   id: string;
+  app?: string;
   kind: string;
   title: string;
   body: string;
@@ -59,10 +62,20 @@ export interface Ticket {
 }
 
 export interface TicketReply {
-  ticket: string;
-  author: string;
+  ticket?: string;
+  author?: string;
+  from?: string;
   text: string;
   at: number;
+}
+
+/** 统一兼容新旧 Worker 回复角色字段（author / from，兼容 dev 与 admin）。 */
+export function isDevReply(r: TicketReply): boolean {
+  const raw: string = (r.author !== undefined && r.author !== '')
+    ? r.author
+    : (r.from !== undefined ? r.from : '');
+  const role: string = raw.trim().toLowerCase();
+  return role === 'dev' || role === 'admin';
 }
 
 export interface TicketFile {
@@ -352,6 +365,7 @@ export async function getJson(path: string): Promise<string> {
 /** 提交工单，返回工单号。 */
 export async function submit(t: NewTicket): Promise<string> {
   const payload: string = JSON.stringify({
+    app: FEEDBACK_APP_ID,
     kind: t.kind,
     body: t.body,
     env: t.env,
@@ -367,7 +381,7 @@ export async function submit(t: NewTicket): Promise<string> {
 
 /** 我提过的工单（新的在前）。 */
 export async function mine(): Promise<Ticket[]> {
-  const text: string = await getJson('/v1/mine?install=' + installId());
+  const text: string = await getJson('/v1/mine?install=' + installId() + '&app=' + encodeURIComponent(FEEDBACK_APP_ID));
   const j = JSON.parse(text) as Record<string, Object>;
   const rows = j.tickets as Ticket[];
   return rows === undefined ? [] : rows;
@@ -456,7 +470,7 @@ export function ticketText(t: Ticket): string {
     lines.push('— 处理记录 —');
     for (let i = 0; i < t.replies.length; i++) {
       const r: TicketReply = t.replies[i];
-      lines.push(timeText(r.at) + ' ' + (r.author === 'admin' ? '开发者' : '我') + '：' + r.text);
+      lines.push(timeText(r.at) + ' ' + (isDevReply(r) ? '开发者' : '我') + '：' + r.text);
     }
   }
   return lines.join('\n');

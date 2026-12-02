@@ -334,14 +334,23 @@ export class OpenClawBackend extends AcpSessionBackend {
     const buf = this.phoneTurnBuffer.get(rawId)
     if (!buf || buf.length === 0) return base
     const out = base.slice()
-    const recentTail = out.slice(-12)
+    const recentTail = out.slice(-24)
+    const nowMs = Date.now()
+    let latestBaseTime = 0
+    for (const m of recentTail) {
+      if ((m.time || 0) > latestBaseTime) latestBaseTime = m.time || 0
+    }
+    const remaining: Array<{ role: 'user' | 'assistant'; text: string; time: number }> = []
     for (const item of buf) {
       const norm = item.text.trim()
       if (!norm) continue
       const exists = recentTail.some(
         (m) => m.role === item.role && (m.text.trim() === norm || m.text.includes(norm.slice(0, 48))),
       )
-      if (!exists) {
+      const superseded = item.time > 0 && latestBaseTime >= item.time + 2500
+      const expired = item.time > 0 && nowMs - item.time > 180_000
+      if (!exists && !superseded && !expired) {
+        remaining.push(item)
         out.push({
           seq: out.length + 1,
           role: item.role,
@@ -349,6 +358,11 @@ export class OpenClawBackend extends AcpSessionBackend {
           time: item.time,
         })
       }
+    }
+    if (remaining.length === 0) {
+      this.phoneTurnBuffer.delete(rawId)
+    } else if (remaining.length !== buf.length) {
+      this.phoneTurnBuffer.set(rawId, remaining)
     }
     return out.map((m, idx) => ({ ...m, seq: idx + 1 }))
   }

@@ -8,11 +8,13 @@ import { AppCtx } from '../common/AppCtx';
 import { AppIcon, ICON_DARK } from '../common/AppIcon';
 import { isLanUrl } from '../common/ApiUtil';
 import { Tokens } from '../common/Tokens';
-import { ChatParam } from '../common/Types';
+import { ChatParam, DeskDetailParam } from '../common/Types';
+import { DeskClient } from '../common/DeskClient';
 import { applyTheme, bumpThemeRevNow, markThemeTransition, resolveDark, THEME_AUTO } from '../common/Theme';
 import { LegalDocKind } from '../common/LegalDocs';
 import { LegalSheet } from '../view/LegalSheet';
 import { ChatPage } from '../view/ChatPage';
+import { DeskDetailPage } from '../view/desk/DeskDetailPage';
 import { ExtrasPanel } from '../view/ExtrasPanel';
 import { PresetsPage } from '../view/PresetsPage';
 import { PairPage } from '../view/PairPage';
@@ -303,7 +305,25 @@ struct Index {
       if (active !== null) {
         const hid: string = info.hostId !== undefined ? info.hostId : '';
         const pub: string = info.e2eePub !== undefined ? info.e2eePub : '';
-        Machines.updateMeta(active.id, hid, pub, this.api.lanCandidates());
+        const pubUrl: string = info.publicUrl !== undefined ? info.publicUrl.trim() : '';
+        const updated = Machines.updateMeta(
+          active.id,
+          hid,
+          pub,
+          this.api.lanCandidates(),
+          pubUrl,
+          this.api.isLan()
+        );
+        if (updated !== null && updated.wan !== '' && updated.wan !== this.wanBase) {
+          this.wanBase = updated.wan;
+          this.api.updateWanBase(updated.wan);
+          try {
+            const p = await preferences.getPreferences(AppCtx.ability(), PREF_STORE);
+            await p.put('base', updated.wan);
+            await p.flush();
+          } catch (_e) {
+          }
+        }
       }
       void PushBridge.syncToGateway(this.api);
     } catch (e) {
@@ -395,12 +415,21 @@ struct Index {
   }
 
   private closeBigImg(): void {
+    if (this.bigImg === '') {
+      return;
+    }
     if (Motion.isVivid(this.motionMode) && this.bigImgGeoId !== '') {
       this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
         this.bigImg = '';
       });
+      setTimeout(() => {
+        if (this.bigImg === '') {
+          this.bigImgGeoId = '';
+        }
+      }, 320);
     } else {
       this.bigImg = '';
+      this.bigImgGeoId = '';
     }
   }
 
@@ -551,6 +580,7 @@ struct Index {
     }
     this.themeMode = th;
     this.applyThemeNow();
+    DeskClient.restoreUnlockState();
     if (this.privacyAccepted) {
       Net.start();
       PushBridge.activateAfterPrivacy();
@@ -887,7 +917,7 @@ struct Index {
       }
       const params: Object[] = [];
       for (let i = 0; i < names.length; i++) {
-        params.push(this.stack.getParamByIndex(i) as ChatParam);
+        params.push(this.stack.getParamByIndex(i) as Object);
       }
       this.stack.clear(false);
       const rev: number = ++this.navRev;
@@ -1077,11 +1107,13 @@ struct Index {
   }
 
   @Builder
-  pageMap(name: string, param: ChatParam) {
+  pageMap(name: string, param: Object) {
     if (name === 'chat') {
-      ChatPage({ api: this.api, param: param })
+      ChatPage({ api: this.api, param: param as ChatParam })
     } else if (name === 'presets') {
-      PresetsPage({ api: this.api, param: param })
+      PresetsPage({ api: this.api, param: param as ChatParam })
+    } else if (name === 'desk_detail') {
+      DeskDetailPage({ param: param as DeskDetailParam })
     } else if (name === 'remote_desktop') {
       HdsNavDestination() {
         ExtrasPanel({
@@ -1102,6 +1134,10 @@ struct Index {
       .hideBackButton(true)
       .backgroundColor(this.themeBg)
       .onBackPressed(() => {
+        if (this.bigImg !== '') {
+          this.closeBigImg();
+          return true;
+        }
         if (this.rdFullscreen) {
           this.rdFsExitTick += 1;
           return true;
@@ -1268,14 +1304,49 @@ struct Index {
             .transition(TransitionEffect.OPACITY.animation({ duration: Motion.fade, curve: Motion.std }))
           Image(this.bigImg)
             .width('100%')
+            .height('100%')
+            .padding({ top: this.topInset, bottom: this.bottomInset })
             .objectFit(ImageFit.Contain)
             .geometryTransition(Motion.geoId(this.bigImgGeoId, this.motionMode), { follow: false })
+          Row() {
+            Image($r('app.media.ic_close'))
+              .width(14)
+              .height(14)
+              .fillColor('#FFFFFF')
+          }
+          .id('big_img_close')
+          .width(36)
+          .height(36)
+          .borderRadius(18)
+          .backgroundColor('#88000000')
+          .border({ width: 0.8, color: '#44FFFFFF' })
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .position({ x: '100%', y: this.topInset + 12 })
+          .translate({ x: -52 })
+          .accessibilityText('关闭预览')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+          .onClick(() => {
+            Haptics.soft();
+            this.closeBigImg();
+          })
         }
         .width('100%')
         .height('100%')
+        .zIndex(999)
+        .hitTestBehavior(HitTestMode.Block)
         .onClick(() => {
           this.closeBigImg();
         })
+        .gesture(
+          PanGesture({ direction: PanDirection.Vertical, distance: 12 })
+            .onActionEnd((ev: GestureEvent) => {
+              if (ev.offsetY > 60) {
+                Haptics.soft();
+                this.closeBigImg();
+              }
+            })
+        )
       }
     }
     .width('100%')

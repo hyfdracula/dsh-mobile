@@ -86,6 +86,7 @@ import {
   forkSessionNow,
   formatLinkBadge,
   hasDeliveredMessageInSnapshot,
+  hasTrailingDesktopPlaceholder,
   mergeMessageList,
   modelLabelOf,
   pickLocalFileParts,
@@ -99,7 +100,9 @@ import {
   resolveLinkState,
   saveSessionMarkdown,
   stashOfflineSend,
-  toggleSessionPinState
+  stripStaleDesktopPlaceholders,
+  toggleSessionPinState,
+  trimMessagesAfterSeq
 } from './chat/ChatHelpers';
 import { ChatSearchOverlay } from './chat/ChatSearchOverlay';
 import { ChatStatsSheet } from './chat/ChatStatsSheet';
@@ -308,14 +311,16 @@ export struct ChatPage {
     // 首屏同步预水合本地缓存，配合 List(initialIndex) + 置底遮罩，首次与再次进入直接落底零顶闪
     const bootSnap: ChatSnapshot | null = ChatCache.read(this.param.id);
     if (bootSnap !== null && bootSnap.messages.length > 0) {
-      this.msgs = bootSnap.messages;
-      this.total = bootSnap.total;
-      this.running = bootSnap.running && (Date.now() - bootSnap.at < 12000);
+      const bootRunning: boolean = bootSnap.running && (Date.now() - bootSnap.at < 12000);
+      const bootMsgs: Message[] = stripStaleDesktopPlaceholders(bootSnap.messages, bootRunning);
+      this.msgs = bootMsgs;
+      this.total = bootMsgs.length < bootSnap.messages.length ? bootMsgs.length : bootSnap.total;
+      this.running = bootRunning;
       this.fullCached = bootSnap.fullCached === true;
-      this.hasMore = bootSnap.messages.length < bootSnap.total;
+      this.hasMore = bootMsgs.length < this.total;
       this.cached = true;
       this.loading = false;
-      this.lastVisibleSeq = bootSnap.messages[bootSnap.messages.length - 1].seq;
+      this.lastVisibleSeq = bootMsgs.length > 0 ? bootMsgs[bootMsgs.length - 1].seq : 0;
       this.initListIdx = this.computeBottomListIndex();
       this.listReady = false;
     } else {
@@ -346,6 +351,10 @@ export struct ChatPage {
     Drafts.setAttachments(this.param.id, this.pendImgs, this.pendFiles);
     Drafts.flush();
     this.unpinKeyboard();
+    if (this.bigImg !== '') {
+      this.bigImg = '';
+      this.bigImgGeoId = '';
+    }
     AppStorage.setOrCreate('openSession', '');
     this.alive = false;
     this.gen++;
@@ -1060,9 +1069,11 @@ export struct ChatPage {
       this.asks = u.questions.active === undefined ? [] : u.questions.active;
     }
     this.applyTasks(u.tasks, false);
+    const incomingRunning: boolean = u.running !== undefined ? (u.running === true) : this.running;
+    const serverLastSeq: number = (u.lastSeq !== undefined && u.lastSeq >= 0) ? u.lastSeq : -1;
     if (u.messages !== undefined && u.messages.length > 0) {
-      const incomingRunning: boolean = u.running !== undefined ? (u.running === true) : this.running;
-      const merged: Message[] = mergeMessageList(this.msgs, u.messages, incomingRunning);
+      const mergedRaw: Message[] = mergeMessageList(this.msgs, u.messages, incomingRunning, serverLastSeq);
+      const merged: Message[] = stripStaleDesktopPlaceholders(mergedRaw, incomingRunning);
       this.msgs = merged;
       this.total = u.total > 0 ? u.total : Math.max(this.total, merged.length);
       this.hasMore = this.msgs.length < this.total;
@@ -1095,6 +1106,14 @@ export struct ChatPage {
         }, 40);
       }
     } else {
+      const trimmedBase: Message[] = serverLastSeq >= 0
+        ? trimMessagesAfterSeq(this.msgs, serverLastSeq)
+        : this.msgs;
+      const cleaned: Message[] = stripStaleDesktopPlaceholders(trimmedBase, incomingRunning);
+      const tailTrimmed: boolean = cleaned.length !== this.msgs.length;
+      if (tailTrimmed) {
+        this.msgs = cleaned;
+      }
       if (u.running !== undefined) {
         const tailM: Message | undefined = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1] : undefined;
         this.applyLiveRunning(u.running === true, tailM, u.lastErr !== undefined && u.lastErr !== null, u.lastTurn);
@@ -1102,6 +1121,12 @@ export struct ChatPage {
       if (u.total > 0 && u.total !== this.total) {
         this.total = u.total;
         this.hasMore = this.msgs.length < this.total;
+      } else if (tailTrimmed) {
+        this.total = u.total > 0 ? u.total : this.msgs.length;
+        this.hasMore = this.msgs.length < this.total;
+      }
+      if (tailTrimmed) {
+        ChatCache.write(this.param.id, this.msgs, this.total, this.running, u.lastTurn ?? '', this.titleNow);
       }
     }
     if (u.lastErr !== undefined) {
@@ -1155,8 +1180,13 @@ export struct ChatPage {
       if (r.stats !== undefined && r.stats !== null) this.stats = r.stats;
       if (r.plan !== undefined) this.setPlanAnimated(r.plan.active === true);
       if (this.err !== '') this.err = '';
-      if (r.total !== this.total || r.messages.length > 0) {
-        const merged: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true);
+      const serverLastSeq: number = (r.lastSeq !== undefined && r.lastSeq >= 0) ? r.lastSeq : -1;
+      const localTailSeq: number = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1].seq : 0;
+      const needsTailTrim: boolean = serverLastSeq >= 0 && localTailSeq > serverLastSeq;
+      const hasGhostTail: boolean = r.running !== true && hasTrailingDesktopPlaceholder(this.msgs);
+      if (r.total !== this.total || r.messages.length > 0 || needsTailTrim || hasGhostTail) {
+        const mergedRaw: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true, serverLastSeq);
+        const merged: Message[] = stripStaleDesktopPlaceholders(mergedRaw, r.running === true);
         const nextTailKey: string = merged.length > 0 ? buildMsgForEachKey(merged[merged.length - 1]) : '';
         const changed: boolean = r.total !== this.total || merged.length !== this.msgs.length || nextTailKey !== prevTailKey;
         const tailM: Message | undefined = merged.length > 0 ? merged[merged.length - 1] : undefined;
@@ -1176,6 +1206,10 @@ export struct ChatPage {
               if (this.alive) this.scroller.scrollEdge(Edge.Bottom);
             }, 80);
           }
+          // 若因服务端尾部回缩裁剪了本地超尾残留且本次增量为空，立即补拉一次尾部确保最新有效消息完整对齐
+          if (needsTailTrim && r.messages.length === 0) {
+            void this.load(false);
+          }
         }
       } else {
         const tailM: Message | undefined = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1] : undefined;
@@ -1193,12 +1227,14 @@ export struct ChatPage {
     if (this.msgs.length === 0) {
       const snap: ChatSnapshot | null = ChatCache.read(this.param.id);
       if (snap !== null) {
-        this.msgs = snap.messages;
-        this.total = snap.total;
         // 缓存超过 12 秒不盲信旧 running=true，避免进入已结束会话时闪现「进行中」
-        this.running = snap.running && (Date.now() - snap.at < 12000);
+        const snapRunning: boolean = snap.running && (Date.now() - snap.at < 12000);
+        const snapMsgs: Message[] = stripStaleDesktopPlaceholders(snap.messages, snapRunning);
+        this.msgs = snapMsgs;
+        this.total = snapMsgs.length < snap.messages.length ? snapMsgs.length : snap.total;
+        this.running = snapRunning;
         this.fullCached = snap.fullCached === true;
-        this.hasMore = snap.messages.length < snap.total;
+        this.hasMore = snapMsgs.length < this.total;
         this.cached = true;
         this.loading = false;
         if (!this.listReady) {
@@ -1221,11 +1257,15 @@ export struct ChatPage {
       if (startStreamAfter || this.initialMaxSeq === Number.MAX_SAFE_INTEGER) {
         this.initialMaxSeq = r.messages.length > 0 ? r.messages[r.messages.length - 1].seq : 0;
       }
-      // 若本地已缓存了更多早期历史，保留已加载的早期消息并与最新返回按 seq 无缝合并，不丢缓存
-      const nextMsgs: Message[] = (this.msgs.length > r.messages.length && r.messages.length > 0 &&
+      // 若本地已缓存了更多早期历史，保留已加载的早期消息并与最新返回按 seq 无缝合并，同时按服务端权威尾 seq 截断任何超尾残留占位气泡
+      const serverLastSeq: number = (r.lastSeq !== undefined && r.lastSeq >= 0)
+        ? r.lastSeq
+        : (r.messages.length > 0 ? r.messages[r.messages.length - 1].seq : (r.total === 0 ? 0 : -1));
+      const mergedRaw: Message[] = (this.msgs.length > r.messages.length && r.messages.length > 0 &&
         this.msgs[0].seq < r.messages[0].seq)
-        ? mergeMessageList(this.msgs, r.messages, r.running === true)
-        : r.messages;
+        ? mergeMessageList(this.msgs, r.messages, r.running === true, serverLastSeq)
+        : (serverLastSeq >= 0 ? trimMessagesAfterSeq(r.messages, serverLastSeq) : r.messages);
+      const nextMsgs: Message[] = stripStaleDesktopPlaceholders(mergedRaw, r.running === true);
       this.msgs = nextMsgs;
       this.total = r.total > nextMsgs.length ? r.total : nextMsgs.length;
       this.stats = r.stats ?? null;
@@ -1310,7 +1350,11 @@ export struct ChatPage {
       }
       await this.api.signAttachments(collectImageIds(r.messages));
       if (!this.alive || g !== this.gen) return;
-      const out: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true);
+      const serverLastSeq: number = (r.lastSeq !== undefined && r.lastSeq >= 0)
+        ? r.lastSeq
+        : (r.messages.length > 0 ? r.messages[r.messages.length - 1].seq : (r.total === 0 ? 0 : -1));
+      const outRaw: Message[] = mergeMessageList(this.msgs, r.messages, r.running === true, serverLastSeq);
+      const out: Message[] = stripStaleDesktopPlaceholders(outRaw, r.running === true);
       this.msgs = out;
       this.total = r.total > out.length ? r.total : out.length;
       this.stats = r.stats ?? null;
@@ -2800,14 +2844,38 @@ export struct ChatPage {
   }
 
   private openBigImg(url: string, geoId: string): void {
-    if (Motion.isVivid(this.motionMode) && geoId !== '') {
-      this.bigImgGeoId = geoId;
+    const kbWasOpen: boolean = this.kbH > 0;
+    if (kbWasOpen) {
+      this.hideKb();
+    }
+    const effGeo: string = kbWasOpen ? '' : geoId;
+    if (Motion.isVivid(this.motionMode) && effGeo !== '') {
+      this.bigImgGeoId = effGeo;
       this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
         this.bigImg = url;
       });
     } else {
       this.bigImgGeoId = '';
       this.bigImg = url;
+    }
+  }
+
+  private closeBigImg(): void {
+    if (this.bigImg === '') {
+      return;
+    }
+    if (Motion.isVivid(this.motionMode) && this.bigImgGeoId !== '') {
+      this.getUIContext().animateTo(Motion.moveOpts(this.motionMode), () => {
+        this.bigImg = '';
+      });
+      setTimeout(() => {
+        if (this.bigImg === '') {
+          this.bigImgGeoId = '';
+        }
+      }, 320);
+    } else {
+      this.bigImg = '';
+      this.bigImgGeoId = '';
     }
   }
 
@@ -3823,6 +3891,10 @@ export struct ChatPage {
     .titleBar(this.hdsTitle())
     .padding({ top: 0 })
     .onBackPressed(() => {
+      if (this.bigImg !== '') {
+        this.closeBigImg();
+        return true;
+      }
       if (this.webConsoleOn) { this.webConsoleOn = false; return true; }
       if (this.extrasMode !== '') {
         if (this.extrasMode === 'rd' && this.rdFullscreen) {

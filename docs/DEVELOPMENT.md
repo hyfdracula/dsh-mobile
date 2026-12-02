@@ -58,7 +58,7 @@
 | :--- | :--- | :--- |
 | `app-shell/` | HarmonyOS 6 / API 26 ArkTS | 手机/折叠屏客户端：会话流、聊天页、多引擎面板、工作区文件/Git/终端查看器、配对与诊断、Push 接收 |
 | `gateway/` | TypeScript / Node.js (ESM) | 电脑端 DSH 插件（npm 包名 `dsh-mobile-connect`）：REST + SSE 网关、Noise_IK 加密层、5+N 多引擎驱动、桌面端 React 设置面板（`src/client/`）、本地 Bridge 总线与配套 Hook 安装器 |
-| `feedback-worker/` | Cloudflare Worker + D1 + R2 | 在线用户反馈收集与附件存储、HMS Push Kit 服务端签名鉴权中继 |
+| `feedback-worker/` | Cloudflare Worker + D1 + R2 | 多应用共享（`agent-mobile` / `balabala`）的在线用户反馈收集与附件存储（由独立统一工单系统管理，DSH 桌面端不再内嵌反馈页）、HMS Push Kit 服务端签名鉴权中继 |
 | `scripts/` | PowerShell | 本地网关热重启（`restart-now.ps1`）、开发子仓自动双推与脱敏扫描（`push-dev.ps1`） |
 
 ### 2.2 多引擎适配机制一览
@@ -122,7 +122,7 @@
 
 ## 5. 血泪避坑录（必读）
 
-### 5.1 HarmonyOS 6 / ArkTS 二十七大深坑
+### 5.1 HarmonyOS 6 / ArkTS 二十九大深坑
 
 1. **`systemMaterial(ImmersiveMaterial)` 作用域白名单坑**
    - **现象**：在普通 `Column` / `Stack` / 自定义浮层上调用 `.systemMaterial(...)` 完全无模糊、变成透明底或死黑块。
@@ -247,7 +247,15 @@
       - ③ `ChatPage.send()` 在捕获非 4xx 传输/超时异常后、弹出失败提示前，先静默等待 `550ms` 拉取服务端最新消息与队列做送达对账（`hasDeliveredMessageInSnapshot`），已送达则静默按成功落盘；
       - ④ 外部引擎（如 Antigravity）在用户气泡末尾附加 `\n[已附带 N 张图片]` 且不填 `images[]`，导致 `Outbox.settle()` 精确字符串比对永远失败并滞留 `未发出 1`；现由 `normalizeOutboxCompareText()` 剥离手机头与附件尾标做归一化前缀对账，并由 `reconcileOutboxItems()` 解析 `[已附带 N 张图片]` 计数补全纯图消息核销。
 
-### 5.2 Windows 电脑端网关与多引擎二十八大深坑
+28. **长用户气泡展开态「收起长文」按键右侧裁切坑（`v3.3.4`）**
+    - **现象**：用户长消息气泡折叠时底部「展开全文」居中正常，但点击展开后底部「收起长文」小胶囊向右漂移并在气泡右边缘被硬裁切。
+    - **根因与解法**：`ChatBubbleItem.ets` 外层用户气泡 `Column()` 仅设置了 `.constraintSize({ maxWidth: 300 })`（左右内边距各 `15vp`，有效内容宽 `270vp`）而未固定 `.width(...)`；在 HarmonyOS ArkUI 测量阶段，其内部使用 `.width('100%')` 的子 `Row()` 会按外层满屏容器（约 `380vp`）完成测宽再在 `300vp` 处裁切，导致 `FlexAlign.End` 右对齐的按钮直接被挤出右界。现将用户气泡内折叠与展开按钮统一为固定 `.width(270)`（`300 - 15 * 2`）、`Tokens.rPill` 圆角、居中排版的对称大长胶囊，并同步对称化助手气泡展开/收起长胶囊，彻底杜绝任何裁切。
+
+29. **全屏看图（`bigImg`）手势返回退出聊天页、长截图撞顶栏、导入缩略图居中及无相机空指针坑（`v3.3.4`）**
+    - **现象**：在聊天页点击输入框导入的待发图片进入全屏预览后，侧滑或按系统返回键不但关不掉图片，反而把底层 `ChatPage` 弹出退回会话列表；另长截图全屏预览时与状态栏时钟重叠、单张待发缩略图在横向 `Scroll` 中默认水平居中、无摄像头设备上点击拍照可能收到 `cameraPicker.pick` 返回 `undefined` 报错。
+    - **根因与解法**：在 HarmonyOS ArkUI `Navigation` 体系中，栈顶活跃 `HdsNavDestination.onBackPressed()` 的触发优先级高于根页面 `@Entry Index.onBackPress()`；此前仅在 `Index.onBackPress()` 中拦截了 `this.bigImg !== ''`，`ChatPage.onBackPressed()` 未作检查而直接执行 `this.stack.pop()`。现已在 `ChatPage.ets`、`Index.ets`（`rd`）、`SettingsPage.ets` 与 `FeedbackPage.ets` 全部 `HdsNavDestination.onBackPressed()` 首位优先拦截 `bigImg`（`ChatPage.aboutToDisappear()` 增补清理兜底）；`openBigImg()` 预览前自动收起软键盘；`Index.ets` 大图浮层补齐 `.height('100%')`、`.padding({ top: this.topInset, bottom: this.bottomInset })` 安全区留白、`.zIndex(999)`、显式右上角关闭圆钮（`big_img_close`）与垂直下滑关闭手势；`PendingImages.ets` 横向 `Scroll()` 补齐 `.align(Alignment.Start)` 左对齐；`ChatHelpers.ets` `captureCameraParts()` 增补 `res === undefined || res === null` 判空保护。
+
+### 5.2 Windows 电脑端网关与多引擎三十大深坑
 
 1. **Windows CLI 子进程派生与进程树清理坑**
    - Windows 下 npm 全局命令多为 `.cmd` / `.ps1` 批处理包装，直接 `child_process.spawn('claude', ...)` 会报 `ENOENT` 或 `EINVAL`；所有外部 CLI 必须经 `gateway/src/backends/process-util.ts` 的 `resolveCliCommand` 解析真实入口并经 `spawnCli` 启动，中断或超时回收必须调用 `killProcessTree`（`taskkill /T /F`）清理整棵子进程树。
@@ -347,9 +355,9 @@
     - **现象**：全局安装 `@deveco/deveco-code` 后，`deveco.cmd` 指向无扩展名脚本 `"%dp0%\node_modules\@deveco\deveco-code\bin\deveco"`，旧版 `parseWindowsCmdShim` 仅匹配 `.exe/.js/.mjs/.cjs` 导致网关误判 `DevEco Code` 未安装；另若客户端在首条发送仍处于在途状态时携相同 `Idempotency-Key` 重试，旧版 `recentIdemKeys` 尚未落表可能造成重复投递，且 `AntigravityBackend` 在桌面 LS 短暂繁忙时直接降级拉起 `agy acp` 会与桌面端竞争 SQLite 锁。
     - **根因与解法**：`process-util.ts` `parseWindowsCmdShim` 增补匹配 `"%_prog%" "%dp0%\<path>"` 无后缀 Node 脚本；`routes/backends.ts` 引入 `inflightIdemPromises` 合并并发同键请求并将 `recentIdemKeys` 窗口扩至 `5` 分钟；`antigravity-backend.ts` 在桌面在线且非断连失败时原地延迟 `350ms` 重试 `agentapi send-message`（20s 超时）一次，仅确认 `disconnected` 或桌面离线后才降级 `agy acp`。
 
-23. **Cloudflare `feedback-worker` 接入 MeoW 新工单推送的 `category` 长度上限坑**
-    - **现象**：在 `feedback-worker/src/worker.ts` 通过 `ctx.waitUntil` 异步调用 MeoW 接口推送新工单提醒时，传入较长英文分类名（如 19 字符）返回 `HTTP 400: 分类名不能超过10个字`。
-    - **根因与解法**：MeoW 服务端对 `category` 字段有硬性 10 字符上限，统一改为 `'用户反馈'`（4 字符）；MeoW 昵称与 API Key 严格通过 Cloudflare Worker Secrets（`MEOW_NICKNAME` / `MEOW_API_KEY`）注入，绝不写入仓库源码或 `wrangler.toml`。
+23. **Cloudflare `feedback-worker` 多应用共享与回复角色字段及 MeoW `category` 长度上限坑**
+    - **现象**：① 在 `feedback-worker/src/worker.ts` 异步调用 MeoW 接口推送新工单提醒时，传入较长英文分类名（如 19 字符）返回 `HTTP 400: 分类名不能超过10个字`；② 统一工单后端写库与回传的开发者回复 `author` 为 `'dev'`，客户端旧逻辑仅判断 `r.author === 'admin'` 会将开发者回复误显为「用户」。
+    - **根因与解法**：MeoW `category` 严格使用不超过 10 字符的中文分类（如 `'用户反馈'`），密钥严格走 Worker Secrets；`agent-mobile` 已接入独立统一工单系统，`v3.3.3` 移除 DSH 桌面端冗余的 `FeedbackSection.tsx` 面板与 `/api/dsh-mobile/panel/feedback/*` 代理路由，鸿蒙客户端 `Feedback.ets` 显式上报与查询 `app=agent-mobile` 并在 `Feedback.ets` / `FeedbackDetailView.ets` 通过 `isDevReply()` 同时兼容 `author` / `from` 为 `dev` 与 `admin`。
 
 24. **Antigravity 只读打开 SQLite WAL 污染空闲会话时间戳导致卡片误显「刚刚」坑**
     - **现象**：部分已结束数小时甚至数天的 Antigravity 历史会话，在手机会话列表上卡片时间反复显示为「刚刚」。
@@ -370,6 +378,14 @@
 28. **历史重装残留僵尸 `pushTargets` 引发单回合多次串行推送与配额浪费坑**
     - **现象**：单次对话回合完成时，网关日志连续打印多条间隔 ~1 秒的 `push sent` 记录，拖慢异步推送且成倍消耗中继每日配额。
     - **根因与解法**：测试期反复卸载重装客户端会更换 `installId` 与华为 Push Token，旧条目长期滞留在 `dsh-mobile.json` 的 `pushTargets` 数组中（旧上限 16 条且无过期淘汰），`NotifyMonitor.dispatchPush()` 逐条串行 `await postToRelay` 且仅在收到 `invalid_token` 时清理。现由 `state.ts` 将 `pushTargets` 按 `deviceId` 与 `pushToken` 双重去重、自动剔除超过 30 天的僵尸记录并收紧上限至 8 条；`notify-monitor.ts` 改为 `Promise.allSettled` 并行投递、在推送日志记录 8 位短 `dev=` 标识便于溯源，并在中继返回 `invalid_token` / `invalid_relay_secret` / `bad_token` / `missing_relay_secret` 或 HTTP `401/403/410` 时立即自动移除失效目标。
+
+29. **局域网扫码配对丢失 `publicUrl` 且家用宽带裸 IPv6 劫持公网入口导致切蜂窝后公网连不上坑（FB-261202-3775）**
+    - **现象**：手机在家庭 Wi-Fi 下扫码或粘贴连接令牌配对成功，切到蜂窝移动网络后所有 E2EE 握手与接口请求全部 `Operation timeout`，诊断日志显示 `rebase wan=http://[2409:...]:8901 lan=http://192.168.1.5:8901`（真正的 `https://` 公网隧道地址未被保存）。
+    - **根因与解法**：三重缺陷叠加——① 网关 `index.ts` 的 `/api/pair/claim`、`/api/pair/remote/poll` 与 `/api/info` 均未回传 `publicUrl`，却把本机全局 IPv6 放进 `lan[]`；② 客户端 `PairPage.ets` 配对命中局域网时丢弃了二维码里自带的 `https://` 备选地址；③ `Machines.ets` `mergeUrlsInto()` 扫描 `lan[]` 寻找首个 `!isLanUrl(u)` 写入 `target.wan`，而中国宽带运营商分配的全局 IPv6（`2408:/2409:/240e:`）不命中 `fe80/fc/fd` 被误判为公网地址并劫持了 `wan`，但家用路由器/光猫默认开启 IPv6 SPI 防火墙丢弃一切入站 8901 连接。现由网关在 `/api/pair/claim`、`/api/pair/remote/poll`、`/api/info` 统一回传 `publicUrl` 并在 `claimLan` 剔除裸 IPv6（同时尾附 `tunnelUrl` 向下兼容 `<= 3.3.0` 旧客户端）；客户端 `ApiUtil.ets` 新增 `isRawIpv6Url()`，`Machines.ets` 按 `wanPriority`（`HTTPS=3 > 公网域名/IPv4=2 > 裸 IPv6=1 > 局域网=0`）合并地址且严禁从 `lan[]` 提拔裸 IPv6 冒充公网入口；`PairPage.ets` 优先保存 `res.publicUrl` 或二维码中的 `https://` 地址；`Index.ets` `syncHostMeta()` 结合 `DeviceApi.info()` 与 `ApiTransport.updateWanBase()` 在每次连通 `/api/info` 时自动自愈已配对设备的 `wan`，`ApiTransport.poke()` 切回公网同步刷新 `linkMode`。
+
+30. **Antigravity 任务完成后底部永久残留「正在桌面端处理你的消息…」幽灵思考气泡坑（`v3.3.2`）**
+    - **现象**：Antigravity 桌面直连会话任务早已完成（输入框显示发送箭头、已出最终回复），但最终回复下方仍永久挂着一条空的助手思考气泡（`思考过程 · 12 字 · 正在桌面端处理你的消息…`），即使多次退出重进聊天仍无法消除。
+    - **根因与解法**：双端叠加缺陷——① 网关 `antigravity-backend.ts` 在手机发消息等待落盘期间人为在末尾合成了一条虚假助手气泡（`thinking: '正在桌面端处理你的消息…'`）将 `seq` 临时抬高 1 位（且 `phoneTurnBuffer` 仅在 `!running` 时才整体清空，运行中已落盘条目易滑出窗口再次复活）；② 客户端 `ChatHelpers.ets` `mergeMessageList()` 与 `ChatPage.ets` `load()`/`refreshSoft()`/`pollOnce()`/SSE 更新只做按 `seq` 覆盖与追加、从不截断超出服务端权威尾号的超尾残留，导致本地持有 >60 条缓存时即便重新拉取 `limit=60`，`seq = N+1` 的占位气泡仍被保留并反复写回 `ChatCache`，且 `pollOnce(?since=N)` 永远收到空数组。现彻底根治：① `antigravity-backend.ts` 移除虚假桌面占位助手气泡（`running=true` 且尾条为 user 时客户端原生 `TypingBubble` 已自动展示），`antigravity-backend.ts` 与 `openclaw-backend.ts` 对 `phoneTurnBuffer` 改为每次读取即时淘汰已匹配（剥离图片尾标比对）、已被更晚落盘回合超越或超时的条目；② `routes/backends.ts` 与 `routes/sessions.ts` 在所有 `/messages` 与 SSE `event: update` 中统一回传权威 `lastSeq`（精准区分 DSH 非连续 `seq` 与外部引擎连续 `seq`）；③ 客户端 `ChatHelpers.ets` 与 `ChatPage.ets` 新增 `trimMessagesAfterSeq()` 与 `stripStaleDesktopPlaceholders()`，在冷启读缓存、`load()`、`refreshSoft()`、`pollOnce()` 与 SSE 全链路按权威 `lastSeq` 裁剪超尾残留并清理非运行态占位气泡，已污染的本地会话首次进入即可原地自愈。
 
 ---
 

@@ -1,7 +1,7 @@
 import { scanBarcode } from '@kit.ScanKit';
 import http from '@ohos.net.http';
 import { Api } from '../common/Api';
-import { isLanUrl } from '../common/ApiUtil';
+import { isLanUrl, isRawIpv6Url } from '../common/ApiUtil';
 import { AppCtx } from '../common/AppCtx';
 import { AppIcon, ICON_DARK } from '../common/AppIcon';
 import { CardIcon } from '../common/CardIcon';
@@ -30,6 +30,7 @@ interface ManualInfoResp {
   e2eePub?: string;
   port?: number;
   addresses?: string[];
+  publicUrl?: string;
 }
 
 /**
@@ -314,6 +315,43 @@ export struct PairPage {
       const hostId: string = res.hostId !== undefined && res.hostId !== '' ? res.hostId : '';
       const e2eePub: string = res.e2eePub !== undefined && res.e2eePub !== '' ? res.e2eePub : '';
 
+      // 优先保留公网隧道地址作为 wan：依次取网关回传的 publicUrl、本次配对命中的非局域网非裸 IPv6 地址、以及配对二维码/口令自带的 https 备选地址
+      let preferredBase: string = '';
+      const claimedPub: string = res.publicUrl !== undefined ? Pairing.normalizeBase(res.publicUrl) : '';
+      if (claimedPub !== '' && !isLanUrl(claimedPub) && !isRawIpv6Url(claimedPub)) {
+        preferredBase = claimedPub;
+      } else if (!isLanUrl(used) && !isRawIpv6Url(used)) {
+        preferredBase = used;
+      } else {
+        for (let i = 0; i < list.length; i++) {
+          const cand: string = list[i];
+          if (cand.toLowerCase().startsWith('https://') && !isLanUrl(cand) && !isRawIpv6Url(cand)) {
+            preferredBase = cand;
+            break;
+          }
+        }
+      }
+      if (preferredBase === '') {
+        preferredBase = used;
+      }
+
+      const lanOut: string[] = [];
+      const addLanIfLocal = (u: string): void => {
+        const n: string = Pairing.normalizeBase(u);
+        if (n !== '' && isLanUrl(n) && lanOut.indexOf(n) < 0) {
+          lanOut.push(n);
+        }
+      };
+      addLanIfLocal(used);
+      if (res.lan !== undefined) {
+        for (let i = 0; i < res.lan.length; i++) {
+          addLanIfLocal(res.lan[i]);
+        }
+      }
+      for (let i = 0; i < list.length; i++) {
+        addLanIfLocal(list[i]);
+      }
+
       this.stageIdx = 3;
       this.stageDetail = '连接成功，正在保存本机加密凭据 · ' + hostLabel;
       this.okMsg = '已连接到电脑 · ' + hostLabel;
@@ -322,7 +360,7 @@ export struct PairPage {
       if (seq !== this.claimSeq) {
         return;
       }
-      this.onPaired(used, res.token, hostLabel, res.lan !== undefined ? res.lan : [], hostId, e2eePub);
+      this.onPaired(preferredBase, res.token, hostLabel, lanOut, hostId, e2eePub);
     } catch (e) {
       if (seq !== this.claimSeq) {
         return;
@@ -441,6 +479,10 @@ export struct PairPage {
           }
         }
       }
+      const infoPubUrl: string = info.publicUrl !== undefined ? Pairing.normalizeBase(info.publicUrl) : '';
+      const saveBase: string = (isLanUrl(normBase) && infoPubUrl !== '' && !isLanUrl(infoPubUrl) && !isRawIpv6Url(infoPubUrl))
+        ? infoPubUrl
+        : normBase;
       this.stageIdx = 3;
       this.stageDetail = '验证通过，正在保存加密凭据 · ' + hostName;
       this.okMsg = '已连接到电脑 · ' + hostName;
@@ -449,7 +491,7 @@ export struct PairPage {
       if (seq !== this.claimSeq) {
         return;
       }
-      this.onPaired(normBase, rawToken, hostName, lanList, hid, pub);
+      this.onPaired(saveBase, rawToken, hostName, lanList, hid, pub);
     } catch (e) {
       if (seq !== this.claimSeq) {
         return;

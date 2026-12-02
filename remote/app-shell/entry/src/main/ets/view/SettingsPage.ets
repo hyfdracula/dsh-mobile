@@ -32,6 +32,7 @@ import { PairPage } from './PairPage';
 import { ReadingSheetOverlay } from './ReadingSheetOverlay';
 import { StoragePage } from './StoragePage';
 import { WebConsolePage } from './WebConsolePage';
+import { DeskLoginSheet } from './desk/DeskLoginSheet';
 
 interface NavRow {
   id: string;
@@ -105,7 +106,9 @@ export struct SettingsPage {
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('sheetOpen') sheetOpen: boolean = false;
   @StorageLink('shellTab') @Watch('onShellTabChange') shellTab: number = 0;
+  @StorageLink('deskUnlocked') deskUnlocked: boolean = false;
 
+  @State private deskSheetOpen: boolean = false;
   @State private pairEntry: string = '';
   @State private dataRefreshTick: number = 0;
   @State private hapticsUi: boolean = true;
@@ -291,7 +294,7 @@ export struct SettingsPage {
     this.lastTab = this.shellTab;
     if (!Motion.isFlagship(this.motionMode) || suppressEnter) {
       this.rootEntered = true;
-    } else if (this.shellTab === 1) {
+    } else if (this.shellTab === this.settingsTabIdx()) {
       this.rootEntered = false;
       this.scheduleRootEnter(24);
     } else {
@@ -316,11 +319,15 @@ export struct SettingsPage {
     }
   }
 
+  private settingsTabIdx(): number {
+    return this.deskUnlocked ? 2 : 1;
+  }
+
   private scheduleRootEnter(waitMs: number): void {
     this.clearRootEnterTimer();
     this.rootEnterTimer = setTimeout(() => {
       this.rootEnterTimer = -1;
-      if (this.shellTab === 1) {
+      if (this.shellTab === this.settingsTabIdx()) {
         this.rootEntered = true;
       }
     }, waitMs);
@@ -333,10 +340,11 @@ export struct SettingsPage {
       this.lastTab = this.shellTab;
       return;
     }
-    if (this.shellTab !== 1) {
+    const targetIdx: number = this.settingsTabIdx();
+    if (this.shellTab !== targetIdx) {
       // 离开设置页时在离屏态无动画归位，再次切回时零闪现、零顶部大卡片反向收缩
       this.rootEntered = false;
-    } else if (this.lastTab !== 1) {
+    } else if (this.lastTab !== targetIdx) {
       if (this.sub === '' && !this.readingMounted) {
         this.rootEntered = false;
         this.scheduleRootEnter(24);
@@ -874,6 +882,13 @@ export struct SettingsPage {
         .width('100%')
         .textAlign(TextAlign.Center)
         .padding({ top: 22, bottom: 8 })
+        .gesture(
+          LongPressGesture({ repeat: false, duration: 500 })
+            .onAction(() => {
+              Haptics.tap();
+              this.deskSheetOpen = true;
+            })
+        )
         .onAreaChange((_old: Area, area: Area) => {
           this.rootWave.record('ver', area);
         })
@@ -1097,9 +1112,24 @@ export struct SettingsPage {
         },
         onLegal: (kind: LegalDocKind): void => {
           this.openReadingSheet('legal:' + kind);
+        },
+        onDeveloperDesk: (): void => {
+          this.deskSheetOpen = true;
         }
       })
     }
+  }
+
+  @Builder
+  deskLoginSheetView() {
+    DeskLoginSheet({
+      onClose: () => {
+        this.deskSheetOpen = false;
+      },
+      onJumpToDesk: () => {
+        AppStorage.setOrCreate('jumpToDeskTab', Date.now());
+      }
+    })
   }
 
   @Builder
@@ -1150,6 +1180,12 @@ export struct SettingsPage {
     .hideBackButton(true)
     .backgroundColor(this.themeBg)
     .onBackPressed(() => {
+      const openImg: string | undefined = AppStorage.get<string>('bigImg');
+      if (openImg !== undefined && openImg !== '') {
+        AppStorage.setOrCreate('bigImg', '');
+        AppStorage.setOrCreate('bigImgGeoId', '');
+        return true;
+      }
       if (this.readingMounted) {
         Haptics.soft();
         this.closeReadingSheet();
@@ -1228,5 +1264,9 @@ export struct SettingsPage {
     .width('100%')
     .height('100%')
     .backgroundColor(this.themeBg)
+    .bindSheet($$this.deskSheetOpen, this.deskLoginSheetView(),
+      Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
+        this.deskSheetOpen = false;
+      }))
   }
 }

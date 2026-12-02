@@ -41,6 +41,72 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.4.0',
+    date: '2026-12-03',
+    channel: 'release',
+    summary: 'v3.3 -> v3.4 正式版汇总：内嵌开发者原生工单台、根治局域网配对后公网蜂窝断连、彻底消除 Antigravity 幽灵思考气泡与聊天长文/全屏看图体验全面加固',
+    items: [
+      '内嵌鸿蒙原生开发者工单台（默认隐藏，普通用户底部栏保持两栏）：开发者在「设置 -> 关于与协议 -> 开发者工单台」或长按底部版本号验证密码后开启底部「工单」栏及未读红点，支持按应用筛选、四阶段切换、私有截图画廊直连全屏看图、折叠诊断日志一键复制、底部拇指栏半模态一键派单给 AGY 或直接回复应用内用户',
+      '根治局域网配对丢失公网入口与裸 IPv6 劫持（FB-261202-3775）：网关配对与 /api/info 统一回传公网隧道地址并过滤裸 IPv6，客户端引入公网入口优先级评分并支持已配对设备零重配自动自愈',
+      '彻底消除 Antigravity 任务完成后幽灵思考气泡残留：移除占位助手气泡、双端接入权威 lastSeq 超尾裁剪与本地缓存自动自愈',
+      '独立统一工单系统适配：移除 DSH 桌面端冗余反馈面板，鸿蒙客户端上报应用标识隔离并修复开发者回复徽标',
+      '聊天交互与全屏看图打磨：长气泡展开/收起按钮统一为居中全宽大胶囊无裁切，全屏看图优先拦截系统返回键不误退聊天页，补齐下滑关闭手势与输入框缩略图左对齐',
+    ],
+  },
+  {
+    version: 'v3.3.5',
+    date: '2026-12-03',
+    channel: 'dev',
+    summary: '内嵌开发者原生工单台（默认隐藏，验证密码后开启底部「工单」栏），支持手机秒开工单、查看私有截图/折叠日志、一键派给本机 AGY 修复与直接回复应用内用户',
+    items: [
+      '开发者工单台原生客户端（DeskClient.ets + DeskModels.ets）：直连云端 Feedback Desk，使用 Bearer 令牌鉴权并将凭据加密存入鸿蒙系统 Asset Store（401 自动静默续登），内置本地 preferences 秒开缓存及私有截图带鉴权缓存到本地 file://',
+      '原生工单列表与详情页（DeskTabPage.ets + DeskDetailPage.ets + DeskLoginSheet.ets）：顶部按应用筛选与四阶段分段（待处理 / AGY 中 / 已完成 / 应用内）、原生下拉刷新与搜索、截图横向画廊直连全屏看图、MdBody 渲染正文与 AGY 报告、诊断日志默认折叠并支持一键复制、底部拇指栏半模态抽屉一键派单给 AGY 或回复 App 用户',
+      '无打扰按需解锁（ShellPage.ets + SettingsPage.ets + AboutPanel.ets + Index.ets）：普通用户底部栏保持「会话 | 设置」两栏；开发者可在「设置 -> 关于与协议 -> 开发者工单台」或长按设置底部版本号验证后解锁第三栏「工单」及未读角标',
+    ],
+  },
+  {
+    version: 'v3.3.4',
+    date: '2026-12-02',
+    channel: 'dev',
+    summary: '修复长消息展开后底部「收起长文」按钮右侧裁切并统一为双态全宽大胶囊，修复全屏预览聊天框导入图片时系统返回直接退出上一级的问题',
+    items: [
+      '聊天长气泡按钮重塑（ChatBubbleItem.ets）：用户与助手长文本气泡的「展开全文 / 收起长文」统一为等宽居中大长胶囊按钮（用户气泡精确锁宽 270vp 对齐 300vp 容器与 15vp 两侧留白），彻底根治展开后右侧「收起长文」被裁切的问题',
+      '全屏看图返回拦截与交互完善（ChatPage.ets + Index.ets + SettingsPage.ets + FeedbackPage.ets）：在所有 HdsNavDestination 的 onBackPressed() 首位优先拦截 bigImg 全屏预览（修复 HarmonyOS Navigation 顶层子页优先吞掉系统返回导致退出聊天页而非关图的问题）；点击输入框导入缩略图预览前自动收起软键盘，大图补齐 height(100%) 防长截图溢出、右上角关闭圆钮与下滑关闭手势',
+    ],
+  },
+  {
+    version: 'v3.3.3',
+    date: '2026-12-02',
+    channel: 'dev',
+    summary: '适配独立统一工单平台：移除 DSH 桌面端冗余的「用户反馈」面板与代理路由，并修复手机端工单应用隔离及开发者回复徽标',
+    items: [
+      '电脑端网关（client/index.ts + panel.ts）：删除原内嵌在 DSH 设置中的「用户反馈」面板（FeedbackSection.tsx）及 4 条 /api/dsh-mobile/panel/feedback/* 代理路由，工单审核与回复全部收敛至独立统一工单系统',
+      '鸿蒙客户端（Feedback.ets + FeedbackDetailView.ets）：提交工单显式附带 app: agent-mobile，拉取「我的反馈」追加 ?app=agent-mobile 实现多应用隔离；新增 isDevReply() 统一兼容 author/from 为 dev 与 admin，修复统一工单系统回复在手机端误显示为「用户」徽标的问题',
+    ],
+  },
+  {
+    version: 'v3.3.2',
+    date: '2026-12-02',
+    channel: 'dev',
+    summary: '根治 Antigravity 任务完成后底部永久残留「正在桌面端处理你的消息…」幽灵思考气泡的缺陷，并补齐双端权威尾 seq 截断与本地缓存自愈',
+    items: [
+      '桌面端网关（antigravity-backend.ts + openclaw-backend.ts）：移除手机等待落盘窗口期人为合成的「正在桌面端处理你的消息… / 正在桌面端启动新会话…」占位助手气泡（避免临时抬高 seq 污染后续对齐），改为由客户端运行态 TypingBubble 原生展示；phoneTurnBuffer 升级为每次读取即时淘汰已匹配、已被新落盘回合超越或超时的条目并兼容剥离图片尾标比对',
+      '双端权威尾号同步协议（routes/backends.ts + routes/sessions.ts + ApiTypes.ets + SessionApi.ets）：所有会话的 /messages 接口与 SSE 推送统一回传权威 lastSeq（完整兼容 DSH 非连续 seq 与外部引擎连续 seq）',
+      '鸿蒙端消息合并与缓存自愈（ChatHelpers.ets + ChatPage.ets）：mergeMessageList、load、refreshSoft、pollOnce 与 SSE 更新全面接入权威 lastSeq 超尾裁剪，并在非运行态及冷启动读取 ChatCache 时自动剔除历史残留的桌面占位思考气泡，已污染的本地会话首次进入即可原地自愈清除',
+    ],
+  },
+  {
+    version: 'v3.3.1',
+    date: '2026-12-02',
+    channel: 'dev',
+    summary: '根治局域网扫码配对后公网蜂窝网络连不上（裸 IPv6 劫持公网入口）的关键缺陷，并支持已配对设备自动自愈公网隧道地址（FB-261202-3775）',
+    items: [
+      '电脑端网关（gateway/src/index.ts）：/api/pair/claim、/api/pair/remote/poll 与 /api/info 统一回传已配置的公网隧道地址 publicUrl，同时过滤掉家用路由器默认拦截入站的裸 IPv6 地址，避免局域网配对丢失公网隧道入口（同时向下兼容旧版客户端）',
+      '鸿蒙端地址合并与配对保存（ApiUtil.ets + Machines.ets + PairPage.ets）：引入公网入口优先级评分（HTTPS 隧道 > 公网域名/IPv4 > 裸 IPv6），彻底禁止从局域网地址列表 lan[] 中提拔裸 IPv6（如 2409:...）冒充公网入口；扫码或口令配对命中局域网时自动保留网关回传或二维码携带的 HTTPS 隧道地址',
+      '已配对设备零重配自动自愈与链路状态同步（Index.ets + ApiTransport.ets）：syncHostMeta 在每次读取 /api/info 时自动校验并自愈更新电脑公网隧道地址（原地替换不中断当前局域网连接），同时补齐 poke 切回公网后的链路状态徽标同步与蜂窝失联即刻降级',
+    ],
+  },
+  {
     version: 'v3.3.0',
     date: '2026-12-02',
     channel: 'release',
