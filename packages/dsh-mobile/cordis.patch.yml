@@ -1,14 +1,14 @@
-# agent-mobile-gateway bundle patch: starts an independent HTTP/SSE + E2EE
+# dsh-mobile-connect: a Host-only row that starts an independent HTTP/SSE + E2EE
 # gateway for Agent Mobile clients alongside the desktop console.
 #
-# Activate with:
-#   dsh plugin --profile desktop add link:<repo>/packages/dsh-mobile
+# Install:  dsh plugin --profile desktop add dsh-mobile-connect
+#           (or: add github:hyfdracula/dsh-mobile-connect)
 #
 # Deployment values (enabled, port, host, token, logFile) come from the
 # profile's own cordis.patch.yml, targeting this row id.
 - insert:
-    - id: mobile
-      name: 'agent-mobile-gateway'
+    - id: mobile-connect
+      name: 'dsh-mobile-connect'
       config:
         port: 8901
         host: '::'

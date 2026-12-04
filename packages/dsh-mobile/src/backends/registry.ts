@@ -11,6 +11,7 @@ import { ACP_AGENT_TEMPLATES, CustomAcpBackend } from './custom-acp-backend.ts'
 import { DevecoBackend } from './deveco-backend.ts'
 import { OpenClawBackend } from './openclaw-backend.ts'
 import { OpenCodeBackend } from './opencode-backend.ts'
+import { ZCodeBackend } from './zcode-backend.ts'
 import {
   BUILTIN_EXTERNAL_BACKEND_IDS,
   DSH_CAPABILITIES,
@@ -57,12 +58,14 @@ export class BackendRegistry {
     const antigravity = new AntigravityBackend()
     const openclaw = new OpenClawBackend()
     const deveco = new DevecoBackend()
+    const zcode = new ZCodeBackend()
     this.backends.set(codex.id, codex)
     this.backends.set(claude.id, claude)
     this.backends.set(opencode.id, opencode)
     this.backends.set(antigravity.id, antigravity)
     this.backends.set(openclaw.id, openclaw)
     this.backends.set(deveco.id, deveco)
+    this.backends.set(zcode.id, zcode)
 
     const initialSpecs = deps.getCustomSpecs ? deps.getCustomSpecs() : []
     for (const spec of initialSpecs) {
@@ -134,12 +137,14 @@ export class BackendRegistry {
     const deveco = this.backends.get('deveco')
     const claude = this.backends.get('claude')
     const codex = this.backends.get('codex')
+    const zcode = this.backends.get('zcode')
 
     if (antigravity instanceof AntigravityBackend) antigravity.attachBridgeBus(bus)
     if (opencode instanceof OpenCodeBackend) opencode.attachBridgeBus(bus)
     if (deveco instanceof DevecoBackend) deveco.attachBridgeBus(bus)
     if (claude instanceof ClaudeBackend) claude.attachBridgeBus(bus)
     if (codex instanceof CodexBackend) codex.attachBridgeBus(bus)
+    if (zcode instanceof ZCodeBackend) zcode.attachBridgeBus(bus)
 
     bus.setListeners({
       onEvent: (ev) => {
@@ -153,6 +158,8 @@ export class BackendRegistry {
           claude.handleBridgeHookEvent(ev)
         } else if (ev.backend === 'codex' && codex instanceof CodexBackend) {
           codex.handleBridgeHookEvent(ev)
+        } else if (ev.backend === 'zcode' && zcode instanceof ZCodeBackend) {
+          zcode.handleBridgeHookEvent(ev)
         }
       },
       onApprovalChanged: (bid, rawId, ask) => {
@@ -166,6 +173,8 @@ export class BackendRegistry {
           claude.handleBridgeApprovalChanged(rawId, ask)
         } else if (bid === 'codex' && codex instanceof CodexBackend) {
           codex.handleBridgeApprovalChanged(rawId, ask)
+        } else if (bid === 'zcode' && zcode instanceof ZCodeBackend) {
+          zcode.handleBridgeApprovalChanged(rawId, ask)
         }
       },
     })

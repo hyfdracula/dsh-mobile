@@ -6,6 +6,7 @@ import { parseCliArgsInput } from './backends/custom-acp-backend.ts'
 import type { BackendRegistry } from './backends/registry.ts'
 import type { CompanionPluginManager } from './bridge/plugin-manager.ts'
 import { parsePreviewPorts, validatePublicUrl } from './http-util.ts'
+import { PluginSelfUpdater, type UpdateChannel } from './self-update.ts'
 import { type AnswerMode, type PairedDeviceRecord, type RemotePairRequestSummary } from './state.ts'
 
 export interface PanelPrefs {
@@ -71,6 +72,47 @@ const panelBody = async (request: Request): Promise<{ ok: true; data: Record<str
 }
 
 export const createPanel = (ctx: PanelCtx): PanelBundle => {
+  const selfUpdater = new PluginSelfUpdater((line) => ctx.record(line))
+
+  const parseUpdateChannel = (raw: unknown): UpdateChannel | undefined => {
+    if (raw === 'stable' || raw === 'dev') return raw
+    return undefined
+  }
+
+  const panelSelfUpdateCheck = async (request: Request): Promise<Response> => {
+    let force = false
+    let channel: UpdateChannel | undefined
+    try {
+      const url = new URL(request.url, 'http://localhost')
+      force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true'
+      channel = parseUpdateChannel(url.searchParams.get('channel'))
+    } catch {
+      force = false
+    }
+    const status = await selfUpdater.check({ force, channel })
+    return panelJson(200, { ok: true, ...status })
+  }
+
+  const panelSelfUpdateRun = async (request: Request): Promise<Response> => {
+    const parsedBody = await panelBody(request)
+    if (!parsedBody.ok) return panelJson(400, { ok: false, error: parsedBody.error })
+    const channel = parseUpdateChannel(parsedBody.data.channel)
+    const result = await selfUpdater.update({ channel })
+    if (!result.ok) {
+      return panelJson(result.status.updating ? 409 : 400, {
+        ok: false,
+        ...result.status,
+        error: result.error || '更新失败',
+      })
+    }
+    return panelJson(200, {
+      ok: true,
+      updated: result.updated === true,
+      alreadyLatest: result.alreadyLatest === true,
+      ...result.status,
+    })
+  }
+
   const panelSnapshot = (): Record<string, unknown> => {
     const snapshot = ctx.pairState()
     const base = String(snapshot.base ?? '')
@@ -357,6 +399,8 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
     { path: `${PANEL_PREFIX}/config`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelConfig(request) },
     { path: `${PANEL_PREFIX}/devices/revoke`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelDeviceRevoke(request) },
     { path: `${PANEL_PREFIX}/qr.svg`, methods: ['GET'], requestBody: 'buffered', fetch: async (request: Request) => panelQr(request) },
+    { path: `${PANEL_PREFIX}/self-update`, methods: ['GET'], requestBody: 'buffered', fetch: async (request: Request) => panelSelfUpdateCheck(request) },
+    { path: `${PANEL_PREFIX}/self-update/run`, methods: ['POST'], requestBody: 'buffered', fetch: async (request: Request) => panelSelfUpdateRun(request) },
   ]
 
   return { routes }

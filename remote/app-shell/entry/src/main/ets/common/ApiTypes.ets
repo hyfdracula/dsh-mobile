@@ -222,6 +222,9 @@ export function backendLabelOf(id: string): string {
   if (id === 'deveco') {
     return 'DevEco Code';
   }
+  if (id === 'zcode') {
+    return 'ZCode';
+  }
   if (id === 'gemini') {
     return 'Gemini CLI';
   }
@@ -268,7 +271,8 @@ export function defaultBackendCapabilities(backend: string): BackendCapabilities
     backend === 'opencode' ||
     backend === 'antigravity' ||
     backend === 'openclaw' ||
-    backend === 'deveco';
+    backend === 'deveco' ||
+    backend === 'zcode';
   return {
     listExistingSessions: true,
     historyReplay: true,
@@ -276,13 +280,13 @@ export function defaultBackendCapabilities(backend: string): BackendCapabilities
     approval: true,
     abort: true,
     images: backend !== 'claude',
-    files: false,
+    files: backend === 'zcode',
     modelSwitch: isBuiltinExt,
-    reasoningEffort: backend === 'codex' || backend === 'antigravity',
-    planMode: false,
-    goalMode: false,
-    compact: backend === 'codex',
-    fork: backend === 'codex' || backend === 'opencode' || backend === 'deveco',
+    reasoningEffort: backend === 'codex' || backend === 'antigravity' || backend === 'zcode',
+    planMode: backend === 'zcode',
+    goalMode: backend === 'zcode',
+    compact: backend === 'codex' || backend === 'zcode',
+    fork: backend === 'codex' || backend === 'opencode' || backend === 'deveco' || backend === 'zcode',
     archivePin: isBuiltinExt,
     webConsole: false,
     renameSession: isBuiltinExt,

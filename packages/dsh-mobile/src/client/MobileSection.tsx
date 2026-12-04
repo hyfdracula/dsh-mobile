@@ -81,6 +81,35 @@ interface BackendsPayload {
   templates?: PanelAcpTemplate[]
 }
 
+type SelfUpdateChannel = 'stable' | 'dev'
+
+interface SelfUpdatePayload {
+  ok: boolean
+  currentVersion: string
+  channel: SelfUpdateChannel
+  defaultChannel: SelfUpdateChannel
+  latestVersion: string | null
+  hasUpdate: boolean
+  source: 'npm' | 'npmmirror' | 'github' | 'github-dev' | null
+  releaseUrl: string
+  publishedAt: string
+  summary: string
+  checkedAt: number
+  installMode: 'npm' | 'tarball' | 'local_link' | 'unknown'
+  profile: string
+  packageName: string
+  currentSpec: string
+  canSelfUpdate: boolean
+  cannotUpdateReason: string
+  manualCommand: string
+  updating: boolean
+  restartRequired: boolean
+  installedVersion: string | null
+  updated?: boolean
+  alreadyLatest?: boolean
+  error?: string
+}
+
 interface PanelState {
   ok: boolean
   host: string
@@ -483,6 +512,10 @@ export function MobileSection(): ReactNode {
   const [customArgs, setCustomArgs] = useState('acp')
   const [customAutoApprove, setCustomAutoApprove] = useState(false)
   const [customTplId, setCustomTplId] = useState('')
+  const [updateInfo, setUpdateInfo] = useState<SelfUpdatePayload | null>(null)
+  const [updateChannel, setUpdateChannel] = useState<SelfUpdateChannel>('stable')
+  const [updateErr, setUpdateErr] = useState('')
+  const updateCardRef = useRef<HTMLDivElement | null>(null)
   const refreshedExpiredCodeRef = useRef('')
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -509,6 +542,71 @@ export function MobileSection(): ReactNode {
     }
   }, [])
 
+  const loadSelfUpdate = useCallback(async (
+    force = false,
+    channelOverride?: SelfUpdateChannel,
+    silent = false,
+  ): Promise<void> => {
+    if (!silent) {
+      setBusy('self-update-check')
+      setUpdateErr('')
+    }
+    try {
+      const qs = new URLSearchParams()
+      if (force) qs.set('force', '1')
+      if (channelOverride) qs.set('channel', channelOverride)
+      const q = qs.toString()
+      const res = await fetch(`${ROUTE}/self-update${q ? `?${q}` : ''}`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+      if (!res.ok) throw await extractHttpError(res)
+      const data = (await res.json()) as SelfUpdatePayload
+      setUpdateInfo(data)
+      if (!channelOverride && (data.channel === 'stable' || data.channel === 'dev')) {
+        setUpdateChannel(data.channel)
+      }
+      if (!silent && data.error) {
+        setUpdateErr(data.error)
+      } else if (!data.error) {
+        setUpdateErr('')
+      }
+    } catch (reason) {
+      if (!silent) {
+        setUpdateErr(reason instanceof Error ? reason.message : String(reason))
+      }
+    } finally {
+      if (!silent) setBusy('')
+    }
+  }, [])
+
+  const runSelfUpdate = useCallback(async (): Promise<void> => {
+    setBusy('self-update-run')
+    setUpdateErr('')
+    try {
+      const res = await fetch(`${ROUTE}/self-update/run`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ channel: updateChannel }),
+      })
+      const data = (await res.json().catch(() => null)) as SelfUpdatePayload | null
+      if (data && typeof data.currentVersion === 'string') {
+        setUpdateInfo(data)
+      }
+      if (!res.ok || !data?.ok) {
+        setUpdateErr(data?.error || `更新失败（HTTP ${String(res.status)}）`)
+        return
+      }
+      setUpdateErr('')
+    } catch (reason) {
+      setUpdateErr(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy('')
+    }
+  }, [updateChannel])
+
   const load = useCallback(async (clearErr = false): Promise<void> => {
     try {
       const next = await getJson(`${ROUTE}/state`)
@@ -523,6 +621,7 @@ export function MobileSection(): ReactNode {
   useEffect(() => {
     void load(true)
     void loadBackends(false)
+    void loadSelfUpdate(false, undefined, true)
     const poll = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void load(false)
@@ -536,7 +635,7 @@ export function MobileSection(): ReactNode {
         copyTimerRef.current = null
       }
     }
-  }, [load, loadBackends])
+  }, [load, loadBackends, loadSelfUpdate])
 
   const callBackendPost = useCallback(async (busyKey: string, subPath: string, body: unknown, onDone?: () => void): Promise<void> => {
     setBusy(busyKey)
@@ -918,11 +1017,26 @@ export function MobileSection(): ReactNode {
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: C.fg, lineHeight: 1.25 }}>Agent Mobile</div>
               <div style={{ fontSize: 12, color: C.fgFaint, marginTop: 2, overflowWrap: 'anywhere' }}>
-                {state?.host ?? '本机电脑'}
+                {state?.host ?? '本机电脑'}{state?.version ? ` · v${state.version}` : ''}
               </div>
             </div>
           </div>
-          <StatusBadge text={online ? '手机在线' : '等待连接'} tone={online ? 'ok' : 'idle'} />
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {updateInfo?.restartRequired
+              ? <StatusBadge text="已更新 · 请重启" tone="ok" />
+              : updateInfo?.hasUpdate && updateInfo.latestVersion
+                ? (
+                  <button
+                    type="button"
+                    onClick={() => { updateCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}
+                    style={{ border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', fontFamily: 'inherit' }}
+                  >
+                    <StatusBadge text={`有新版本 v${updateInfo.latestVersion}`} tone="accent" />
+                  </button>
+                )
+                : null}
+            <StatusBadge text={online ? '手机在线' : '等待连接'} tone={online ? 'ok' : 'idle'} />
+          </div>
         </div>
 
         <Hairline />
@@ -1565,6 +1679,233 @@ export function MobileSection(): ReactNode {
           )}
         />
       </Card>
+
+      {/* 分组 3.5：网关插件版本与在线更新 */}
+      <div ref={updateCardRef}>
+        <Card>
+          <SectionTitle
+            title="插件版本与更新"
+            right={(
+              <div style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                background: C.cardSoft,
+                border: `1px solid ${C.border}`,
+                borderRadius: 9,
+                padding: 2,
+                gap: 2,
+              }}
+              >
+                {(['stable', 'dev'] as const).map((ch) => {
+                  const active = updateChannel === ch
+                  const locked = busy === 'self-update-check' || busy === 'self-update-run'
+                  return (
+                    <button
+                      key={ch}
+                      type="button"
+                      disabled={locked}
+                      onClick={() => {
+                        if (ch === updateChannel) return
+                        setUpdateChannel(ch)
+                        void loadSelfUpdate(true, ch, false)
+                      }}
+                      style={{
+                        border: 'none',
+                        borderRadius: 7,
+                        padding: '3px 9px',
+                        fontSize: 11.5,
+                        fontWeight: active ? 600 : 400,
+                        fontFamily: 'inherit',
+                        cursor: locked ? 'default' : 'pointer',
+                        background: active ? C.accentSoft : 'transparent',
+                        color: active ? C.accent : C.fgDim,
+                        opacity: locked ? 0.55 : 1,
+                        transition: 'background .15s ease, color .15s ease',
+                      }}
+                    >
+                      {ch === 'stable' ? '正式版' : '开发版'}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          />
+
+          {(() => {
+            const curVer = state?.version ?? updateInfo?.currentVersion ?? ''
+            const chLabel = updateChannel === 'dev' ? '开发版' : '正式版'
+            const isLocal = updateInfo?.installMode === 'local_link'
+            const isUpdating = busy === 'self-update-run' || updateInfo?.updating === true
+            const isChecking = busy === 'self-update-check'
+            const sourceLabel = updateInfo?.source === 'npmmirror'
+              ? 'npm 镜像'
+              : updateInfo?.source === 'npm'
+                ? 'npm'
+                : updateInfo?.source === 'github-dev'
+                  ? 'GitHub 开发版'
+                  : updateInfo?.source === 'github'
+                    ? 'GitHub Release'
+                    : ''
+
+            let descText = '点击右侧按钮检查 dsh-mobile-connect 最新版本'
+            if (isUpdating) {
+              descText = `正在下载并安装 v${updateInfo?.latestVersion ?? ''}，请稍候...`
+            } else if (updateInfo?.restartRequired) {
+              descText = `已安装 v${updateInfo.installedVersion ?? updateInfo.latestVersion ?? ''}，完全退出并重新打开 DeepSeek Harness 后生效`
+            } else if (isLocal) {
+              descText = updateInfo?.latestVersion
+                ? `当前通过本地开发目录软链加载（线上${chLabel}最新 v${updateInfo.latestVersion}），请在本机源码构建并重启`
+                : '当前通过本地开发目录软链加载，请在本机源码构建并重启'
+            } else if (updateInfo?.hasUpdate && updateInfo.latestVersion) {
+              descText = `发现${chLabel} v${updateInfo.latestVersion}${sourceLabel ? `（来源：${sourceLabel}）` : ''}${updateInfo.summary ? ` · ${updateInfo.summary}` : ''}`
+            } else if (updateInfo?.latestVersion) {
+              descText = `当前已是${chLabel}最新（线上 v${updateInfo.latestVersion}）`
+            }
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 14,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                }}
+                >
+                  <div style={{ minWidth: 0, flex: '1 1 240px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 500, color: C.fg }}>
+                        {curVer ? `dsh-mobile-connect v${curVer}` : 'dsh-mobile-connect'}
+                      </span>
+                      {updateInfo?.restartRequired
+                        ? <StatusBadge text={`已装 v${updateInfo.installedVersion ?? ''} · 需重启`} tone="ok" />
+                        : isLocal
+                          ? <StatusBadge text="本地开发软链" tone="idle" />
+                          : updateInfo?.hasUpdate && updateInfo.latestVersion
+                            ? <StatusBadge text={`可更新 v${updateInfo.latestVersion}`} tone="accent" />
+                            : updateInfo?.latestVersion
+                              ? <StatusBadge text="已是最新" tone="ok" />
+                              : null}
+                    </div>
+                    <div style={{ fontSize: 12, color: C.fgFaint, marginTop: 4, lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+                      {descText}
+                    </div>
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                    {updateInfo?.releaseUrl && (updateInfo.hasUpdate || updateInfo.latestVersion)
+                      ? (
+                        <a
+                          href={updateInfo.releaseUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            fontSize: 12,
+                            color: C.fgDim,
+                            textDecoration: 'none',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                          }}
+                        >
+                          更新日志
+                        </a>
+                      )
+                      : null}
+                    <Btn
+                      text={isChecking ? '检查中...' : '检查更新'}
+                      ghost
+                      disabled={isChecking || isUpdating}
+                      onClick={() => { void loadSelfUpdate(true, updateChannel, false) }}
+                    />
+                    {updateInfo?.hasUpdate && updateInfo.canSelfUpdate && !updateInfo.restartRequired
+                      ? (
+                        <Btn
+                          text={isUpdating ? '更新中...' : '立即更新'}
+                          primary
+                          disabled={isUpdating || isChecking}
+                          onClick={() => { void runSelfUpdate() }}
+                        />
+                      )
+                      : null}
+                  </div>
+                </div>
+
+                {updateInfo?.restartRequired
+                  ? (
+                    <div style={{
+                      borderRadius: 10,
+                      background: C.okBg,
+                      color: C.ok,
+                      padding: '8px 11px',
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                    }}
+                    >
+                      新版本 v{updateInfo.installedVersion ?? updateInfo.latestVersion} 已写入配置集 {updateInfo.profile || 'desktop'}，重启 DeepSeek Harness 后即刻生效。
+                    </div>
+                  )
+                  : null}
+
+                {updateErr.length > 0
+                  ? (
+                    <div style={{
+                      borderRadius: 10,
+                      background: C.badBg,
+                      border: `1px solid ${C.bad}`,
+                      color: C.bad,
+                      padding: '8px 11px',
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                    >
+                      <span style={{ flex: '1 1 200px', overflowWrap: 'anywhere' }}>{updateErr}</span>
+                      {updateInfo?.manualCommand
+                        ? (
+                          <Btn
+                            text={copied === 'self-update-cmd' ? '已复制命令' : '复制手动更新命令'}
+                            onClick={() => { void copy(updateInfo.manualCommand, 'self-update-cmd') }}
+                          />
+                        )
+                        : null}
+                    </div>
+                  )
+                  : null}
+
+                {updateInfo && updateInfo.hasUpdate && !updateInfo.canSelfUpdate && !isLocal && updateInfo.manualCommand
+                  ? (
+                    <div style={{
+                      borderRadius: 10,
+                      background: C.cardSoft,
+                      padding: '8px 11px',
+                      fontSize: 12,
+                      color: C.fgDim,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                    >
+                      <span style={{ flex: '1 1 200px', overflowWrap: 'anywhere' }}>
+                        {updateInfo.cannotUpdateReason}
+                      </span>
+                      <Btn
+                        text={copied === 'self-update-cmd' ? '已复制命令' : '复制更新命令'}
+                        onClick={() => { void copy(updateInfo.manualCommand, 'self-update-cmd') }}
+                      />
+                    </div>
+                  )
+                  : null}
+              </div>
+            )
+          })()}
+        </Card>
+      </div>
 
       {/* 分组 4：折叠式高级设置（默认收起，保持主界面清爽） */}
       <Card padding="13px 18px">

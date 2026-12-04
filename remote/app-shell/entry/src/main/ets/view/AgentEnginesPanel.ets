@@ -166,6 +166,9 @@ struct EngineRowCard {
     if (this.vm.id === 'deveco') {
       return $r('sys.symbol.puzzle_fill');
     }
+    if (this.vm.id === 'zcode') {
+      return $r('sys.symbol.square_grid_2x2');
+    }
     if (this.vm.kind === 'custom_acp') {
       return $r('sys.symbol.plus_square_on_square_fill');
     }

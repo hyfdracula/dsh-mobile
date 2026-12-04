@@ -41,6 +41,84 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.0',
+    date: '2026-12-04',
+    channel: 'release',
+    summary: 'v3.4 -> v3.5 正式版汇总：原生适配 ZCode 引擎、桌面端插件一键在线自更新、Windows/macOS 安装兜底与镜像加速，以及开发者工单台全链路升级',
+    items: [
+      '原生适配 ZCode 智能体引擎：直连官方 ZCode Protocol（app-server --surface desktop），支持只读双 SQLite 历史回溯、GLM-5.3 / GLM-5.3-Flash / GLM-5-Turbo 模型与思考深度档位切换、/plan 与 /compact 指令、会话分支（Fork）、多模态图片附件、双向权限/提问交互及「ZCode 增强桥接 Hook」一键安装',
+      '桌面端 DSH 控制面板新增插件一键检查与在线自更新：支持正式版 / 开发版通道切换、国内镜像重试与无 PATH 绝对路径兜底命令，并彻底修复从 3.2.0 升级后的包名与界面依赖兼容问题（#31）',
+      '首次配对「电脑端准备」全面加固：主命令升级为安装与覆盖更新通用指令，新增「兜底与加速命令」独立半模态卡片，提供 Windows 3 级自动寻址安装（进程 / 默认目录 / 卸载注册表）、一键修复用户 PATH、macOS 自动寻址安装与国内镜像加速',
+      '开发者原生工单台旗舰进化（默认隐藏，开发者按需解锁）：落地四阶段真机验收闭环、阔折叠横屏真双栏对照、全链路健康自检灯板、本机 AGY Worker 实时心跳与远程中止、0ms 预取秒开、视频预览、悬浮新建与 QQ 群精简更新播报'
+    ]
+  },
+  {
+    version: 'v3.4.8',
+    date: '2026-12-04',
+    channel: 'dev',
+    summary: '完善新手电脑端安装兜底与加速指引：解决 Windows/macOS 提示找不到 dsh 命令与国内下载慢痛点',
+    items: [
+      '首次配对「电脑端准备」主命令升级为 dsh plugin --profile desktop add dsh-mobile-connect@latest（安装与覆盖更新通用），Windows 终端指引切换为 PowerShell / DSH 内置终端',
+      '新增「兜底与加速命令」独立半模态卡片：提供 Windows 3 级自动寻址（进程 / 默认目录 / 卸载注册表，兼容 PowerShell 5.1/7）一键安装与国内镜像安装、永久修复用户 PATH、macOS 自动寻址安装及国内镜像加速复制',
+      '桌面端网关自更新服务（self-update.ts）在系统 PATH 缺失 dsh 时自动生成带绝对路径的手动兜底命令，避免复制后仍报找不到命令'
+    ]
+  },
+  {
+    version: 'v3.4.7',
+    date: '2026-12-04',
+    channel: 'dev',
+    summary: '原生适配 ZCode 引擎：接入 ZCode Protocol、双 SQLite 历史回溯、模型与思考档位切换及增强桥接 Hook',
+    items: [
+      '网关新增原生 ZCode 引擎驱动（zcode-backend.ts + zcode-store.ts），直连 ZCode Protocol（app-server --surface desktop），支持流式输出、思考链与工具轨迹、/plan 与 /compact 指令、会话分支（Fork）、多模态图片附件与双向权限/问答交互',
+      '支持直接只读解析 ZCode 双 SQLite 数据库（db.sqlite 与 tasks-index.sqlite）及 v2 提供商配置，自动呈现历史会话、Token 与上下文窗口占用、以及 GLM-5.3 / GLM-5.3-Flash / GLM-5-Turbo 模型与思考深度档位',
+      '配套插件管理新增 ZCode 增强桥接 Hook（~/.zcode/cli/config.json 无损合并 hooks.events），支持 ZCode 桌面端运行期间的实时进度、审批与完成推送',
+      '鸿蒙客户端引擎配置页、能力元数据与提示文案全面接入 ZCode，开箱即用'
+    ]
+  },
+  {
+    version: 'v3.4.6',
+    date: '2026-12-04',
+    channel: 'dev',
+    summary: '修复桌面端网关插件升级无法启动问题、新增桌面面板一键自更新并优化聊天与反馈细节',
+    items: [
+      '修复桌面端插件 dsh-mobile-connect 从 3.2.0 升级后因配置名称与界面依赖错位导致无法启用的问题（#31）',
+      '桌面端控制面板新增插件一键检查更新与在线升级能力，支持正式版与开发版通道切换',
+      '优化聊天图片预览返回手势、待发图片栏左对齐以及相机取消时的空值兜底处理'
+    ]
+  },
+  {
+    version: 'v3.4.3',
+    date: '2026-12-03',
+    channel: 'dev',
+    summary: '统一双端工单台体验：阔折叠横屏真双栏对照、一键播报简化版更新至 QQ 群并补齐与 Web 端全功能对齐',
+    items: [
+      '阔折叠真双栏主从视图（DeskTabPage.ets + DeskDetailPage.ets）：当窗口宽度 >= 600vp（阔折叠横屏/展开态或平板）时自动切换为左侧列表 + 右侧实时详情的双栏布局，支持 0ms 点击秒切与一键收起/展开左侧列表，与 Web 端体验保持完全统一',
+      '一键播报简化版更新到 QQ 群（DeskModels.ets + DeskClient.ets + DeskDetailPage.ets）：在「验收通过」弹窗与已完结/待验收工单底部新增 QQ 群播报能力，自动将 AGY 技术报告提炼为去掉文件名与 Token 的群友易懂版本说明，确认微调后经云端队列发往粉丝群 1131519744',
+      '阅读细节对齐（DeskModels.ets + DeskDetailPage.ets）：修复已完结工单残留待验收标签问题，并将 AGY 报告中本地 file:/// 链接渲染为清晰行内代码',
+    ],
+  },
+  {
+    version: 'v3.4.2',
+    date: '2026-12-03',
+    channel: 'dev',
+    summary: '开发者工单台新增全链路健康自检灯板与顶部异常横幅，实时感知 NAS 采集、云端同步与本机 Worker 链路状态',
+    items: [
+      '全链路故障横幅（DeskModels.ets + DeskTabPage.ets）：仅当 NAS 采集掉线/超时、云端同步异常或本机 AGY Worker 出现卡单时在工单列表顶部亮起醒目红色异常条，电脑正常关机零误报打扰，点击直达自检灯板',
+      '全链路自检灯板（DeskTabPage.ets）：在工单台「更多」底部面板内新增绿色/红色自检状态灯板，直观展示 NapCat QQ、轻启商店、GitHub、应用内 API 与云端同步各通道状态、详细报错及最近上报时间',
+    ],
+  },
+  {
+    version: 'v3.4.1',
+    date: '2026-12-03',
+    channel: 'dev',
+    summary: '旗舰重构原生开发者工单台：四阶段真机验收闭环、本机 AGY Worker 实时心跳与远程中止、左滑快办、0ms 预取秒开、视频预览与悬浮新建工单',
+    items: [
+      '真实四阶段工作流与一键验收闭环（DeskModels.ets + DeskTabPage.ets + DeskDetailPage.ets）：将工单阶段升级为「待处理 / 修单中 / 待验收 / 已完结」，AGY 自动发版后的工单稳稳停留在「待验收」不再直接消失；详情页置顶验收决策卡展示测试版本号与直达下载按钮，底部拇指栏支持一键「验收通过 · 回复关单」串联回复应用内用户与关闭 Issue',
+      '本机 AGY Worker 实时心跳与远程中止（DeskClient.ets + DeskTabPage.ets + DeskDetailPage.ets）：顶栏单行集成应用筛选胶囊与 Worker 在线/修单状态灯，修单期间顶部展示实时阶段与耗时横幅，详情页与列表左滑支持手机远程下发中止指令',
+      '极致精简阅读、0ms 预取、视频预览与悬浮新建（DeskTabPage.ets + DeskDetailPage.ets）：后台自动预取前 5 条活跃工单详情与首图实现秒开；自动剥离元数据样板头并将派单指令转为紧凑气泡；支持列表项左滑一键派单/验收/关闭；新增关联视频附件带鉴权下载与内置原生 Video 播放；右下角新增液态玻璃悬浮「+」按钮支持手机选图新建工单并自动派给 AGY',
+    ],
+  },
+  {
     version: 'v3.4.0',
     date: '2026-12-03',
     channel: 'release',

@@ -8,7 +8,7 @@
 
 **Agent Mobile** 由三部分组成：
 1. **`app-shell/`（HarmonyOS 6 / API 26 ArkTS 客户端）**：面向手机与折叠屏的原生远程控制中心，支持局域网 SSE 直连与公网 `Noise_IK`（X25519 + ChaCha20-Poly1305）端到端加密通道。
-2. **`gateway/`（桌面端网关插件 `dsh-mobile-connect`）**：运行在 DeepSeek Harness（端口 `8901`）内的 Cordis 插件，统一桥接 **DSH、Antigravity、Codex、Claude Code、OpenCode、OpenClaw、DevEco Code** 及任意**自定义 ACP 智能体**，提供本地回环 Bridge 总线（`/api/bridge/*`）、实时任务步骤与上下文窗口统计、工作区文件/Git/终端访问与 HMS Push 通知触发。
+2. **`gateway/`（桌面端网关插件 `dsh-mobile-connect`）**：运行在 DeepSeek Harness（端口 `8901`）内的 Cordis 插件，统一桥接 **DSH、Antigravity、Codex、Claude Code、OpenCode、OpenClaw、DevEco Code、ZCode** 及任意**自定义 ACP 智能体**，提供本地回环 Bridge 总线（`/api/bridge/*`）、实时任务步骤与上下文窗口统计、工作区文件/Git/终端访问与 HMS Push 通知触发。
 3. **`feedback-worker/`（Cloudflare Worker + D1 + R2）**：在线问题反馈服务与隐私安全的华为 Push Kit 推送中继。
 
 ---
@@ -53,4 +53,4 @@
    - **开发仓推送以用户明确授权为准**：日常迭代正常统一递增 App（`AppScope/app.json5`、`Changelog.ets` `channel: 'dev'`）与网关（`gateway/package.json`、`gateway/src/state.ts`）第三位小版本号、完成本地构建/热重启与模拟器验收并更新常驻文档；`v3.3.4` 已按用户明确指令经 `scripts/push-dev.ps1` 推送至 `hyfdracula/dsh-mobile-dev` 与 `hyfdracula/dsh-mobile-connect-dev`，后续小版本是否自动推送 `-dev` 仓须遵从用户最新指示。
    - **未经用户明确指令，严禁推送正式主仓（`dsh-mobile` / `dsh-mobile-connect`）或发布 npm，严禁向桌面复制 `.hap` 文件，严禁在任何提交物中带入本机用户目录名或密钥。**
 
-完整架构细节、多引擎协议差异与 59 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。
+完整架构细节、多引擎协议差异与 65 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。

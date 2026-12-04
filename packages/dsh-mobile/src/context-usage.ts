@@ -281,6 +281,10 @@ export function inferContextWindow(modelRaw: string, usedTokens = 0, explicitWin
       win = 131_072
     } else if (m.includes('gpt-4')) {
       win = 128_000
+    } else if (m.includes('glm-5.3') || m.includes('glm-5.4')) {
+      win = 1_000_000
+    } else if (m.includes('glm-5') || m.includes('glm-4')) {
+      win = 200_000
     } else if (m.includes('qwen')) {
       win = 262_144
     } else {

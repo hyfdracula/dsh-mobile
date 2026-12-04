@@ -14,7 +14,36 @@ import { PairClaim, PairError, Pairing, PairLink } from '../common/Pairing';
 import { Tokens } from '../common/Tokens';
 import { ConnectionStageCard, SheetHeader } from '../common/Widgets';
 
-const PAIR_CMD: string = 'dsh plugin --profile desktop add dsh-mobile-connect';
+const PAIR_CMD: string = 'dsh plugin --profile desktop add dsh-mobile-connect@latest';
+const PAIR_CMD_MIRROR: string = 'dsh plugin --profile desktop add dsh-mobile-connect@latest --registry=https://registry.npmmirror.com';
+
+// Windows 无 PATH 兜底：依次从运行中进程、常见安装目录与卸载注册表 3 级定位 dsh.cmd（严格兼容 PowerShell 5.1 / 7）
+const WIN_FIND_DSH_PS: string =
+  "$d=(Get-Process 'DeepSeek Harness' -EA 0|?{$_.Path}|Select -First 1).Path;" +
+  "if($d){$d=Join-Path (Split-Path $d) 'resources\\runtime\\cli\\bin\\dsh.cmd'};" +
+  "if(-not $d -or -not (Test-Path $d)){$d=@(\"$env:LOCALAPPDATA\\Programs\\DeepSeek Harness\",\"$env:ProgramFiles\\DeepSeek Harness\")|%{Join-Path $_ 'resources\\runtime\\cli\\bin\\dsh.cmd'}|?{Test-Path $_}|Select -First 1};" +
+  "if(-not $d){$r=Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -EA 0|?{$_.DisplayName -like '*DeepSeek Harness*'}|Select -First 1;" +
+  "if($r.InstallLocation){$c=Join-Path (($r.InstallLocation -replace '\"','').Trim()) 'resources\\runtime\\cli\\bin\\dsh.cmd';if(Test-Path $c){$d=$c}};" +
+  "if(-not $d -and $r.DisplayIcon){$c=Join-Path (Split-Path ((($r.DisplayIcon -replace '\"','') -replace ',\\d+$','').Trim())) 'resources\\runtime\\cli\\bin\\dsh.cmd';if(Test-Path $c){$d=$c}}};";
+
+const PAIR_CMD_WIN_AUTO: string =
+  WIN_FIND_DSH_PS +
+  "if($d){& $d plugin --profile desktop add dsh-mobile-connect@latest}else{Write-Host '未找到 DSH，请先打开 DeepSeek Harness 桌面端后再重试' -ForegroundColor Yellow}";
+
+const PAIR_CMD_WIN_AUTO_MIRROR: string =
+  WIN_FIND_DSH_PS +
+  "if($d){& $d plugin --profile desktop add dsh-mobile-connect@latest --registry=https://registry.npmmirror.com}else{Write-Host '未找到 DSH，请先打开 DeepSeek Harness 桌面端后再重试' -ForegroundColor Yellow}";
+
+const PAIR_CMD_WIN_FIX_PATH: string =
+  WIN_FIND_DSH_PS +
+  "if($d){$b=Split-Path $d;$p=[Environment]::GetEnvironmentVariable('Path','User');$parts=@();if($p){$parts=$p -split ';'|?{$_}};if($parts -notcontains $b){$parts+=$b;[Environment]::SetEnvironmentVariable('Path',($parts -join ';'),'User');Write-Host \"已加入用户 PATH，重开终端后可直接输入 dsh：$b\" -ForegroundColor Green}else{Write-Host \"DSH 已在用户 PATH 中，请重开终端后再试：$b\" -ForegroundColor Cyan}}else{Write-Host '未找到 DSH，请先打开 DeepSeek Harness 桌面端后再重试' -ForegroundColor Yellow}";
+
+// macOS 无 PATH 兜底（兼容 zsh / bash）
+const PAIR_CMD_MAC_AUTO: string =
+  'D=""; for p in "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" "$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"; do [ -x "$p" ] && D="$p" && break; done; [ -n "$D" ] && "$D" plugin --profile desktop add dsh-mobile-connect@latest || echo "未找到 DSH，请确认已将 DeepSeek Harness 安装至应用程序目录"';
+
+const PAIR_CMD_MAC_AUTO_MIRROR: string =
+  'D=""; for p in "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" "$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"; do [ -x "$p" ] && D="$p" && break; done; [ -n "$D" ] && "$D" plugin --profile desktop add dsh-mobile-connect@latest --registry=https://registry.npmmirror.com || echo "未找到 DSH，请确认已将 DeepSeek Harness 安装至应用程序目录"';
 
 const PAIR_STAGES: string[] = [
   '读取配对信息',
@@ -81,6 +110,7 @@ export struct PairPage {
   @State private lastCode: string = '';
 
   @State private helpSheet: boolean = false;
+  @State private installHelpSheet: boolean = false;
 
   private claimSeq: number = 0;
   private elapsedTimer: number = -1;
@@ -890,6 +920,199 @@ export struct PairPage {
   }
 
   @Builder
+  installHelpSheetContent() {
+    Column({ space: 12 }) {
+      SheetHeader({
+        title: '安装命令兜底与加速',
+        subtitle: '提示找不到 dsh 或下载慢时按系统选用',
+        onClose: () => {
+          this.installHelpSheet = false;
+        }
+      })
+
+      Scroll() {
+        Column({ space: 10 }) {
+          // 1. Windows 找不到 dsh 命令
+          Column({ space: 8 }) {
+            Text('1. Windows 提示「无法将 dsh 项识别为 cmdlet」')
+              .fontSize(Tokens.fsBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+            Text('这是因为 DSH 命令行尚未加入系统 PATH（不是插件问题）。请保持 DSH 桌面端处于打开状态，在 PowerShell（Win + R 输入 powershell 回车）或 DSH 内置终端粘贴下方命令，它会自动定位 DSH 并完成安装：')
+              .fontSize(Tokens.fsFoot)
+              .fontColor(Tokens.dim2)
+              .lineHeight(19)
+            Row({ space: 8 }) {
+              Text('复制自动安装命令')
+                .fontSize(Tokens.fsCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accentInk)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor(Tokens.accent)
+                .borderRadius(Tokens.rPill)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  Haptics.tap();
+                  void copyText(PAIR_CMD_WIN_AUTO, '已复制 Windows 自动安装命令（请在 PowerShell 粘贴）');
+                })
+              Text('复制国内镜像安装')
+                .fontSize(Tokens.fsCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accent)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor(Tokens.accentSoft)
+                .borderRadius(Tokens.rPill)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  Haptics.tap();
+                  void copyText(PAIR_CMD_WIN_AUTO_MIRROR, '已复制 Windows 镜像安装命令（请在 PowerShell 粘贴）');
+                })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(Tokens.surface2)
+          .borderRadius(Tokens.rCard)
+          .alignItems(HorizontalAlign.Start)
+
+          // 2. 永久修复 Windows PATH
+          Column({ space: 8 }) {
+            Text('2. 永久把 dsh 加入 Windows 环境变量（可选）')
+              .fontSize(Tokens.fsBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+            Text('在 PowerShell 执行后重开终端，以后即可直接使用 dsh 命令，不再报找不到命令。')
+              .fontSize(Tokens.fsFoot)
+              .fontColor(Tokens.dim2)
+              .lineHeight(19)
+            Text('复制修复 PATH 命令')
+              .fontSize(Tokens.fsCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+              .textAlign(TextAlign.Center)
+              .width('100%')
+              .height(36)
+              .backgroundColor(Tokens.surface3)
+              .borderRadius(Tokens.rPill)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                Haptics.tap();
+                void copyText(PAIR_CMD_WIN_FIX_PATH, '已复制 Windows 修复 PATH 命令（请在 PowerShell 粘贴）');
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(Tokens.surface2)
+          .borderRadius(Tokens.rCard)
+          .alignItems(HorizontalAlign.Start)
+
+          // 3. macOS 找不到 dsh 命令
+          Column({ space: 8 }) {
+            Text('3. macOS 提示 command not found: dsh')
+              .fontSize(Tokens.fsBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+            Text('确认已将 DeepSeek Harness 拖入「应用程序」目录，在 Mac「终端」粘贴下方命令自动定位并安装：')
+              .fontSize(Tokens.fsFoot)
+              .fontColor(Tokens.dim2)
+              .lineHeight(19)
+            Row({ space: 8 }) {
+              Text('复制 Mac 自动安装')
+                .fontSize(Tokens.fsCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.accent)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor(Tokens.accentSoft)
+                .borderRadius(Tokens.rPill)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  Haptics.tap();
+                  void copyText(PAIR_CMD_MAC_AUTO, '已复制 Mac 自动安装命令');
+                })
+              Text('复制 Mac 镜像安装')
+                .fontSize(Tokens.fsCaption)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Tokens.fg)
+                .textAlign(TextAlign.Center)
+                .layoutWeight(1)
+                .height(36)
+                .backgroundColor(Tokens.surface3)
+                .borderRadius(Tokens.rPill)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  Haptics.tap();
+                  void copyText(PAIR_CMD_MAC_AUTO_MIRROR, '已复制 Mac 国内镜像安装命令');
+                })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(Tokens.surface2)
+          .borderRadius(Tokens.rCard)
+          .alignItems(HorizontalAlign.Start)
+
+          // 4. 国内镜像加速（dsh 可用但下载慢）
+          Column({ space: 8 }) {
+            Text('4. 命令可执行但下载超时 / 很慢')
+              .fontSize(Tokens.fsBody)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.fg)
+            Text(PAIR_CMD_MIRROR)
+              .fontSize(Tokens.fsCaption)
+              .fontFamily('monospace')
+              .fontColor(Tokens.dim)
+              .lineHeight(17)
+            Text('复制国内镜像加速命令')
+              .fontSize(Tokens.fsCaption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Tokens.accent)
+              .textAlign(TextAlign.Center)
+              .width('100%')
+              .height(36)
+              .backgroundColor(Tokens.accentSoft)
+              .borderRadius(Tokens.rPill)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                Haptics.tap();
+                void copyText(PAIR_CMD_MIRROR, '已复制国内镜像加速命令');
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(Tokens.surface2)
+          .borderRadius(Tokens.rCard)
+          .alignItems(HorizontalAlign.Start)
+
+          Text('小提示：安装完成并重启 DSH 后，以后更新插件可直接在电脑端「Agent Mobile」设置页一键在线升级，无需再次敲命令。')
+            .fontSize(Tokens.fsCaption)
+            .fontColor(Tokens.dim)
+            .lineHeight(18)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+            .backgroundColor(Tokens.surface2)
+            .borderRadius(Tokens.rMd)
+        }
+        .width('100%')
+        .padding({ bottom: 8 })
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 520 })
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+    }
+    .width('100%')
+    .padding({ left: 18, right: 18, top: 16, bottom: this.bottomInset + 22 })
+  }
+
+  @Builder
   prepareStepCard(num: string, title: string, desc: string) {
     Row({ space: 12 }) {
       Stack({ alignContent: Alignment.Center }) {
@@ -1115,9 +1338,9 @@ export struct PairPage {
         this.prepareStepCard(
           '1',
           '在电脑终端运行安装命令并重启 DSH',
-          '① 先在电脑上安装并登录 DeepSeek Harness（DSH）桌面端；\n' +
-            '② 打开电脑命令行窗口（Windows 按 Win + R 输入 cmd 后回车；Mac 打开「终端」）；\n' +
-            '③ 复制下方命令粘贴到窗口中按回车执行，等提示安装完成后，彻底退出并重新打开 DSH。'
+          '① 先在电脑上安装并打开 DeepSeek Harness（DSH）桌面端；\n' +
+            '② 打开电脑终端（Windows 推荐在 DSH 内置终端，或按 Win + R 输入 powershell 回车；Mac 打开「终端」）；\n' +
+            '③ 复制下方命令粘贴并回车执行，等安装完成后，彻底退出并重新打开 DSH。'
         )
       }
       .width('100%')
@@ -1162,11 +1385,27 @@ export struct PairPage {
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        Text('提示：若执行时提示找不到 dsh 命令，说明电脑尚未安装 DSH 桌面端或未加入系统路径。')
-          .fontSize(Tokens.fsCaption)
-          .fontColor(Tokens.dim2)
-          .lineHeight(17)
-          .width('100%')
+        Row({ space: 8 }) {
+          Text('提示找不到 dsh 或下载很慢？')
+            .fontSize(Tokens.fsCaption)
+            .fontColor(Tokens.dim2)
+            .layoutWeight(1)
+          Text('兜底与加速命令 ›')
+            .fontSize(Tokens.fsCaption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.accent)
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor(Tokens.accentSoft)
+            .borderRadius(Tokens.rPill)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              Haptics.tap();
+              this.installHelpSheet = true;
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ top: 4 })
       }
       .width('100%')
       .padding({ left: 14, right: 12, top: 12, bottom: 12 })
@@ -1250,6 +1489,14 @@ export struct PairPage {
         Haptics.confirm();
         this.onGoOtherStep();
       })
+      // 独立 0x0 锚点挂载安装排错半模态（避免与 helpSheet 共用同一宿主节点）
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.installHelpSheet, this.installHelpSheetContent(),
+          Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
+            this.installHelpSheet = false;
+          }))
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

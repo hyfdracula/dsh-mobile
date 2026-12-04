@@ -8,6 +8,7 @@ import type { BackendRegistry } from '../backends/registry.ts'
 import type { BackendId, BackendSessionRow } from '../backends/types.ts'
 import { readAntigravityTranscript } from '../backends/antigravity-transcript.ts'
 import { readOpenClawTranscript } from '../backends/openclaw-store.ts'
+import { readZCodeDiskTranscript } from '../backends/zcode-store.ts'
 import { buildExportMetaJson, buildZipBuffer, renderSessionMarkdown } from '../export-zip.ts'
 import { readJson, send } from '../http-util.ts'
 import {
@@ -490,6 +491,18 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
             }
           } catch {
             // 跳过不可读的 OpenClaw 转录。
+          }
+          continue
+        }
+        if (id.startsWith('zcode:')) {
+          const rawId = id.slice('zcode:'.length)
+          try {
+            const snap = readZCodeDiskTranscript(rawId)
+            if (snap && snap.preview !== '') {
+              previews.push({ id, preview: snap.preview, count: snap.messages.length })
+            }
+          } catch {
+            // 跳过不可读的 ZCode 转录。
           }
           continue
         }

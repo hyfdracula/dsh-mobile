@@ -525,10 +525,10 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
     const unsubscribeQueue = subscribeQueue(sessionId, () => {
       if (!closed) pushSnapshot(false)
     })
-    // 仅对支持桌面端磁盘并发写入的引擎开启定期轻量同步（Antigravity 650ms / OpenClaw 1500ms / Claude 2500ms），避免向 Codex/OpenCode 发起无谓 RPC 轮询
+    // 仅对支持桌面端磁盘并发写入的引擎开启定期轻量同步（Antigravity 650ms / OpenClaw & ZCode 1500ms / Claude 2500ms），避免向 Codex/OpenCode 发起无谓 RPC 轮询
     const pollIntervalMs = driver.id === 'antigravity'
       ? 650
-      : driver.id === 'openclaw'
+      : driver.id === 'openclaw' || driver.id === 'zcode'
         ? 1500
         : driver.id === 'claude'
           ? 2500

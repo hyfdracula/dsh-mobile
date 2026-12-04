@@ -19,6 +19,7 @@ const OPENCODE_PLUGIN_FILE = 'agent-mobile-bridge.js'
 const OPENCODE_CONFIG_FILE = 'agent-mobile-bridge-config.json'
 const CLAUDE_HOOK_MARKER = 'claude-bridge-hook.mjs'
 const CODEX_HOOK_MARKER = 'codex-bridge-hook.mjs'
+const ZCODE_HOOK_MARKER = 'zcode-bridge-hook.mjs'
 
 const READ_ONLY_LIST_JS = `[
   'read_file', 'view_file', 'view_file_outline', 'view_code_item',
@@ -70,6 +71,16 @@ function codexBridgeDir(): string {
 
 function codexHooksPath(): string {
   return join(homedir(), '.codex', 'hooks.json')
+}
+
+function zcodeBridgeDir(): string {
+  return join(dshHome(), 'bridges', 'zcode')
+}
+
+function zcodeCliConfigPath(): string {
+  const custom = (process.env.ZCODE_HOME ?? '').trim()
+  const base = custom !== '' ? custom : join(homedir(), '.zcode')
+  return join(base, 'cli', 'config.json')
 }
 
 function buildAntigravityHookScript(): string {
@@ -547,10 +558,11 @@ export default {
 `
 }
 
-function buildStdioBridgeHookScript(backend: 'claude' | 'codex'): string {
+function buildStdioBridgeHookScript(backend: 'claude' | 'codex' | 'zcode'): string {
+  const displayName = backend === 'claude' ? 'Claude Code' : backend === 'codex' ? 'OpenAI Codex' : 'ZCode'
   return `#!/usr/bin/env node
 /**
- * Agent Mobile Companion Hook for ${backend === 'claude' ? 'Claude Code' : 'OpenAI Codex'}
+ * Agent Mobile Companion Hook for ${displayName}
  * Fail-open: never stalls desktop CLI if gateway is offline or unreachable.
  */
 import { existsSync, readFileSync } from 'node:fs'
@@ -724,6 +736,69 @@ function mergeJsonHooksBlock(
     root.hooks = rawHooks
   } else {
     delete root.hooks
+  }
+  return root
+}
+
+/** ZCode `~/.zcode/cli/config.json` 采用 `hooks: { enabled: true, events: { ... } }` 结构，严格按其 Zod 契约无损合并/移除。 */
+function mergeZCodeHooksBlock(
+  existingRoot: Record<string, unknown>,
+  marker: string,
+  command: string | null,
+): Record<string, unknown> {
+  const root = { ...existingRoot }
+  const hooksObj = root.hooks && typeof root.hooks === 'object' && !Array.isArray(root.hooks)
+    ? { ...(root.hooks as Record<string, unknown>) }
+    : {}
+  const rawEvents = hooksObj.events && typeof hooksObj.events === 'object' && !Array.isArray(hooksObj.events)
+    ? { ...(hooksObj.events as Record<string, unknown>) }
+    : {}
+
+  const events: Array<{ name: string; matcher?: string; timeoutMs: number }> = [
+    { name: 'SessionStart', timeoutMs: 3000 },
+    { name: 'UserPromptSubmit', timeoutMs: 3000 },
+    { name: 'PreToolUse', matcher: '*', timeoutMs: 30000 },
+    { name: 'PostToolUse', matcher: '*', timeoutMs: 3000 },
+    { name: 'PostToolUseFailure', matcher: '*', timeoutMs: 3000 },
+    { name: 'Stop', timeoutMs: 3000 },
+  ]
+
+  for (const ev of events) {
+    const existingList = Array.isArray(rawEvents[ev.name]) ? (rawEvents[ev.name] as unknown[]) : []
+    const cleaned = existingList.filter((item) => {
+      try {
+        return !JSON.stringify(item).includes(marker)
+      } catch {
+        return true
+      }
+    })
+
+    if (command !== null) {
+      const entry: Record<string, unknown> = {
+        hooks: [{ type: 'command', command, timeoutMs: ev.timeoutMs }],
+      }
+      if (ev.matcher) entry.matcher = ev.matcher
+      cleaned.push(entry)
+    }
+
+    if (cleaned.length > 0) {
+      rawEvents[ev.name] = cleaned
+    } else {
+      delete rawEvents[ev.name]
+    }
+  }
+
+  if (Object.keys(rawEvents).length > 0) {
+    hooksObj.enabled = true
+    hooksObj.events = rawEvents
+    root.hooks = hooksObj
+  } else {
+    delete hooksObj.events
+    if (Object.keys(hooksObj).filter((k) => k !== 'enabled').length === 0) {
+      delete root.hooks
+    } else {
+      root.hooks = hooksObj
+    }
   }
   return root
 }
@@ -922,6 +997,17 @@ export class CompanionPluginManager {
     } catch {
       // best effort
     }
+
+    try {
+      const zcDir = zcodeBridgeDir()
+      const zcCfg = join(zcDir, 'bridge-config.json')
+      if (existsSync(join(zcDir, ZCODE_HOOK_MARKER)) && hasJsonHookMarker(zcodeCliConfigPath(), ZCODE_HOOK_MARKER)) {
+        const meta = this.readBridgeConfigMeta(zcCfg)
+        this.writeBridgeConfigFile(zcCfg, 'zcode', meta.enabled)
+      }
+    } catch {
+      // best effort
+    }
   }
 
   getPluginInfo(backendId: BackendId): CompanionPluginInfo | null {
@@ -1043,6 +1129,32 @@ export class CompanionPluginManager {
       }
     }
 
+    if (backendId === 'zcode') {
+      const dir = zcodeBridgeDir()
+      const scriptPath = join(dir, ZCODE_HOOK_MARKER)
+      const cfgPath = join(dir, 'bridge-config.json')
+      const installed = existsSync(scriptPath) && existsSync(cfgPath) && hasJsonHookMarker(zcodeCliConfigPath(), ZCODE_HOOK_MARKER)
+      const meta = installed ? this.readBridgeConfigMeta(cfgPath) : { version: '', enabled: false }
+      return {
+        id: 'zcode-mobile-bridge',
+        backendId: 'zcode',
+        name: 'ZCode 增强桥接 Hook',
+        supported: true,
+        installed,
+        enabled: installed && meta.enabled,
+        version: meta.version,
+        upToDate: installed && meta.version === gwVer,
+        remoteApproval: this.deps.isRemoteApprovalEnabled('zcode'),
+        liveConnected: this.deps.isLiveConnected('zcode'),
+        installDir: '~/.zcode/cli/config.json (hooks)',
+        features: [
+          'ZCode Protocol 原生守护直连、模型与思考强度切换',
+          '桌面端实时工具/运行态同步与双 SQLite 历史直读',
+          '可选手机远程拦截审批非只读工具',
+        ],
+      }
+    }
+
     return null
   }
 
@@ -1102,6 +1214,26 @@ export class CompanionPluginManager {
       const next = mergeJsonHooksBlock(root, CODEX_HOOK_MARKER, buildCommandString(scriptPath))
       atomicWriteSync(hooksFile, `${JSON.stringify(next, null, 2)}\n`)
       return this.getPluginInfo('codex')!
+    }
+
+    if (backendId === 'zcode') {
+      const dir = zcodeBridgeDir()
+      mkdirSync(dir, { recursive: true })
+      const scriptPath = join(dir, ZCODE_HOOK_MARKER)
+      atomicWriteSync(scriptPath, buildStdioBridgeHookScript('zcode'))
+      this.writeBridgeConfigFile(join(dir, 'bridge-config.json'), 'zcode', true)
+
+      const cfgFile = zcodeCliConfigPath()
+      let root: Record<string, unknown> = {}
+      if (existsSync(cfgFile)) {
+        const parsed = JSON.parse(readFileSync(cfgFile, 'utf8')) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          root = parsed as Record<string, unknown>
+        }
+      }
+      const next = mergeZCodeHooksBlock(root, ZCODE_HOOK_MARKER, buildCommandString(scriptPath))
+      atomicWriteSync(cfgFile, `${JSON.stringify(next, null, 2)}\n`)
+      return this.getPluginInfo('zcode')!
     }
 
     throw new Error(`该引擎暂无需独立安装配套插件: ${backendId}`)
@@ -1167,6 +1299,28 @@ export class CompanionPluginManager {
       return this.getPluginInfo('codex')!
     }
 
+    if (backendId === 'zcode') {
+      const cfgFile = zcodeCliConfigPath()
+      if (existsSync(cfgFile)) {
+        try {
+          const parsed = JSON.parse(readFileSync(cfgFile, 'utf8')) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const next = mergeZCodeHooksBlock(parsed as Record<string, unknown>, ZCODE_HOOK_MARKER, null)
+            if (Object.keys(next).length === 0) {
+              rmSync(cfgFile, { force: true })
+            } else {
+              atomicWriteSync(cfgFile, `${JSON.stringify(next, null, 2)}\n`)
+            }
+          }
+        } catch {
+          // keep file untouched if malformed
+        }
+      }
+      const dir = zcodeBridgeDir()
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+      return this.getPluginInfo('zcode')!
+    }
+
     throw new Error(`不支持的后端插件: ${backendId}`)
   }
 
@@ -1203,6 +1357,11 @@ export class CompanionPluginManager {
       const cfgPath = join(codexBridgeDir(), 'bridge-config.json')
       if (existsSync(cfgPath)) {
         this.writeBridgeConfigFile(cfgPath, 'codex', nextEnabled)
+      }
+    } else if (backendId === 'zcode') {
+      const cfgPath = join(zcodeBridgeDir(), 'bridge-config.json')
+      if (existsSync(cfgPath)) {
+        this.writeBridgeConfigFile(cfgPath, 'zcode', nextEnabled)
       }
     }
 

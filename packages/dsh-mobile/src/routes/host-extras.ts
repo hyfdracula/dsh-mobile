@@ -25,11 +25,16 @@ export interface PluginSettingField {
 
 function isSelfMobilePlugin(name: string, rowId = ''): boolean {
   const lower = name.toLowerCase()
+  const rowLower = rowId.toLowerCase()
   return (
     lower === '@deepseek-ai/dsh-mobile'
     || lower === 'dsh-mobile'
+    || lower === 'dsh-mobile-connect'
+    || lower === 'agent-mobile-gateway'
     || lower.endsWith('/dsh-mobile')
-    || rowId.toLowerCase() === 'mobile'
+    || lower.endsWith('/dsh-mobile-connect')
+    || rowLower === 'mobile'
+    || rowLower === 'mobile-connect'
   )
 }
 

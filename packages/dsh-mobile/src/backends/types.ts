@@ -5,10 +5,10 @@ import type { TaskStep } from '../task-steps.ts'
 import type { ChatMessage } from '../transcript.ts'
 import type { ContextUsage, SessionStats } from '../projections.ts'
 
-export type BuiltinBackendId = 'dsh' | 'codex' | 'claude' | 'opencode' | 'antigravity' | 'openclaw' | 'deveco'
+export type BuiltinBackendId = 'dsh' | 'codex' | 'claude' | 'opencode' | 'antigravity' | 'openclaw' | 'deveco' | 'zcode'
 export type BackendId = BuiltinBackendId | (string & {})
 
-export const BUILTIN_EXTERNAL_BACKEND_IDS: readonly BuiltinBackendId[] = ['codex', 'claude', 'opencode', 'antigravity', 'openclaw', 'deveco']
+export const BUILTIN_EXTERNAL_BACKEND_IDS: readonly BuiltinBackendId[] = ['codex', 'claude', 'opencode', 'antigravity', 'openclaw', 'deveco', 'zcode']
 export const EXTERNAL_BACKEND_IDS: readonly BackendId[] = BUILTIN_EXTERNAL_BACKEND_IDS
 export const ALL_BACKEND_IDS: readonly BackendId[] = ['dsh', ...BUILTIN_EXTERNAL_BACKEND_IDS]
 
@@ -21,6 +21,7 @@ const RESERVED_BACKEND_IDS = new Set([
   'antigravity',
   'openclaw',
   'deveco',
+  'zcode',
   'all',
   'custom',
   'templates',

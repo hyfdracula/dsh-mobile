@@ -181,7 +181,7 @@ export struct AgentPanel {
           .letterSpacing(1.4)
         HintLabel({
           title: '',
-          tipText: '点开二级菜单即可查看并启停电脑端安装的 DSH、Codex、Claude Code、OpenCode、Antigravity、OpenClaw、DevEco Code 等智能体引擎。'
+          tipText: '点开二级菜单即可查看并启停电脑端安装的 DSH、Codex、Claude Code、OpenCode、Antigravity、OpenClaw、DevEco Code、ZCode 等智能体引擎。'
         })
         .margin({ left: 6 })
       }

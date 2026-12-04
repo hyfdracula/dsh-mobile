@@ -14,7 +14,7 @@
 **Agent Mobile（应用展示名：Agent远程控制台，包名：`com.agent.mobile`）** 是一套原生 HarmonyOS 6 移动端远程控制中心与桌面端多智能体统一网关系统。它让开发者离开电脑桌后，依然可以在手机上以 120fps 原生体验随时查看、操控、审批并接力电脑上正在运行的各类 AI 编程智能体：
 
 - **原生宿主引擎**：DeepSeek Harness（DSH，含长期目标 Goal、计划模式 Plan、AgentTeams 多智能体协作、排队/插队发件箱、预设与权限档位）。
-- **五大内置外部引擎**：Antigravity、Codex、Claude Code、OpenCode、OpenClaw（支持桌面端与手机端历史会话双向同步、流式思考与工具轨迹、任务步骤清单、上下文窗口分类统计、全生命周期会话管理及配套 Hook 远程高危审批）。
+- **七大内置外部引擎**：Antigravity、Codex、Claude Code、OpenCode、OpenClaw、DevEco Code、ZCode（支持桌面端与手机端历史会话双向同步、流式思考与工具轨迹、任务步骤清单、上下文窗口分类统计、全生命周期会话管理及配套 Hook 远程高危审批）。
 - **任意自定义 ACP 引擎**：支持通过标准 Agent Client Protocol（JSON-RPC 2.0 over stdio）热插拔挂载 Gemini CLI、Qwen Code、Goose、Kimi CLI 等任意命令行智能体。
 
 ### 1.2 核心设计原则
@@ -40,7 +40,7 @@
 |  - Cordis plugin inside DeepSeek Harness desktop runtime          |
 |  - sessionRoutes (DSH native Zstd transcript + live projections)  |
 |  - backendRoutes + BackendRegistry (Antigravity / Codex / Claude /|
-|    OpenCode / OpenClaw / Custom ACP)                              |
+|    OpenCode / OpenClaw / DevEco Code / ZCode / Custom ACP)         |
 |  - BridgeBus (127.0.0.1 loopback + bridge-secret.key auth)        |
 |  - NotifyMonitor ---> Cloudflare Worker Push Relay (HMS Push Kit) |
 +---------------------------------+---------------------------------+
@@ -71,10 +71,11 @@
 | `opencode` | 优先调 `opencode serve` REST `/session`，回退 CLI/ACP | 按需拉起复用 `opencode serve --port 0 --hostname 127.0.0.1 --pure`（Basic 随机密码 + 15 分钟空闲回收，回退 ACP） | `~/.config/opencode/plugins/agent-mobile-bridge.js`（兼容 v1/v2 插件签名） |
 | `openclaw` | JSON5 解析 `~/.openclaw/openclaw.json` 并按 `mtime:size` 缓存直读 `~/.openclaw/agents/<agentId>/sessions/sessions.json` 与 `*.jsonl` 转录 + `openclaw gateway call sessions.list --json` | 优先通过官方 `openclaw acp`（ACP v1 over stdio，复用本机已鉴权 OpenClaw Gateway，零额外设备配对）流式对话；对已有跨渠道会话与重命名/切模型/删除/中止自动结合 `openclaw gateway call` CLI 兜底 | 无需外部 Hook（直连本机 OpenClaw Gateway `127.0.0.1:18789`） |
 | `deveco` | 优先调 `deveco serve` REST `/session`（聚合 `/project` 多工作区）与 `/config/providers`（并注册模型上下文窗口），回退 ACP | 按需拉起复用 `deveco serve --port 0 --hostname 127.0.0.1 --pure`（Basic 随机密码 `deveco:<pw>` + 15 分钟空闲回收）+ `deveco acp --pure` 双通道；可选 `~/.dsh/deveco-acp.json` / `DEVECO_ACP_URL` 直连外部端点 | 无需外部 Hook（需用户先在电脑端执行一次 `deveco auth login` 登录华为账号） |
+| `zcode` | 只读 `node:sqlite` 直读 `~/.zcode/cli/db/db.sqlite`（`session` / `message` / `part` / `model_usage`）与 `~/.zcode/v2/tasks-index.sqlite`（置顶/归档/标题元数据），解析 `~/.zcode/v2/config.json`（与 `coding-plan-cache.json`）注册模型上下文窗口 | 常驻原生 **ZCode Protocol** 守护进程（`node <ZCode>/resources/glm/zcode.cjs app-server --surface desktop`，15 分钟空闲回收），严格无 `jsonrpc` 键 NDJSON 通信，支持 `workspace/updateProviderRegistry`、`session/create`、`session/subscribe`、`session/send`、`session/setModel`、`session/setThoughtLevel`、`session/setMode`、`session/fork`、`session/compact`、`session/stop` 与双向权限/提问交互 | `~/.zcode/cli/config.json` 无损合并 `hooks: { enabled: true, events: { SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop } }`（实时桌面运行态/工具同步 + 可选远程审批，离线 fail-open） |
 | 自定义 ACP | ACP `session/list` + `session/load` 串行队列 | `custom-acp-backend.ts` 通用 JSON-RPC 2.0 over stdio | 视具体 CLI 而定 |
 
 ### 2.3 跨引擎统一队列、大附件投递与草稿持久化
-- **外部引擎统一待发送队列**：`gateway/src/routes/backends.ts` 为全部外部引擎（Antigravity / Codex / Claude / OpenCode / OpenClaw / 自定义 ACP）维护会话级 `externalQueues`（支持运行中 `queue` 排队 / `steer` 插队、幂等去重、重排、编辑、撤回、立即插发，并在回合 `done` 与 `900ms` 巡检时自动续发），与 DSH 队列协议及手机端 `PendingBoard` 完全对齐。
+- **外部引擎统一待发送队列**：`gateway/src/routes/backends.ts` 为全部外部引擎（Antigravity / Codex / Claude / OpenCode / OpenClaw / DevEco Code / ZCode / 自定义 ACP）维护会话级 `externalQueues`（支持运行中 `queue` 排队 / `steer` 插队、幂等去重、重排、编辑、撤回、立即插发，并在回合 `done` 与 `900ms` 巡检时自动续发），与 DSH 队列协议及手机端 `PendingBoard` 完全对齐。
 - **36 MiB 附件投递通道**：外部引擎 `/messages`、`/send`、`/outbox` 与公网 E2EE `/api/e2ee` 统一采用 `36 MiB`（`MAX_UPLOAD_BYTES` / `MAX_RPC_BODY_BYTES`）请求体上限，支持携带多张高分辨率图片与文字直接投递或排队。
 - **按会话持久化附件草稿**：客户端 `Drafts.ets` 除纯文本草稿外，还通过内存即时缓存 + `filesDir/draft_att/` 会话 JSON 文件（LRU 保留最近 12 个会话，单会话上限 22 MiB）持久化未发送的图片与文件附件，跨所有引擎退出重进聊天页均不丢失。
 
@@ -255,7 +256,7 @@
     - **现象**：在聊天页点击输入框导入的待发图片进入全屏预览后，侧滑或按系统返回键不但关不掉图片，反而把底层 `ChatPage` 弹出退回会话列表；另长截图全屏预览时与状态栏时钟重叠、单张待发缩略图在横向 `Scroll` 中默认水平居中、无摄像头设备上点击拍照可能收到 `cameraPicker.pick` 返回 `undefined` 报错。
     - **根因与解法**：在 HarmonyOS ArkUI `Navigation` 体系中，栈顶活跃 `HdsNavDestination.onBackPressed()` 的触发优先级高于根页面 `@Entry Index.onBackPress()`；此前仅在 `Index.onBackPress()` 中拦截了 `this.bigImg !== ''`，`ChatPage.onBackPressed()` 未作检查而直接执行 `this.stack.pop()`。现已在 `ChatPage.ets`、`Index.ets`（`rd`）、`SettingsPage.ets` 与 `FeedbackPage.ets` 全部 `HdsNavDestination.onBackPressed()` 首位优先拦截 `bigImg`（`ChatPage.aboutToDisappear()` 增补清理兜底）；`openBigImg()` 预览前自动收起软键盘；`Index.ets` 大图浮层补齐 `.height('100%')`、`.padding({ top: this.topInset, bottom: this.bottomInset })` 安全区留白、`.zIndex(999)`、显式右上角关闭圆钮（`big_img_close`）与垂直下滑关闭手势；`PendingImages.ets` 横向 `Scroll()` 补齐 `.align(Alignment.Start)` 左对齐；`ChatHelpers.ets` `captureCameraParts()` 增补 `res === undefined || res === null` 判空保护。
 
-### 5.2 Windows 电脑端网关与多引擎三十大深坑
+### 5.2 Windows 电脑端网关与多引擎三十六大深坑
 
 1. **Windows CLI 子进程派生与进程树清理坑**
    - Windows 下 npm 全局命令多为 `.cmd` / `.ps1` 批处理包装，直接 `child_process.spawn('claude', ...)` 会报 `ENOENT` 或 `EINVAL`；所有外部 CLI 必须经 `gateway/src/backends/process-util.ts` 的 `resolveCliCommand` 解析真实入口并经 `spawnCli` 启动，中断或超时回收必须调用 `killProcessTree`（`taskkill /T /F`）清理整棵子进程树。
@@ -386,6 +387,34 @@
 30. **Antigravity 任务完成后底部永久残留「正在桌面端处理你的消息…」幽灵思考气泡坑（`v3.3.2`）**
     - **现象**：Antigravity 桌面直连会话任务早已完成（输入框显示发送箭头、已出最终回复），但最终回复下方仍永久挂着一条空的助手思考气泡（`思考过程 · 12 字 · 正在桌面端处理你的消息…`），即使多次退出重进聊天仍无法消除。
     - **根因与解法**：双端叠加缺陷——① 网关 `antigravity-backend.ts` 在手机发消息等待落盘期间人为在末尾合成了一条虚假助手气泡（`thinking: '正在桌面端处理你的消息…'`）将 `seq` 临时抬高 1 位（且 `phoneTurnBuffer` 仅在 `!running` 时才整体清空，运行中已落盘条目易滑出窗口再次复活）；② 客户端 `ChatHelpers.ets` `mergeMessageList()` 与 `ChatPage.ets` `load()`/`refreshSoft()`/`pollOnce()`/SSE 更新只做按 `seq` 覆盖与追加、从不截断超出服务端权威尾号的超尾残留，导致本地持有 >60 条缓存时即便重新拉取 `limit=60`，`seq = N+1` 的占位气泡仍被保留并反复写回 `ChatCache`，且 `pollOnce(?since=N)` 永远收到空数组。现彻底根治：① `antigravity-backend.ts` 移除虚假桌面占位助手气泡（`running=true` 且尾条为 user 时客户端原生 `TypingBubble` 已自动展示），`antigravity-backend.ts` 与 `openclaw-backend.ts` 对 `phoneTurnBuffer` 改为每次读取即时淘汰已匹配（剥离图片尾标比对）、已被更晚落盘回合超越或超时的条目；② `routes/backends.ts` 与 `routes/sessions.ts` 在所有 `/messages` 与 SSE `event: update` 中统一回传权威 `lastSeq`（精准区分 DSH 非连续 `seq` 与外部引擎连续 `seq`）；③ 客户端 `ChatHelpers.ets` 与 `ChatPage.ets` 新增 `trimMessagesAfterSeq()` 与 `stripStaleDesktopPlaceholders()`，在冷启读缓存、`load()`、`refreshSoft()`、`pollOnce()` 与 SSE 全链路按权威 `lastSeq` 裁剪超尾残留并清理非运行态占位气泡，已污染的本地会话首次进入即可原地自愈。
+
+31. **DSH 桌面控制面板在线自更新：`connection.fetch` 同路径重复注册与 `dsh.cmd` Electron 启动参数坑（`v3.4.4`）**
+    - **现象**：① 在 `panel.ts` 中对同一 `path` 分别注册 `GET` 与 `POST` 两条路由时，DSH 宿主日志报错 `exact Fetch route "/api/dsh-mobile/panel/self-update" is already registered`，导致第二条 POST 路由静默失效；② `dsh.cmd` 并非普通 npm Node shim，其内部通过 `ELECTRON_RUN_AS_NODE=1` 拉起 `"DeepSeek Harness.exe" --expose-internals <app.asar>/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js`，若走会剥离 `ELECTRON_RUN_AS_NODE` 的 `spawnCli` 将无法执行。
+    - **根因与解法**：① DSH `connection.fetch.register()` 按精确路径去重，读/写路由必须拆成独立路径（`GET /api/dsh-mobile/panel/self-update` 检查、`POST /api/dsh-mobile/panel/self-update/run` 执行更新）；② 新增 `gateway/src/self-update.ts`（`PluginSelfUpdater`），优先直接调用宿主 `process.execPath` + `--expose-internals <resourcesPath>/app.asar/.../cli.js` 并显式保留 `ELECTRON_RUN_AS_NODE=1`（`shell: false`、`windowsHide: true`），并行探测 npmmirror / npm / GitHub Releases（支持正式版 `stable` 与开发版 `dev` 切换，回退镜像通过 `--registry=https://registry.npmmirror.com` 参数传入），对白名单版本号与配置集名做正则校验，并对本地开发软链（`link:` / `file:` / 非 `.pnpm` Junction）强制只读保护防止误覆盖源码。
+
+32. **开发者工单台全链路自检灯板与零误报故障横幅（`v3.4.2`）**
+    - **约定**：云端工单台 `/api/bootstrap` 同步返回 `health: DeskSystemHealth`（由 NAS `feedback_cli.py doctor` / `pull` 心跳、云端 5 分钟同步状态与本机 AGY Worker 卡单检测联合计算）。客户端 `DeskModels.ets` 与 `DeskTabPage.ets` 仅在 `health.overall === 'error'` 时在列表顶部亮起红色故障横幅（电脑正常关机导致 Worker 离线绝不报红），点击直达「更多」底部面板内的绿色/红色全链路自检灯板，展示各通道细项、具体报错与 NAS/云端最近上报时间。
+
+33. **阔折叠双端工单台统一与 QQ 群精简更新播报（`v3.4.3`）**
+    - **架构与交互**：`DeskDetailPage.ets` 拆分为可内嵌复用的 `DeskDetailView`（按 `detailKey` 响应切换）与薄路由包装 `DeskDetailPage`。`DeskTabPage.ets` 按 `winWidthVp >= 600` 在阔折叠横屏/展开态或平板上自动切换为左侧列表（`38%`, `276~360vp`）+ 右侧内嵌 `DeskDetailView` 真双栏主从布局（内嵌态底部拇指栏自动预留底部浮胶囊避让高度 `Math.max(82, bottomInset + 76)` 并提供收起/展开左栏按钮），与 Web 端 `desk.juo.de5.net` 保持 100% 统一；同步接入云端 `/api/qq/announce` 与 `/api/github/issues/:num/accept` 联动的 QQ 群简化版更新播报，自动去除 AGY 技术报告中的文件名/Token/日志并清理 `file:///` 死链。
+
+34. **网关插件 `cordis.patch.yml` / `lib/client.js` 包名错位与缺失 `dsh-client-ui-slots` 导致升级后无法启用坑（#31 / `v3.4.6`）**
+    - **现象**：用户从 `3.2.0` 升级至 `3.4.4`/`3.4.5` 后 DSH 启用失败，报错 `ERR_MODULE_NOT_FOUND: Cannot find package 'agent-mobile-gateway'`。
+    - **根因与解法**：① `gateway/cordis.patch.yml` 残留旧内部名 `id: mobile` 与 `name: 'agent-mobile-gateway'`，同步发布至 `dsh-mobile-connect` 时覆盖了 `3.2.0`~`3.4.0` 使用的 `id: mobile-connect` + `name: 'dsh-mobile-connect'`；② `gateway/tsdown.config.ts` 硬编码 `PLUGIN_ID = 'agent-mobile-gateway'`，致使 `lib/client.js` 首行向 `window.__ModuleLoader__.load` 注册错位 ID；③ `gateway/package.json` 的 `dsh.client.inject` 漏声明 `@deepseek-ai/dsh-client-ui-slots`（而 `src/client/index.ts` 显式调用 `ctx.slots.inject(...)`）。现已将 `gateway/package.json` 包名统一为 `dsh-mobile-connect` 并补齐 `@deepseek-ai/dsh-client-ui-slots`，`gateway/cordis.patch.yml` 恢复 `id: mobile-connect` 与 `name: 'dsh-mobile-connect'`（兼容 `3.2.0` 原配置平滑升级），`gateway/tsdown.config.ts` 改为直读 `package.json` 的 `name`，`routes/host-extras.ts` 扩展 `isSelfMobilePlugin` 保护 `dsh-mobile-connect`/`mobile-connect`，并在 `scripts/push-dev.ps1` 与 `agy_worker/release_manager.py` 增加发版前置一致性校验。
+
+35. **ZCode 原生接入协议（ZCode Protocol）严格无 `jsonrpc` 键、服务端反向回调超时与 Hooks 结构差异坑（`v3.4.7`）**
+    - **现象与实测深坑**：
+      1. Windows 端 ZCode Desktop 默认不把 `zcode` 加入 `PATH`，核心运行时为 `<ZCode安装目录>/resources/glm/zcode.cjs`（需支持环境变量 `ZCODE_CLI_PATH`/`ZCODE_APP_DIR`、常见安装目录及 Windows 卸载注册表自动发现）；
+      2. ZCode 原生 `app-server --surface desktop` 采用纯 NDJSON over stdio，但其 Zod 严格校验**严禁包含 `"jsonrpc": "2.0"` 字段**（传入即报 `-32600 Unrecognized key: "jsonrpc"`），请求必须严格发送 `{ id, method, params }`；
+      3. 独立拉起 `app-server` 时初始 `modelCatalog` 为空，必须由客户端读取 `~/.zcode/v2/config.json` 主动下发 `workspace/updateProviderRegistry`；且模型条目中的 `reasoning` 字段为复杂对象而非布尔值，省略 `reasoning` 即可由 ZCode 自动推导精确思考档位（如 `GLM-5.3` / `GLM-5.3-Flash` 的 `low/high/max`、`GLM-5-Turbo` 的 `enabled/disabled`）；
+      4. `session/create` 与 `session/send` 期间服务端会反向发起 `session/requestRuntimePreferences`（不回复将阻塞 15s 报 `-32022` 超时），对 Start Plan 模型（`builtin:bigmodel-start-plan` / `builtin:zai-start-plan`）在请求前还会回调 `interaction/requestProviderRuntimeHeaders`（回复 `{ headersApplied: false }` 会直接以 `Provider runtime headers were not applied` 失败）；
+      5. `session/create` 返回的会话 ID 位于 `result.session.sessionId`，`session/fork` 返回 `result.forkedSessionId`，`turn.failed` 的 `payload.error` 为嵌套对象 `{ code, message, detail, attribution }` 而非字符串；
+      6. `~/.zcode/cli/config.json` 的 Hooks 结构与 Claude/Codex 不同，必须嵌套在 `hooks: { enabled: true, events: { SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop } }` 下且每条命令使用 `timeoutMs`。
+    - **解法**：新增 `gateway/src/backends/zcode-store.ts`（跨平台运行时发现、v2 提供商安全解析与只读双 SQLite `db.sqlite` + `tasks-index.sqlite` 历史/上下文/统计回读）、`gateway/src/backends/zcode-backend.ts`（常驻 `app-server --surface desktop` 守护与全部反向回调即时应答，含 `session/requestRuntimePreferences`、`interaction/requestProviderRuntimeHeaders`、`interaction/requestOfficialMcpAuthHeaders` 及权限/提问卡片），并在 `bridge/plugin-manager.ts` 新增 `mergeZCodeHooksBlock` 无损合并 ZCode 配套 Hook。
+
+36. **Windows 首次安装插件提示找不到 `dsh` 命令坑（`v3.4.8`）**
+    - **现象**：部分 Windows 用户安装 DSH 桌面端后，系统 `PATH` 未包含 `<DSH安装目录>\resources\runtime\cli\bin`（或终端未重启刷新环境变量、管理员与普通用户环境变量上下文不一致），直接运行 `dsh plugin --profile desktop add dsh-mobile-connect` 会报 `无法将“dsh”项识别为 cmdlet、函数、脚本文件或可运行程序的名称`。
+    - **根因与解法**：① 鸿蒙端 `PairPage.ets` 将第 1 步主命令升级为 `dsh plugin --profile desktop add dsh-mobile-connect@latest`，Windows 终端指引切换为 PowerShell / DSH 内置终端，并在独立 `0x0` 锚点挂载「安装命令兜底与加速」半模态（`installHelpSheet`）：提供严格兼容 Windows PowerShell 5.1/7 的 3 级自动寻址命令（运行中 `DeepSeek Harness` 进程 -> `%LOCALAPPDATA%\Programs` / `%ProgramFiles%` -> 卸载注册表 `InstallLocation`/`DisplayIcon`，支持官方源与 `npmmirror` 国内镜像）、幂等去重修复用户 `PATH` 命令、macOS 自动寻址命令及镜像加速命令；② 桌面端网关 `self-update.ts` 在生成 `manualCommand` 时检测 `dsh` 是否在 `PATH` 中，缺失时自动输出带绝对路径的 `& "<dsh.cmd>" plugin ...`（macOS/Linux 输出 `"<dsh>" plugin ...`），避免手动兜底命令同样报找不到 `dsh`。
 
 ---
 
