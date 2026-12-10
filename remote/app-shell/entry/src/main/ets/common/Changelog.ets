@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.1',
+    date: '2026-12-10',
+    channel: 'release',
+    summary: 'v3.5.0 -> v3.5.1 正式版汇总：add R2 admin media upload, Range streaming, and single ticke',
+    items: [
+      'add R2 admin media upload, Range streaming, and single ticket lookup',
+    ],
+  },
+  {
     version: 'v3.5.0',
     date: '2026-12-04',
     channel: 'release',

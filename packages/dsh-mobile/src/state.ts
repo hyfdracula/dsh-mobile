@@ -19,7 +19,7 @@ import { decodeBase64Flexible, generateX25519Keypair, x25519PublicFromPrivate } 
 import { isValidCustomBackendId, type CustomAcpBackendSpec } from './backends/types.ts'
 import { hostPort, isLocalHostHeader, lanAddresses, lanRank, tokenMatches } from './http-util.ts'
 
-export const VERSION = '3.5.0'
+export const VERSION = '3.5.1'
 export const DEFAULT_PORT = 8901
 export const PAIR_TTL_MS = 15 * 60 * 1000
 export const PAIR_FAIL_LIMIT = 8

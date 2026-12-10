@@ -1,7 +1,7 @@
 {
   "name": "dsh-mobile-connect",
   "description": "Agent Mobile 桌面端网关插件：在自选端口上暴露统一多 Agent（DSH / Codex / Claude Code / OpenCode / Antigravity / OpenClaw / DevEco Code / ZCode）会话与工作区接口，支持 Noise_IK 端到端加密与扫码配对。",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "private": true,
   "type": "module",
   "engines": {
