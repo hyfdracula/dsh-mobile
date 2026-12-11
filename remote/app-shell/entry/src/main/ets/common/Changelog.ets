@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.2',
+    date: '2026-12-11',
+    channel: 'release',
+    summary: 'v3.5.1 -> v3.5.2 正式版汇总：enable Hvigor performance strategy and incremental cache opt',
+    items: [
+      'enable Hvigor performance strategy and incremental cache optimizations',
+    ],
+  },
+  {
     version: 'v3.5.1',
     date: '2026-12-10',
     channel: 'release',
