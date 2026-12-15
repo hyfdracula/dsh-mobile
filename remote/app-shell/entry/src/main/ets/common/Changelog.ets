@@ -41,27 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
-    version: 'v3.5.4',
-    date: '2026-12-15',
-    channel: 'dev',
-    summary: '全面统一设置全层级子页的卡片距离波纹飞入动效与纯品牌蓝 CardIcon 视觉规范',
-    items: [
-      '补齐「预设与权限」「电脑端插件」「自动化任务」「已配对电脑列表」及「存储空间 -> 按会话管理缓存」的 BloomWaveTracker 空间距离逐卡绽放动效，所有异步加载列表页实现顶部进页即飞入、数据返回后列表紧随波纹绽放',
-      '升级「反馈与支持」全部内部子页（提交反馈 / 我的反馈 / 工单详情）从旧版序号转场切换至统一空间距离波纹绽放，并为全部表单与工单卡片补齐纯品牌蓝 CardIcon 180 度弹簧旋入',
-      '为「关于与协议 -> 版本与环境」「连接与设备 -> 这台电脑」「数据与存储 -> 数据说明」「连接地址与外网」「更新说明」「电脑端智能体引擎 -> ACP 模板」「存储空间 -> 会话缓存与手机存储容量」逐卡补齐纯品牌蓝 CardIcon',
-      '保留「存储空间」环形图与彩色分类图例的原有视觉语义，同时优化「这台电脑 -> 地址」长 URL 断行与会话缓存行紧凑排布，消除小屏省略号截断'
-    ]
-  },
-  {
     version: 'v3.5.3',
-    date: '2026-12-14',
-    channel: 'dev',
-    summary: '桌面端网关插件全面适配官方 DeepSeek Harness v0.3.0-rc.1，同时无缝向下兼容 0.2.x',
+    date: '2026-12-15',
+    channel: 'release',
+    summary: 'v3.5.2 -> v3.5.3 正式版：全面统一设置全层级卡片波纹飞入与纯蓝图标、桌面网关插件适配 DSH v0.3.0-rc.1 与 SQLite 存储，并加固会话缓存冷启动容错',
     items: [
-      '放宽网关插件引擎声明（engines.dsh 扩展至 ^0.2.1-rc.1 || ^0.3.0-alpha.1）与客户端 React 19 运行时兼容（peerDependencies.react 扩展至 ^18.2.0 || ^19.0.0），彻底消除在 DSH 0.3.0-rc.1 上被判定不兼容自动禁用的问题',
-      '适配 DSH 0.3.0 模型目录接口迁移：优先调用新服务 modelController.catalog() 并叠加单会话当前模型投影，保留 sessionController.modelCatalog() 自动回退以兼容 0.2.x',
-      '适配 DSH 0.3.0 冷会话唤醒返回解包（resolveAgent 的 { agent } | { error } 联合返回）、会话投影新接口 sessionProjections.getProjections()（回退已弃用的 snapshot）及 workspaceController 归档/置顶对象入参',
-      '新增基于 sessionController.events() 的透明历史回退：当宿主启用可选 SQLite 会话持久化（无磁盘 session.v4.jsonl.zstd 文件）时，消息历史、SSE 实时流、列表预览、团队看板、ZIP/Markdown 导出与回合完成推送均可正常工作'
+      '全面统一设置全层级子页的 BloomWaveTracker 卡片距离波纹飞入动效与纯品牌蓝 CardIcon 视觉规范（覆盖连接与设备、已配对电脑列表、智能体引擎、预设与权限、电脑端插件、自动化任务、数据与存储、存储空间、关于与协议、更新说明及反馈全流程子页）',
+      '桌面端网关插件 dsh-mobile-connect@3.5.3 全面适配官方 DeepSeek Harness v0.3.0-rc.1（兼容 0.2.x），放宽 engines.dsh 与 React 19 peerDependencies 声明，支持新模型目录/冷会话唤醒/投影接口与 SQLite 会话事件透明历史回退',
+      '加固会话列表本地缓存与接口返回字段归一化（SessionModels / SessionApi），彻底杜绝缺失 cwd/title 字段导致的冷启动闪退隐患，并优化长地址断行与存储空间缓存行紧凑排布',
+      '同步适配华为应用市场 AGC 托管隐私合规流程，简化首次启动体验'
     ]
   },
   {
