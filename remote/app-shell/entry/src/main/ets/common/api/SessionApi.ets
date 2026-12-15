@@ -72,7 +72,40 @@ export class SessionApi {
     if (existing !== undefined) {
       return await existing;
     }
-    const p: Promise<SessionRow[]> = t.call<SessionsResp>(q, 'GET').then((r: SessionsResp) => r.sessions ?? []);
+    const p: Promise<SessionRow[]> = t.call<SessionsResp>(q, 'GET').then((r: SessionsResp) => {
+      const rawList: SessionRow[] = Array.isArray(r.sessions) ? r.sessions : [];
+      const out: SessionRow[] = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const item: SessionRow = rawList[i];
+        if (item === null || item === undefined || typeof item !== 'object') {
+          continue;
+        }
+        const id: string = typeof item.id === 'string' ? item.id : '';
+        if (id === '') {
+          continue;
+        }
+        out.push({
+          id: id,
+          title: typeof item.title === 'string' ? item.title : '',
+          updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+          cwd: typeof item.cwd === 'string' ? item.cwd : '',
+          running: item.running === true,
+          asking: item.asking === true,
+          archived: item.archived === true,
+          pinned: item.pinned === true,
+          agents: item.agents,
+          model: item.model,
+          context: item.context,
+          plan: item.plan,
+          backend: typeof item.backend === 'string' ? item.backend : undefined,
+          preview: typeof item.preview === 'string' ? item.preview : undefined,
+          lastTurnId: typeof item.lastTurnId === 'string' ? item.lastTurnId : undefined,
+          lastTurnStatus: typeof item.lastTurnStatus === 'string' ? item.lastTurnStatus : undefined,
+          lastDoneAt: typeof item.lastDoneAt === 'number' && Number.isFinite(item.lastDoneAt) ? item.lastDoneAt : undefined
+        });
+      }
+      return out;
+    });
     SessionApi.inflightSessions.set(key, p);
     try {
       return await p;

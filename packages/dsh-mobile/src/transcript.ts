@@ -74,6 +74,19 @@ export interface TeamSnapshot {
   tasks: Array<Record<string, unknown>>
 }
 
+export interface HistoryResult {
+  messages: ChatMessage[]
+  stats: SessionStats
+  lastTurn: string
+  lastErr: TurnErr | null
+  byteOffset: number
+  tasks: TaskStep[]
+  context: ContextUsage | null
+  contextBuckets: ContextRawBuckets
+  contextModel: string
+  contextWindow: number
+}
+
 export const zstdDecompressSync: ((buffer: Buffer) => Buffer) | undefined = (
   zlib as unknown as { zstdDecompressSync?: (buffer: Buffer) => Buffer }
 ).zstdDecompressSync
@@ -89,7 +102,7 @@ const COMPACT_THINKING_CHARS = 160
 /** `sessionId -> filePath` 映射缓存（LRU 上限 512），未命中或文件消失时才遍历磁盘目录。 */
 const sessionFileCache = new Map<string, { home: string; file: string }>()
 
-/** 定位某个会话的 `session.v4.jsonl.zstd` 文件。 */
+/** 定位某个会话的 `session.v4.jsonl.zstd`（或未来 `session.v5.jsonl.zstd`）文件。 */
 export function findSessionFile(id: string): string | null {
   const home = dshHome()
   const hit = sessionFileCache.get(id)
@@ -110,22 +123,25 @@ export function findSessionFile(id: string): string | null {
     return null
   }
   const candidates = id.startsWith('session-') ? [id, id.slice('session-'.length)] : [id, `session-${id}`]
+  const logNames = ['session.v4.jsonl.zstd', 'session.v5.jsonl.zstd']
   for (const project of projects) {
     for (const name of candidates) {
-      const file = join(root, project, name, 'session.v4.jsonl.zstd')
-      try {
-        if (statSync(file).isFile()) {
-          sessionFileCache.delete(id)
-          sessionFileCache.set(id, { home, file })
-          while (sessionFileCache.size > PATH_CACHE_CAP) {
-            const oldest = sessionFileCache.keys().next().value
-            if (oldest === undefined) break
-            sessionFileCache.delete(oldest)
+      for (const logName of logNames) {
+        const file = join(root, project, name, logName)
+        try {
+          if (statSync(file).isFile()) {
+            sessionFileCache.delete(id)
+            sessionFileCache.set(id, { home, file })
+            while (sessionFileCache.size > PATH_CACHE_CAP) {
+              const oldest = sessionFileCache.keys().next().value
+              if (oldest === undefined) break
+              sessionFileCache.delete(oldest)
+            }
+            return file
           }
-          return file
+        } catch {
+          // 继续尝试下一个候选目录。
         }
-      } catch {
-        // 继续尝试下一个候选目录。
       }
     }
   }
@@ -567,6 +583,11 @@ function foldEventLine(entry: SessionFoldEntry, line: string): void {
   } catch {
     return
   }
+  foldEventObject(entry, event)
+}
+
+/** 向增量状态喂入已反序列化的单条事件对象（同时用于 JSONL 与 DSH 0.3.0 `ctl.events`）。 */
+function foldEventObject(entry: SessionFoldEntry, event: unknown): void {
   if (event === null || typeof event !== 'object') return
   const ev = event as Record<string, any>
   const type = String(ev.type ?? '')
@@ -1021,20 +1042,7 @@ function resolveSessionTasks(entry: SessionFoldEntry): TaskStep[] {
     .filter((x): x is TaskStep => x !== null)
 }
 
-/** 读取会话完整消息轨迹与统计（自动走增量 Zstd 缓存）。 */
-export function historyOf(file: string): {
-  messages: ChatMessage[]
-  stats: SessionStats
-  lastTurn: string
-  lastErr: TurnErr | null
-  byteOffset: number
-  tasks: TaskStep[]
-  context: ContextUsage | null
-  contextBuckets: ContextRawBuckets
-  contextModel: string
-  contextWindow: number
-} {
-  const entry = ensureDecoded(file)
+function buildHistoryResult(entry: SessionFoldEntry): HistoryResult {
   const fallbackCtx = buildContextUsage(
     entry.lastPromptTokens,
     entry.lastContextModel,
@@ -1055,9 +1063,7 @@ export function historyOf(file: string): {
   }
 }
 
-/** 复用 `historyCache` 增量解压结果构造 AgentTeams 团队状态快照。 */
-export function teamOf(file: string): TeamSnapshot {
-  const entry = ensureDecoded(file)
+function buildTeamSnapshot(entry: SessionFoldEntry): TeamSnapshot {
   const taskRows = Array.from(entry.teamTasks.values())
     .filter((task) => task.status !== 'deleted')
     .sort((a, b) => {
@@ -1072,6 +1078,70 @@ export function teamOf(file: string): TeamSnapshot {
     members: Array.from(entry.teamMembers.values()),
     tasks: taskRows,
   }
+}
+
+/** 从 DSH `SessionEventsPage.records` 条目中解包真实事件对象。 */
+function unwrapEventRecord(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const rec = raw as Record<string, unknown>
+  if (rec.event !== null && typeof rec.event === 'object') {
+    return rec.event as Record<string, unknown>
+  }
+  if (typeof rec.type === 'string') {
+    return rec
+  }
+  return null
+}
+
+function foldRawRecords(rawRecords: readonly unknown[]): SessionFoldEntry {
+  const entry = createEmptyFoldEntry(0, 0, 0, '')
+  const events: Array<{ seq: number; idx: number; ev: Record<string, unknown> }> = []
+  for (let idx = 0; idx < rawRecords.length; idx += 1) {
+    const ev = unwrapEventRecord(rawRecords[idx])
+    if (ev === null) continue
+    const rawSeq = Number(ev.seq)
+    const seq = Number.isFinite(rawSeq) ? rawSeq : idx
+    events.push({ seq, idx, ev })
+  }
+  events.sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.idx - b.idx))
+  let maxSeq = 0
+  for (const item of events) {
+    if (item.seq > maxSeq) maxSeq = item.seq
+    foldEventObject(entry, item.ev)
+  }
+  // 用 (maxSeq, count) 合成稳定单调游标，保证无磁盘 JSONL 文件（如 SQLite 持久化）时 SSE 变更指纹仍能精确触发。
+  entry.byteOffset = maxSeq * 1024 + events.length
+  return entry
+}
+
+/** 读取会话完整消息轨迹与统计（自动走增量 Zstd 缓存）。 */
+export function historyOf(file: string): HistoryResult {
+  return buildHistoryResult(ensureDecoded(file))
+}
+
+/** 直接折叠来自 DSH `sessionController.events()` 的事件列表（适配 SQLite 持久化或无 zstd 环境）。 */
+export function historyOfEvents(rawRecords: readonly unknown[]): HistoryResult {
+  return buildHistoryResult(foldRawRecords(rawRecords))
+}
+
+/** 复用 `historyCache` 增量解压结果构造 AgentTeams 团队状态快照。 */
+export function teamOf(file: string): TeamSnapshot {
+  return buildTeamSnapshot(ensureDecoded(file))
+}
+
+/** 直接从事件记录列表构造 AgentTeams 团队状态快照（适配 SQLite 持久化）。 */
+export function teamOfEvents(rawRecords: readonly unknown[]): TeamSnapshot {
+  return buildTeamSnapshot(foldRawRecords(rawRecords))
+}
+
+/** 将事件记录列表序列化为标准 JSONL（供 SQLite 持久化下的 ZIP 导出使用）。 */
+export function rawEventsJsonl(rawRecords: readonly unknown[]): string {
+  const lines: string[] = []
+  for (const raw of rawRecords) {
+    const ev = unwrapEventRecord(raw)
+    if (ev !== null) lines.push(JSON.stringify(ev))
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : ''
 }
 
 /** 折叠单条历史消息中的超长 Markdown 代码块（保持围栏闭合）。 */

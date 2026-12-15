@@ -19,7 +19,7 @@
 2. **双皮肤与高审美一致性（`Mat.ets` / `Tokens.ets`）**：
    - 所有组件必须同时适配 `hdsOn = true`（沉浸光感液态玻璃）与 `hdsOn = false`（经典实色高对比）以及深浅色模式（深色底 `#0A0C10` / 浅色底 `#E9EDF4`）。
    - **HarmonyOS 6 材质白名单**：`systemMaterial(ImmersiveMaterial)` 仅在 `titleBar`、`TabBar`、`bindPopup`、`bindSheet` 内生效；页面正文上方的悬浮层（输入框、任务步骤卡、待发抽屉、沉底键）必须使用 `.backgroundEffect(Mat.glassEffect(...))` 或 `Mat.composerGlassEffect(...)`。
-   - 设置与管理子页统一采用**独立单条圆角卡片**（`rRow = 16vp`、`space = 9vp`、零组内分割线、左侧纯品牌蓝无底块 `CardIcon`）；多选一设置统一用 `PopupPicker` 锚点下拉卡；输入框独占 25 组合（5 套多色方案 × 5 种流体动效）纯 ArkUI GPU 思考流光（严禁挂 `pointLight`/`pressShadow` 甜甜圈点击光效）。
+   - 设置与管理全层级子页统一采用**独立单条圆角卡片**（`rRow = 16vp`、`space = 9vp`、零组内分割线、左侧纯品牌蓝无底块 `CardIcon` 随卡片距离波纹同步 `180°` 弹簧旋入，异步加载列表采用顶部即入 + 数据到达动态延时波纹绽放的双段入场）；多选一设置统一用 `PopupPicker` 锚点下拉卡；输入框独占 25 组合（5 套多色方案 × 5 种流体动效）纯 ArkUI GPU 思考流光（严禁挂 `pointLight`/`pressShadow` 甜甜圈点击光效）。
 3. **物理弹簧与聊天底部耦合铁律（`Motion.ets` / `ChatPage.ets`）**：
    - 全站空间弹性动效统一收口至 `Motion.unifiedElastic = curves.springMotion(0.44, 0.82)`，支持「灵动 / 经典」双档零重启切换。
    - **键盘与气泡无限次物理耦合**：`ChatPage` 的 `List` 底部占位固定使用静息边距 `padForKb(0)`，严禁随键盘开合动态伸缩列表占位高度触发重排；聊天气泡通过 Rosen GPU `.translate({ y: -kbVisualLift })` + `onScrollFrameBegin` 与键盘保持无限次 1:1 物理耦合。
@@ -53,4 +53,4 @@
    - **开发仓推送以用户明确授权为准**：日常迭代正常统一递增 App（`AppScope/app.json5`、`Changelog.ets` `channel: 'dev'`）与网关（`gateway/package.json`、`gateway/src/state.ts`）第三位小版本号、完成本地构建/热重启与模拟器验收并更新常驻文档；`v3.3.4` 已按用户明确指令经 `scripts/push-dev.ps1` 推送至 `hyfdracula/dsh-mobile-dev` 与 `hyfdracula/dsh-mobile-connect-dev`，后续小版本是否自动推送 `-dev` 仓须遵从用户最新指示。
    - **未经用户明确指令，严禁推送正式主仓（`dsh-mobile` / `dsh-mobile-connect`）或发布 npm，严禁向桌面复制 `.hap` 文件，严禁在任何提交物中带入本机用户目录名或密钥。**
 
-完整架构细节、多引擎协议差异与 65 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。
+完整架构细节、多引擎协议差异与 67 项前后端避坑详解请参阅 [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)。

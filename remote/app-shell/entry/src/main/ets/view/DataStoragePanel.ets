@@ -137,12 +137,20 @@ export struct DataStoragePanel {
   }
 
   @Builder
-  noteCard(k: string, v: string, mono: boolean, waveKey: string, fallbackDistVp: number) {
+  noteCard(k: string, v: string, mono: boolean, waveKey: string, fallbackDistVp: number, iconSymbol: Resource) {
     Row() {
+      CardIcon({
+        symbol: iconSymbol,
+        entered: this.entered,
+        distanceVp: this.wave.distanceOf(waveKey, fallbackDistVp)
+      })
+      .margin({ right: 12 })
+
       Text(k)
         .fontSize(Tokens.fsBody)
         .fontColor(Tokens.dim)
-        .width(96)
+        .width(92)
+        .margin({ right: 8 })
       Text(v)
         .fontSize(Tokens.fsBody)
         .fontColor(Tokens.fg)
@@ -321,11 +329,11 @@ export struct DataStoragePanel {
           : null)
 
       Column({ space: 9 }) {
-        this.noteCard('本地设置', '服务器地址 · 令牌 · 主题', false, 'note:0', 428)
-        this.noteCard('会话快照缓存', '可随时在存储空间清理，不影响电脑端记录', false, 'note:1', 494)
-        this.noteCard('本地缓存', '可按分类清理，不影响电脑与配对信息', false, 'note:2', 560)
-        this.noteCard('上传文件', '保存在电脑 .dsh/mobile-uploads', true, 'note:3', 626)
-        this.noteCard('归档状态', '与桌面控制台共享同一份数据', false, 'note:4', 692)
+        this.noteCard('本地设置', '服务器地址 · 令牌 · 主题', false, 'note:0', 428, $r('sys.symbol.gearshape_fill'))
+        this.noteCard('会话快照缓存', '可随时在存储空间清理，不影响电脑端记录', false, 'note:1', 494, $r('sys.symbol.ellipsis_message_fill'))
+        this.noteCard('本地缓存', '可按分类清理，不影响电脑与配对信息', false, 'note:2', 560, $r('sys.symbol.externaldrive_fill'))
+        this.noteCard('上传文件', '保存在电脑 .dsh/mobile-uploads', true, 'note:3', 626, $r('sys.symbol.doc_text_fill'))
+        this.noteCard('归档状态', '与桌面控制台共享同一份数据', false, 'note:4', 692, $r('sys.symbol.rectangle_on_rectangle'))
       }
       .width('100%')
     }

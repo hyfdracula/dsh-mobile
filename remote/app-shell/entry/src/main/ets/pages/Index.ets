@@ -74,7 +74,7 @@ struct Index {
   @State private hdsOn: boolean = true;
   @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
   @State private cfgLoaded: boolean = false;
-  @State private privacyAccepted: boolean = false;
+  @State private privacyAccepted: boolean = true;
   @State private legalKind: LegalDocKind = 'privacy';
   @State private legalOpen: boolean = false;
   @State private rdFullscreen: boolean = false;
@@ -494,7 +494,8 @@ struct Index {
     lan: string,
     nm: string
   ): void {
-    this.privacyAccepted = privacyRaw === '1';
+    // 使用 AGC 标准化隐私声明托管服务时，首启由系统统一展示标准化隐私弹窗，应用内不再重复弹出自定义遮罩
+    this.privacyAccepted = true;
     AppStorage.setOrCreate('wcMobileCompat', wmc !== '0');
     AppStorage.setOrCreate('wcAutoDismissPromo', wmp === '1');
     AppStorage.setOrCreate('motionMode', Motion.normalize(mm));

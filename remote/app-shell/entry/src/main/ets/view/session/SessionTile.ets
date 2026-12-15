@@ -242,7 +242,7 @@ export struct SessionTile {
               .backgroundColor(Tokens.err)
               .margin({ right: 7 })
           }
-          Text(this.row.title === '' ? '(untitled)' : this.row.title)
+          Text((typeof this.row.title === 'string' && this.row.title !== '') ? this.row.title : '(untitled)')
             .fontSize(Tokens.fsBodyLg)
             .fontWeight(this.isUnread() ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(Tokens.fg)
@@ -269,7 +269,7 @@ export struct SessionTile {
           Text(this.updatedAgoText())
             .fontSize(Tokens.fsFoot)
             .fontColor(Tokens.dim2)
-          if (this.row.cwd.trim() !== '') {
+          if (typeof this.row.cwd === 'string' && this.row.cwd.trim() !== '') {
             Text('·')
               .fontSize(Tokens.fsFoot)
               .fontColor(Tokens.dim2)

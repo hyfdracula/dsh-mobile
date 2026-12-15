@@ -120,6 +120,7 @@ struct EngineRowCard {
   @ObjectLink vm: EngineRowVm;
   @Prop entered: boolean = true;
   @Prop distanceVp: number = 72;
+  @Prop baseDelay: number = Motion.BLOOM_SUB_BASE_DELAY;
   onToggle: (id: string, want: boolean) => void = () => {};
   onRemoveCustom: (id: string, label: string) => void = () => {};
   onPluginInstall: (id: string) => void = () => {};
@@ -191,7 +192,8 @@ struct EngineRowCard {
         CardIcon({
           symbol: this.engineSymbol(),
           entered: this.entered,
-          distanceVp: this.distanceVp
+          distanceVp: this.distanceVp,
+          baseDelay: this.baseDelay
         })
         .margin({ right: 12 })
 
@@ -391,7 +393,7 @@ struct EngineRowCard {
     .animation(null)
     .opacity(this.entered ? 1 : 0)
     .animation(this.entered
-      ? Motion.bloomOpacityAnimByDist(this.distanceVp, this.motionMode)
+      ? Motion.bloomOpacityAnimByDist(this.distanceVp, this.motionMode, this.baseDelay)
       : null)
     .scale({
       x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -400,7 +402,7 @@ struct EngineRowCard {
       centerY: '50%'
     })
     .animation(this.entered
-      ? Motion.bloomScaleAnimByDist(this.distanceVp, this.motionMode)
+      ? Motion.bloomScaleAnimByDist(this.distanceVp, this.motionMode, this.baseDelay)
       : null)
   }
 }
@@ -418,6 +420,8 @@ export struct AgentEnginesPanel {
   @State private backendsHint: string = '';
   @State private actionBusyId: string = '';
   @State private entered: boolean = true;
+  @State private rowsEntered: boolean = true;
+  @State private rowsBaseDelay: number = Motion.BLOOM_SUB_BASE_DELAY;
 
   @State @Watch('onSheetChange') private customSheetOn: boolean = false;
   @State private draftId: string = '';
@@ -433,9 +437,14 @@ export struct AgentEnginesPanel {
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   private enterTimer: number = -1;
+  private rowsEnterTimer: number = -1;
+  private appearAt: number = 0;
+  private rowsBloomed: boolean = false;
   private wave: BloomWaveTracker = new BloomWaveTracker();
+  private rowsWave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
+    this.appearAt = Date.now();
     const cached: BackendInfo[] = Api.cachedBackends();
     if (cached.length > 0) {
       this.syncRows(cached);
@@ -444,14 +453,25 @@ export struct AgentEnginesPanel {
     if (cachedTpls.length > 0) {
       this.templates = cachedTpls;
     }
-    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
+    const useBloom: boolean = Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed();
+    if (useBloom) {
       this.entered = false;
+      this.rowsEntered = false;
+      this.rowsBaseDelay = Motion.BLOOM_SUB_BASE_DELAY;
+      if (cached.length > 0) {
+        this.rowsBloomed = true;
+      }
       this.enterTimer = setTimeout(() => {
         this.enterTimer = -1;
         this.entered = true;
+        if (this.rowsBloomed) {
+          this.rowsEntered = true;
+        }
       }, 24);
     } else {
       this.entered = true;
+      this.rowsEntered = true;
+      this.rowsBloomed = true;
     }
     void this.loadBackends(false);
   }
@@ -461,9 +481,35 @@ export struct AgentEnginesPanel {
       clearTimeout(this.enterTimer);
       this.enterTimer = -1;
     }
+    if (this.rowsEnterTimer >= 0) {
+      clearTimeout(this.rowsEnterTimer);
+      this.rowsEnterTimer = -1;
+    }
     if (this.customSheetOn) {
       AppStorage.setOrCreate('sheetOpen', false);
     }
+  }
+
+  private triggerRowsBloomIfNeeded(): void {
+    if (this.rowsBloomed) {
+      return;
+    }
+    this.rowsBloomed = true;
+    if (!Motion.isFlagship(this.motionMode) || Motion.isEnterSuppressed()) {
+      this.rowsEntered = true;
+      return;
+    }
+    const elapsed: number = Date.now() - this.appearAt;
+    const remain: number = Motion.BLOOM_SUB_BASE_DELAY - elapsed;
+    this.rowsBaseDelay = remain > 16 ? remain : 16;
+    this.rowsWave.reset();
+    if (this.rowsEnterTimer >= 0) {
+      clearTimeout(this.rowsEnterTimer);
+    }
+    this.rowsEnterTimer = setTimeout(() => {
+      this.rowsEnterTimer = -1;
+      this.rowsEntered = true;
+    }, 24);
   }
 
   private onSheetChange(): void {
@@ -540,6 +586,7 @@ export struct AgentEnginesPanel {
       }
     } finally {
       this.backendsLoading = false;
+      this.triggerRowsBloomIfNeeded();
     }
   }
 
@@ -941,8 +988,9 @@ export struct AgentEnginesPanel {
           ForEach(this.rows, (vm: EngineRowVm, idx: number) => {
             EngineRowCard({
               vm: vm,
-              entered: this.entered,
-              distanceVp: this.wave.distanceOf('eng:' + vm.id, (idx + 1) * 72),
+              entered: this.rowsEntered,
+              distanceVp: this.rowsWave.distanceOf('eng:' + vm.id, (idx + 1) * 72),
+              baseDelay: this.rowsBaseDelay,
               onToggle: (id: string, want: boolean): void => {
                 void this.onToggleBackend(id, want);
               },
@@ -962,6 +1010,7 @@ export struct AgentEnginesPanel {
                 Toast.err(reason);
               },
               onAreaMeasured: (area: Area): void => {
+                this.rowsWave.record('eng:' + vm.id, area);
                 this.wave.record('eng:' + vm.id, area);
               }
             })
@@ -980,27 +1029,14 @@ export struct AgentEnginesPanel {
         .border(Mat.cardBorder(this.hdsOn))
         .shadow(Mat.rowShadow(this.hdsOn))
         .borderRadius(Tokens.rRow)
-      } else {
-        Column() {
-          Text(this.backendsHint !== '' ? this.backendsHint : '暂未获取到电脑端引擎列表，请点右上角「刷新检测」。')
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.dim)
-            .lineHeight(19)
-            .width('100%')
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .backgroundColor(Mat.cardBg(this.hdsOn))
-        .border(Mat.cardBorder(this.hdsOn))
-        .shadow(Mat.rowShadow(this.hdsOn))
-        .borderRadius(Tokens.rRow)
+        .clip(true)
         .onAreaChange((_old: Area, area: Area) => {
-          this.wave.record('eng:empty', area);
+          this.wave.record('eng:loading', area);
         })
         .animation(null)
         .opacity(this.entered ? 1 : 0)
         .animation(this.entered
-          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('eng:empty', 72), this.motionMode)
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('eng:loading', 72), this.motionMode)
           : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -1009,7 +1045,47 @@ export struct AgentEnginesPanel {
           centerY: '50%'
         })
         .animation(this.entered
-          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('eng:empty', 72), this.motionMode)
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('eng:loading', 72), this.motionMode)
+          : null)
+      } else {
+        Row({ space: 12 }) {
+          CardIcon({
+            symbol: $r('sys.symbol.exclamationmark_circle_fill'),
+            entered: this.rowsEntered,
+            distanceVp: this.rowsWave.distanceOf('eng:empty', 72),
+            baseDelay: this.rowsBaseDelay
+          })
+          Text(this.backendsHint !== '' ? this.backendsHint : '暂未获取到电脑端引擎列表，请点右上角「刷新检测」。')
+            .fontSize(Tokens.fsFoot)
+            .fontColor(Tokens.dim)
+            .lineHeight(19)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(Mat.cardBg(this.hdsOn))
+        .border(Mat.cardBorder(this.hdsOn))
+        .shadow(Mat.rowShadow(this.hdsOn))
+        .borderRadius(Tokens.rRow)
+        .clip(true)
+        .onAreaChange((_old: Area, area: Area) => {
+          this.rowsWave.record('eng:empty', area);
+          this.wave.record('eng:empty', area);
+        })
+        .animation(null)
+        .opacity(this.rowsEntered ? 1 : 0)
+        .animation(this.rowsEntered
+          ? Motion.bloomOpacityAnimByDist(this.rowsWave.distanceOf('eng:empty', 72), this.motionMode, this.rowsBaseDelay)
+          : null)
+        .scale({
+          x: this.rowsEntered ? 1 : Motion.BLOOM_SCALE_START,
+          y: this.rowsEntered ? 1 : Motion.BLOOM_SCALE_START,
+          centerX: '50%',
+          centerY: '50%'
+        })
+        .animation(this.rowsEntered
+          ? Motion.bloomScaleAnimByDist(this.rowsWave.distanceOf('eng:empty', 72), this.motionMode, this.rowsBaseDelay)
           : null)
       }
 
@@ -1059,11 +1135,20 @@ export struct AgentEnginesPanel {
         : null)
 
       Column({ space: 10 }) {
-        Text('点击下方预设模板快速填入，或点右上角「自定义添加」接入任意支持 ACP 协议的 CLI 智能体：')
-          .fontSize(Tokens.fsFoot)
-          .fontColor(Tokens.dim2)
-          .lineHeight(18)
-          .width('100%')
+        Row({ space: 12 }) {
+          CardIcon({
+            symbol: $r('sys.symbol.plus_square_on_square_fill'),
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('card:acp', (this.rows.length + 2) * 72)
+          })
+          Text('点击下方预设模板快速填入，或点右上角「自定义添加」接入任意支持 ACP 协议的 CLI 智能体：')
+            .fontSize(Tokens.fsFoot)
+            .fontColor(Tokens.dim2)
+            .lineHeight(18)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         Flex({ wrap: FlexWrap.Wrap }) {
           ForEach(this.templates, (tpl: AcpAgentTemplate) => {

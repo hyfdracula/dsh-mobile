@@ -24,18 +24,28 @@ export struct DeviceCard {
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @Builder
-  devRowCard(label: string, value: string, mono: boolean, copyable: boolean, waveKey: string, fallbackDistVp: number) {
+  devRowCard(label: string, value: string, mono: boolean, copyable: boolean, waveKey: string, fallbackDistVp: number,
+    iconSymbol: Resource) {
     Row() {
+      CardIcon({
+        symbol: iconSymbol,
+        entered: this.entered,
+        distanceVp: this.wave.distanceOf(waveKey, fallbackDistVp)
+      })
+      .margin({ right: 12 })
+
       Text(label)
         .fontSize(Tokens.fsBody)
         .fontColor(Tokens.dim)
-        .width(84)
+        .constraintSize({ minWidth: 52 })
+        .margin({ right: 10 })
       Text(value)
-        .fontSize(Tokens.fsBody)
+        .fontSize(mono ? Tokens.fsFoot : Tokens.fsBody)
         .fontColor(Tokens.fg)
         .fontFamily(mono ? 'monospace' : 'sans-serif')
         .layoutWeight(1)
         .maxLines(1)
+        .wordBreak(WordBreak.BREAK_ALL)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.End)
       if (copyable && this.base !== '') {
@@ -107,10 +117,14 @@ export struct DeviceCard {
           : null)
 
       Column({ space: 9 }) {
-        this.devRowCard('名称', this.name !== '' ? this.name : '-', false, false, 'dev:name', (this.startIdx + 1) * 78)
-        this.devRowCard('地址', this.base !== '' ? this.base : '-', true, true, 'dev:base', (this.startIdx + 2) * 78)
-        this.devRowCard('连接插件', this.pluginVersion !== '' ? this.pluginVersion : '-', false, false, 'dev:ver', (this.startIdx + 3) * 78)
-        this.devRowCard('会话', this.sessions >= 0 ? (String(this.sessions) + ' 个') : '-', false, false, 'dev:sess', (this.startIdx + 4) * 78)
+        this.devRowCard('名称', this.name !== '' ? this.name : '-', false, false, 'dev:name', (this.startIdx + 1) * 78,
+          $r('sys.symbol.display'))
+        this.devRowCard('地址', this.base !== '' ? this.base : '-', true, true, 'dev:base', (this.startIdx + 2) * 78,
+          $r('sys.symbol.link'))
+        this.devRowCard('连接插件', this.pluginVersion !== '' ? this.pluginVersion : '-', false, false, 'dev:ver', (this.startIdx + 3) * 78,
+          $r('sys.symbol.puzzle_fill'))
+        this.devRowCard('会话', this.sessions >= 0 ? (String(this.sessions) + ' 个') : '-', false, false, 'dev:sess', (this.startIdx + 4) * 78,
+          $r('sys.symbol.ellipsis_message_fill'))
 
         Row() {
           CardIcon({

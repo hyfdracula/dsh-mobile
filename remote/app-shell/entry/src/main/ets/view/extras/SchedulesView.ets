@@ -1,6 +1,8 @@
 import { Api, HostTaskRow } from '../../common/Api';
 import { AppCtx } from '../../common/AppCtx';
+import { CardIcon } from '../../common/CardIcon';
 import { Mat } from '../../common/Mat';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../../common/Motion';
 import { Tokens } from '../../common/Tokens';
 import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { Haptics } from '../../common/Haptics';
@@ -28,15 +30,66 @@ export struct SchedulesView {
   @StorageLink('bottomInset') bottomInset: number = 20;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @State private busy: boolean = false;
   @State private missing404: boolean = false;
   @State private err: string = '';
   @State private acting: string = '';
   @State private taskVms: TaskRowVm[] = [];
+  @State private listEntered: boolean = true;
+  @State private listBaseDelay: number = Motion.BLOOM_SUB_BASE_DELAY;
+
+  private appearAt: number = 0;
+  private enterTimer: number = -1;
+  private hasBloomed: boolean = false;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
+    this.appearAt = Date.now();
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
+      this.listEntered = false;
+    } else {
+      this.listEntered = true;
+      this.hasBloomed = true;
+    }
     void this.loadSchedules();
+  }
+
+  aboutToDisappear(): void {
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = -1;
+    }
+  }
+
+  private triggerListBloomIfNeeded(): void {
+    if (this.hasBloomed) {
+      return;
+    }
+    this.hasBloomed = true;
+    if (!Motion.isFlagship(this.motionMode) || Motion.isEnterSuppressed()) {
+      this.listEntered = true;
+      return;
+    }
+    const elapsed: number = Date.now() - this.appearAt;
+    const remain: number = Motion.BLOOM_SUB_BASE_DELAY - elapsed;
+    this.listBaseDelay = remain > 16 ? remain : 16;
+    this.wave.reset();
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+    }
+    this.enterTimer = setTimeout(() => {
+      this.enterTimer = -1;
+      this.listEntered = true;
+    }, 24);
+  }
+
+  private taskSymbol(kind: string): Resource {
+    if (kind === 'cron' || kind === 'rrule') {
+      return $r('sys.symbol.text_and_clock');
+    }
+    return $r('sys.symbol.clock_fill');
   }
 
   onReload(): void {
@@ -110,6 +163,7 @@ export struct SchedulesView {
     } finally {
       this.busy = false;
       this.onBusyChange(false);
+      this.triggerListBloomIfNeeded();
     }
   }
 
@@ -203,11 +257,19 @@ export struct SchedulesView {
               hint: '在对话或电脑端创建的定时巡检、周期汇报任务会显示在这里'
             })
           } else {
-            ForEach(this.taskVms, (vm: TaskRowVm) => {
+            ForEach(this.taskVms, (vm: TaskRowVm, idx: number) => {
               Column() {
                 Row() {
+                  CardIcon({
+                    symbol: this.taskSymbol(vm.raw.kind),
+                    entered: this.listEntered,
+                    distanceVp: this.wave.distanceOf('sched:' + vm.raw.id, idx * 96),
+                    baseDelay: this.listBaseDelay
+                  })
+                  .margin({ right: 12 })
+
                   Text(vm.raw.title !== '' ? vm.raw.title : vm.raw.id)
-                    .fontSize(Tokens.fsBody)
+                    .fontSize(Tokens.fsBodyLg)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Tokens.fg)
                     .layoutWeight(1)
@@ -222,7 +284,7 @@ export struct SchedulesView {
                     .margin({ left: 8 })
                 }
                 .width('100%')
-                .alignItems(VerticalAlign.Top)
+                .alignItems(VerticalAlign.Center)
 
                 Row() {
                   Text(vm.kindLabel)
@@ -290,12 +352,36 @@ export struct SchedulesView {
                 .alignItems(VerticalAlign.Center)
               }
               .width('100%')
-              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-              .margin({ bottom: 8 })
+              .padding({ left: 16, right: 14, top: 13, bottom: 13 })
+              .margin({ bottom: 9 })
               .backgroundColor(Mat.cardBg(this.hdsOn))
               .borderRadius(Tokens.rRow)
               .border(Mat.cardBorder(this.hdsOn))
               .shadow(Mat.rowShadow(this.hdsOn))
+              .clip(true)
+              .onAreaChange((_old: Area, area: Area) => {
+                this.wave.record('sched:' + vm.raw.id, area);
+              })
+              .animation(null)
+              .opacity(this.listEntered ? 1 : 0)
+              .animation(this.listEntered
+                ? Motion.bloomOpacityAnimByDist(
+                  this.wave.distanceOf('sched:' + vm.raw.id, idx * 96),
+                  this.motionMode,
+                  this.listBaseDelay)
+                : null)
+              .scale({
+                x: this.listEntered ? 1 : Motion.BLOOM_SCALE_START,
+                y: this.listEntered ? 1 : Motion.BLOOM_SCALE_START,
+                centerX: '50%',
+                centerY: '50%'
+              })
+              .animation(this.listEntered
+                ? Motion.bloomScaleAnimByDist(
+                  this.wave.distanceOf('sched:' + vm.raw.id, idx * 96),
+                  this.motionMode,
+                  this.listBaseDelay)
+                : null)
             }, (vm: TaskRowVm) => vm.key)
           }
         }

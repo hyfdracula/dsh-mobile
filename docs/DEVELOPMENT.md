@@ -123,7 +123,7 @@
 
 ## 5. 血泪避坑录（必读）
 
-### 5.1 HarmonyOS 6 / ArkTS 二十九大深坑
+### 5.1 HarmonyOS 6 / ArkTS 三十大深坑
 
 1. **`systemMaterial(ImmersiveMaterial)` 作用域白名单坑**
    - **现象**：在普通 `Column` / `Stack` / 自定义浮层上调用 `.systemMaterial(...)` 完全无模糊、变成透明底或死黑块。
@@ -256,7 +256,11 @@
     - **现象**：在聊天页点击输入框导入的待发图片进入全屏预览后，侧滑或按系统返回键不但关不掉图片，反而把底层 `ChatPage` 弹出退回会话列表；另长截图全屏预览时与状态栏时钟重叠、单张待发缩略图在横向 `Scroll` 中默认水平居中、无摄像头设备上点击拍照可能收到 `cameraPicker.pick` 返回 `undefined` 报错。
     - **根因与解法**：在 HarmonyOS ArkUI `Navigation` 体系中，栈顶活跃 `HdsNavDestination.onBackPressed()` 的触发优先级高于根页面 `@Entry Index.onBackPress()`；此前仅在 `Index.onBackPress()` 中拦截了 `this.bigImg !== ''`，`ChatPage.onBackPressed()` 未作检查而直接执行 `this.stack.pop()`。现已在 `ChatPage.ets`、`Index.ets`（`rd`）、`SettingsPage.ets` 与 `FeedbackPage.ets` 全部 `HdsNavDestination.onBackPressed()` 首位优先拦截 `bigImg`（`ChatPage.aboutToDisappear()` 增补清理兜底）；`openBigImg()` 预览前自动收起软键盘；`Index.ets` 大图浮层补齐 `.height('100%')`、`.padding({ top: this.topInset, bottom: this.bottomInset })` 安全区留白、`.zIndex(999)`、显式右上角关闭圆钮（`big_img_close`）与垂直下滑关闭手势；`PendingImages.ets` 横向 `Scroll()` 补齐 `.align(Alignment.Start)` 左对齐；`ChatHelpers.ets` `captureCameraParts()` 增补 `res === undefined || res === null` 判空保护。
 
-### 5.2 Windows 电脑端网关与多引擎三十六大深坑
+30. **设置多层级子页异步列表漏飞入、卡片图标不统一与 `Text` 默认断词截断长 URL 坑（`v3.5.4`）**
+    - **现象**：① 「预设与权限」「电脑端插件」「自动化任务」「已配对电脑列表」与「存储空间 -> 按会话管理缓存」缺失 `BloomWaveTracker` 距离波纹飞入或整块同动，「反馈与支持」内部子页仍用旧版 `Motion.bloomCard(idx)` 转场；② 「关于与协议 -> 版本与环境」「连接与设备 -> 这台电脑」「数据与存储 -> 数据说明」「连接地址与外网」「更新说明」「智能体引擎 -> ACP 模板」「存储空间 -> 会话缓存/手机存储容量」及反馈子页缺少左侧纯品牌蓝 `CardIcon`；③ 异步拉取数据的子页若复用单一 `entered` 布尔态，当页面进场 `24ms` 后 `entered` 已置 `true`，随后接口返回挂载的列表卡片将直接以 `scale=1` 静默闪现、完全丢失波纹绽放；④ 单行右对齐等宽 URL 在加入左侧 `CardIcon` 后，因 HarmonyOS `Text` 默认 `WordBreak.NORMAL` 会在 `http://` 处整段断词，导致 `http://127.0.0.1:8901` 在仍有大量留白时误截断成 `http://...`。
+    - **根因与解法**：① 设置全层级二级/三级子页统一接入 `BloomWaveTracker` 距离波纹绽放（`Motion.bloomOpacityAnimByDist` + `Motion.bloomScaleAnimByDist`，`0.04 -> 1.0`）与纯品牌蓝无底块 `CardIcon`（同步滞后 `64ms` 完成 `180°` 弹簧旋入），同时保留「存储空间」环形图与彩色分类图例语义；② 异步列表页（`PresetsPage`、`PluginsView`、`SchedulesView`、`AgentEnginesPanel`、`StoragePage`、`FeedbackMineView`）采用「首屏已就绪区域用 `entered` 进页即飞入 + 异步列表独立用 `listEntered`/`rowsEntered` + 动态剩余延时 `Math.max(16, BLOOM_SUB_BASE_DELAY - elapsed)` 首次落盘触发波纹、后续刷新/开关状态变更保持 `hasBloomed = true` 绝不重播」的双段式方案；③ `DeviceCard.ets` 取消固定宽标签限制（改为 `constraintSize({ minWidth: 52 })`）并为单行 URL 补齐 `.wordBreak(WordBreak.BREAK_ALL)`，彻底消除长地址误截断；④ `ConnectPanel.ets` 中两个 `bindSheet`（重命名与手动添加电脑）收口至独立 `0x0` 锚点 `Row`，避免与动画容器耦合。
+
+### 5.2 Windows 电脑端网关与多引擎三十七大深坑
 
 1. **Windows CLI 子进程派生与进程树清理坑**
    - Windows 下 npm 全局命令多为 `.cmd` / `.ps1` 批处理包装，直接 `child_process.spawn('claude', ...)` 会报 `ENOENT` 或 `EINVAL`；所有外部 CLI 必须经 `gateway/src/backends/process-util.ts` 的 `resolveCliCommand` 解析真实入口并经 `spawnCli` 启动，中断或超时回收必须调用 `killProcessTree`（`taskkill /T /F`）清理整棵子进程树。
@@ -415,6 +419,16 @@
 36. **Windows 首次安装插件提示找不到 `dsh` 命令坑（`v3.4.8`）**
     - **现象**：部分 Windows 用户安装 DSH 桌面端后，系统 `PATH` 未包含 `<DSH安装目录>\resources\runtime\cli\bin`（或终端未重启刷新环境变量、管理员与普通用户环境变量上下文不一致），直接运行 `dsh plugin --profile desktop add dsh-mobile-connect` 会报 `无法将“dsh”项识别为 cmdlet、函数、脚本文件或可运行程序的名称`。
     - **根因与解法**：① 鸿蒙端 `PairPage.ets` 将第 1 步主命令升级为 `dsh plugin --profile desktop add dsh-mobile-connect@latest`，Windows 终端指引切换为 PowerShell / DSH 内置终端，并在独立 `0x0` 锚点挂载「安装命令兜底与加速」半模态（`installHelpSheet`）：提供严格兼容 Windows PowerShell 5.1/7 的 3 级自动寻址命令（运行中 `DeepSeek Harness` 进程 -> `%LOCALAPPDATA%\Programs` / `%ProgramFiles%` -> 卸载注册表 `InstallLocation`/`DisplayIcon`，支持官方源与 `npmmirror` 国内镜像）、幂等去重修复用户 `PATH` 命令、macOS 自动寻址命令及镜像加速命令；② 桌面端网关 `self-update.ts` 在生成 `manualCommand` 时检测 `dsh` 是否在 `PATH` 中，缺失时自动输出带绝对路径的 `& "<dsh.cmd>" plugin ...`（macOS/Linux 输出 `"<dsh>" plugin ...`），避免手动兜底命令同样报找不到 `dsh`。
+
+37. **官方 DeepSeek Harness `v0.3.0-rc.1` 插件引擎拦截、React 19、模型目录迁移、`resolveAgent` 联合返回与可选 SQLite 持久化坑（`v3.5.3`）**
+    - **现象与 6 处破坏性变更**：
+      1. **引擎版本强拦截**：DSH `0.3.0-rc.1` 的 `plugin-compatibility.ts` 通过 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 校验插件 `engines.dsh`，旧范围 `^0.2.1-rc.1` 会直接判定 `incompatible-version` 并自动禁用插件行；
+      2. **客户端运行环境升至 React 19.3**：DSH `0.3.0` 彻底放弃 React 18 并向浏览器模块表提供 React 19.3，插件必须保持 `react` / `react/jsx-runtime` / `react-dom` 外部化且不得使用 React 18 已移除 API，同时 `peerDependencies.react` 需放宽至 `^18.2.0 || ^19.0.0`；
+      3. **`modelCatalog` 从 `SessionController` 移至 `ModelController`**：DSH `0.3.0` 将模型目录独立为新 Cordis 服务 `ctx.modelController.catalog()`（`models` Remote namespace），返回 `{ default, routableProviders, groups, failures }`（不再带单会话 `current` 与布尔 `routable`），`sessionController.modelCatalog` 已移除；
+      4. **`sessionController.resolveAgent(sid)` 返回联合包装对象**：DSH `0.3.0` 返回 `{ agent: Agent } | { error: ApiSessionAgentError }` 而非裸 `Agent`，若直接透传给 `planMode` / `goals` / `agentTeams` / `permissionPresets` 会在冷会话唤醒时崩溃；
+      5. **`sessionProjections.snapshot()` 已弃用**：`0.3.0` 改为首选 `sessionProjections.getProjections(live)`；另 `workspaceController` 的 `archiveSession` / `unarchiveSession` / `pinSession` / `unpinSession` 统一接受 `{ sessionId }` 对象入参；
+      6. **可选 SQLite 会话持久化无磁盘 `.jsonl.zstd` 文件**：用户启用 `@deepseek-ai/dsh-session-persistence-sqlite` 后不再生成 `session.v4.jsonl.zstd`，直接按文件读取会报 404。
+    - **解法**：① `gateway/package.json` 将 `engines.dsh` 扩展为 `^0.2.1-rc.1 || ^0.3.0-alpha.1`、`peerDependencies.react` 扩展为 `^18.2.0 || ^19.0.0`（同步在 `scripts/push-dev.ps1` 自动同步两项字段至 `-dev` 发布仓避免漂移）；② `gateway/src/projections.ts` 新增 `readSessionProjections()`（优先 `getProjections` 回退 `snapshot`）并升级 `normalizeCatalog(raw, sessionCurrent?)` 兼容 `default` / `routableProviders` 与单会话当前模型叠加；③ `gateway/src/transcript.ts` 抽离 `foldEventObject()` 并新增 `historyOfEvents()` / `teamOfEvents()` / `rawEventsJsonl()` 及 `session.v5.jsonl.zstd` 候选探测；④ `gateway/src/routes/sessions.ts` 落地 `unwrapResolvedAgent()`、`GET /api/models` 优先调 `modelController.catalog()` 并回退 `ctl.modelCatalog`、统一修复 `workspaceController` 对象入参，并在消息历史、SSE 实时流、列表预览、团队看板与 ZIP/Markdown 导出全链路接入 `sessionController.events()` 反向分页回退（`notify-monitor.ts` 同步补齐无盘 JSONL 时的异步回合检查），实现 DSH `0.2.x` 与 `0.3.0-rc.1+` 零感知双向兼容。
 
 ---
 

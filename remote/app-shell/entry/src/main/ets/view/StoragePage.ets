@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { backendLabelOf } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
 import { CachedSessionEntry, ChatCache } from '../common/Cache';
+import { CardIcon } from '../common/CardIcon';
 import { PageHeader } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
 import {
@@ -50,6 +51,7 @@ export struct StoragePage {
   @State private detailOn: boolean = false;
   @State private detailKey: string = '';
   @State private entered: boolean = false;
+  @State private baseDelay: number = Motion.BLOOM_SUB_BASE_DELAY;
 
   @StorageLink('topInset') topInset: number = 40;
   @StorageLink('bottomInset') bottomInset: number = 20;
@@ -65,12 +67,14 @@ export struct StoragePage {
   private scanTimer: number = -1;
   private clearTimer: number = -1;
   private enterTimer: number = -1;
+  private appearAt: number = 0;
   private disposed: boolean = false;
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
     this.disposed = false;
-    this.entered = !Motion.isFlagship(this.motionMode);
+    this.appearAt = Date.now();
+    this.entered = !Motion.isFlagship(this.motionMode) || Motion.isEnterSuppressed();
     this.scheduleScan(true);
   }
 
@@ -138,7 +142,10 @@ export struct StoragePage {
     }
     this.loading = false;
     if (!this.entered) {
-      if (Motion.isFlagship(this.motionMode)) {
+      if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
+        const elapsed: number = Date.now() - this.appearAt;
+        const remain: number = Motion.BLOOM_SUB_BASE_DELAY - elapsed;
+        this.baseDelay = remain > 16 ? remain : 16;
         if (this.enterTimer < 0) {
           this.enterTimer = setTimeout(() => {
             this.enterTimer = -1;
@@ -417,7 +424,7 @@ export struct StoragePage {
       .animation(null)
       .opacity(this.entered ? 1 : 0)
       .animation(this.entered
-        ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
+        ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode, this.baseDelay)
         : null)
       .scale({
         x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
@@ -426,7 +433,7 @@ export struct StoragePage {
         centerY: '50%'
       })
       .animation(this.entered
-        ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
+        ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode, this.baseDelay)
         : null)
   }
 
@@ -605,7 +612,7 @@ export struct StoragePage {
     .animation(null)
     .opacity(this.entered ? 1 : 0)
     .animation(this.entered
-      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:overview', 150), this.motionMode)
+      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:overview', 150), this.motionMode, this.baseDelay)
       : null)
     .scale({
       x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -614,7 +621,7 @@ export struct StoragePage {
       centerY: '50%'
     })
     .animation(this.entered
-      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:overview', 150), this.motionMode)
+      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:overview', 150), this.motionMode, this.baseDelay)
       : null)
   }
 
@@ -735,7 +742,7 @@ export struct StoragePage {
         .animation(null)
         .opacity(this.entered ? 1 : 0)
         .animation(this.entered
-          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:bucket:' + b.key, 370 + i * 88), this.motionMode)
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:bucket:' + b.key, 370 + i * 88), this.motionMode, this.baseDelay)
           : null)
         .scale({
           x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -744,7 +751,7 @@ export struct StoragePage {
           centerY: '50%'
         })
         .animation(this.entered
-          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:bucket:' + b.key, 370 + i * 88), this.motionMode)
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:bucket:' + b.key, 370 + i * 88), this.motionMode, this.baseDelay)
           : null)
       }, (b: Bucket) => b.key + ':' + String(b.bytes) + ':' + String(this.cacheBytes) + ':' + String(this.themeDark))
     }
@@ -754,23 +761,61 @@ export struct StoragePage {
   @Builder
   sessionCacheListCard() {
     if (this.cachedSessions.length === 0) {
-      Column() {
+      Row({ space: 12 }) {
+        CardIcon({
+          symbol: $r('sys.symbol.info_circle'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('stor:sess:empty', 410 + this.buckets.length * 88),
+          baseDelay: this.baseDelay
+        })
         Text('暂未缓存任何对话历史，浏览过的对话或在聊天页右上角「下载全部历史缓存」后会显示在这里。')
           .fontSize(Tokens.fsFoot)
           .fontColor(Tokens.dim2)
           .lineHeight(18)
-          .width('100%')
+          .layoutWeight(1)
       }
       .width('100%')
-      .padding(14)
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .alignItems(VerticalAlign.Center)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .borderRadius(Tokens.rRow)
       .border(Mat.cardBorder(this.hdsOn))
       .shadow(Mat.rowShadow(this.hdsOn))
+      .clip(true)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('stor:sess:empty', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(
+          this.wave.distanceOf('stor:sess:empty', 410 + this.buckets.length * 88),
+          this.motionMode,
+          this.baseDelay)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(
+          this.wave.distanceOf('stor:sess:empty', 410 + this.buckets.length * 88),
+          this.motionMode,
+          this.baseDelay)
+        : null)
     } else {
       Column({ space: 9 }) {
-        ForEach(this.cachedSessions, (entry: CachedSessionEntry) => {
+        ForEach(this.cachedSessions, (entry: CachedSessionEntry, idx: number) => {
           Row({ space: 10 }) {
+            CardIcon({
+              symbol: $r('sys.symbol.ellipsis_message_fill'),
+              entered: this.entered,
+              distanceVp: this.wave.distanceOf('stor:sess:' + entry.filePath, 410 + this.buckets.length * 88 + idx * 72),
+              baseDelay: this.baseDelay
+            })
+
             Column({ space: 4 }) {
               Row({ space: 6 }) {
                 Text(entry.title)
@@ -794,15 +839,16 @@ export struct StoragePage {
               .width('100%')
               .alignItems(VerticalAlign.Center)
 
-              Row({ space: 6 }) {
+              Row({ space: 5 }) {
                 Text(backendLabelOf(entry.backend))
-                  .fontSize(10.5)
+                  .fontSize(10)
                   .fontColor(Tokens.accent)
                   .backgroundColor(Tokens.accentSoft)
                   .borderRadius(Tokens.rPill)
                   .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                  .flexShrink(0)
                 Text(String(entry.msgCount) + ' 条消息 · ' + sizeText(entry.bytes))
-                  .fontSize(Tokens.fsCaption)
+                  .fontSize(10.5)
                   .fontFamily('monospace')
                   .fontColor(Tokens.dim2)
                   .maxLines(1)
@@ -828,12 +874,36 @@ export struct StoragePage {
               })
           }
           .width('100%')
-          .padding({ left: 14, right: 12, top: 11, bottom: 11 })
+          .padding({ left: 14, right: 12, top: 12, bottom: 12 })
           .alignItems(VerticalAlign.Center)
           .backgroundColor(Mat.cardBg(this.hdsOn))
           .borderRadius(Tokens.rRow)
           .border(Mat.cardBorder(this.hdsOn))
           .shadow(Mat.rowShadow(this.hdsOn))
+          .clip(true)
+          .onAreaChange((_old: Area, area: Area) => {
+            this.wave.record('stor:sess:' + entry.filePath, area);
+          })
+          .animation(null)
+          .opacity(this.entered ? 1 : 0)
+          .animation(this.entered
+            ? Motion.bloomOpacityAnimByDist(
+              this.wave.distanceOf('stor:sess:' + entry.filePath, 410 + this.buckets.length * 88 + idx * 72),
+              this.motionMode,
+              this.baseDelay)
+            : null)
+          .scale({
+            x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+            y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+            centerX: '50%',
+            centerY: '50%'
+          })
+          .animation(this.entered
+            ? Motion.bloomScaleAnimByDist(
+              this.wave.distanceOf('stor:sess:' + entry.filePath, 410 + this.buckets.length * 88 + idx * 72),
+              this.motionMode,
+              this.baseDelay)
+            : null)
         }, (entry: CachedSessionEntry) => entry.filePath + ':' + String(entry.bytes) + ':' + String(entry.msgCount))
       }
       .width('100%')
@@ -896,7 +966,7 @@ export struct StoragePage {
     .animation(null)
     .opacity(this.entered ? 1 : 0)
     .animation(this.entered
-      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:prefs', 430 + this.buckets.length * 88), this.motionMode)
+      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:prefs', 430 + this.buckets.length * 88), this.motionMode, this.baseDelay)
       : null)
     .scale({
       x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -905,14 +975,20 @@ export struct StoragePage {
       centerY: '50%'
     })
     .animation(this.entered
-      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:prefs', 430 + this.buckets.length * 88), this.motionMode)
+      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:prefs', 430 + this.buckets.length * 88), this.motionMode, this.baseDelay)
       : null)
   }
 
   @Builder
   deviceCapacityCard() {
     Column() {
-      Row() {
+      Row({ space: 12 }) {
+        CardIcon({
+          symbol: $r('sys.symbol.externaldrive_fill'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('stor:device', 560 + this.buckets.length * 88),
+          baseDelay: this.baseDelay
+        })
         Text('手机存储容量')
           .fontSize(Tokens.fsBodyLg)
           .fontWeight(FontWeight.Medium)
@@ -958,6 +1034,7 @@ export struct StoragePage {
     .borderRadius(Tokens.rGroup)
     .border(Mat.cardBorder(this.hdsOn))
     .shadow(Mat.cardShadow(this.hdsOn))
+    .clip(true)
     .alignItems(HorizontalAlign.Start)
     .onAreaChange((_old: Area, area: Area) => {
       this.wave.record('stor:device', area);
@@ -965,7 +1042,7 @@ export struct StoragePage {
     .animation(null)
     .opacity(this.entered ? 1 : 0)
     .animation(this.entered
-      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:device', 560 + this.buckets.length * 88), this.motionMode)
+      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('stor:device', 560 + this.buckets.length * 88), this.motionMode, this.baseDelay)
       : null)
     .scale({
       x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
@@ -974,7 +1051,7 @@ export struct StoragePage {
       centerY: '50%'
     })
     .animation(this.entered
-      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:device', 560 + this.buckets.length * 88), this.motionMode)
+      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('stor:device', 560 + this.buckets.length * 88), this.motionMode, this.baseDelay)
       : null)
   }
 
@@ -1020,7 +1097,10 @@ export struct StoragePage {
                 .animation(null)
                 .opacity(this.entered ? 1 : 0)
                 .animation(this.entered
-                  ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('stor:foot', 648 + this.buckets.length * 88), this.motionMode)
+                  ? Motion.bloomHeaderOpacityAnimByDist(
+                    this.wave.distanceOf('stor:foot', 648 + this.buckets.length * 88),
+                    this.motionMode,
+                    this.baseDelay)
                   : null)
                 .scale({
                   x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
@@ -1029,7 +1109,10 @@ export struct StoragePage {
                   centerY: '50%'
                 })
                 .animation(this.entered
-                  ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('stor:foot', 648 + this.buckets.length * 88), this.motionMode)
+                  ? Motion.bloomHeaderScaleAnimByDist(
+                    this.wave.distanceOf('stor:foot', 648 + this.buckets.length * 88),
+                    this.motionMode,
+                    this.baseDelay)
                   : null)
             }
             .width('100%')

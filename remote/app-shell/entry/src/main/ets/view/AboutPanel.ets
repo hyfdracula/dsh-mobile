@@ -59,6 +59,22 @@ export struct AboutPanel {
     return this.rows.length + 1 + (isFeedbackEnabled() ? 1 : 0);
   }
 
+  private rowSymbol(k: string): Resource {
+    if (k === '客户端') {
+      return $r('sys.symbol.info_circle_fill');
+    }
+    if (k === '电脑网关') {
+      return $r('sys.symbol.display');
+    }
+    if (k === '监听端口') {
+      return $r('sys.symbol.link');
+    }
+    if (k === '数据流向') {
+      return $r('sys.symbol.lock_shield_fill');
+    }
+    return $r('sys.symbol.info_circle');
+  }
+
   @Builder
   actionCard(title: string, hint: string, waveKey: string, fallbackDistVp: number,
     iconSymbol: Resource, iconTone: string, onTap: () => void) {
@@ -155,10 +171,18 @@ export struct AboutPanel {
       Column({ space: 9 }) {
         ForEach(this.rows, (r: AboutRow, i: number) => {
           Row() {
+            CardIcon({
+              symbol: this.rowSymbol(r.k),
+              entered: this.entered,
+              distanceVp: this.wave.distanceOf('row:' + r.k, 32 + i * 58)
+            })
+            .margin({ right: 12 })
+
             Text(r.k)
               .fontSize(Tokens.fsBody)
               .fontColor(Tokens.dim)
-              .width(88)
+              .width(76)
+              .margin({ right: 8 })
             Text(r.v)
               .fontSize(Tokens.fsBody)
               .fontColor(Tokens.fg)

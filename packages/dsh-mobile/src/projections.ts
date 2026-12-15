@@ -319,8 +319,11 @@ export function projectSessions(payload: unknown, liveAsking?: ReadonlySet<strin
   return rows
 }
 
-/** 归一化模型目录结构。 */
-export function normalizeCatalog(raw: unknown): {
+/** 归一化模型目录结构（同时兼容 DSH 0.2.x `sessionController.modelCatalog` 与 DSH 0.3.0+ `modelController.catalog`）。 */
+export function normalizeCatalog(
+  raw: unknown,
+  sessionCurrent?: ModelRef | null,
+): {
   current: { provider: string; model: string; reasoningEffort: string } | null
   routable: boolean
   groups: CatalogGroup[]
@@ -338,15 +341,31 @@ export function normalizeCatalog(raw: unknown): {
   if (v.value !== null && typeof v.value === 'object') v = v.value as Record<string, unknown>
   if (v.catalog !== null && typeof v.catalog === 'object') v = v.catalog as Record<string, unknown>
 
-  const currentRaw = v.current as Record<string, unknown> | undefined
-  const current =
-    currentRaw !== null && typeof currentRaw === 'object'
+  const explicitCurrent = v.current !== null && typeof v.current === 'object'
+    ? (v.current as Record<string, unknown>)
+    : null
+  const defaultSel = v.default !== null && typeof v.default === 'object'
+    ? (v.default as Record<string, unknown>)
+    : null
+  const current = explicitCurrent !== null
+    ? {
+        provider: String(explicitCurrent.provider ?? ''),
+        model: String(explicitCurrent.model ?? ''),
+        reasoningEffort: String(explicitCurrent.reasoningEffort ?? ''),
+      }
+    : sessionCurrent !== undefined && sessionCurrent !== null
       ? {
-          provider: String(currentRaw.provider ?? ''),
-          model: String(currentRaw.model ?? ''),
-          reasoningEffort: String(currentRaw.reasoningEffort ?? ''),
+          provider: sessionCurrent.provider,
+          model: sessionCurrent.model,
+          reasoningEffort: sessionCurrent.reasoningEffort,
         }
-      : null
+      : defaultSel !== null
+        ? {
+            provider: String(defaultSel.provider ?? ''),
+            model: String(defaultSel.model ?? ''),
+            reasoningEffort: String(defaultSel.reasoningEffort ?? ''),
+          }
+        : null
 
   const groups = ((v.groups ?? []) as Array<Record<string, unknown>>).map((g) => ({
     id: String(g.id ?? ''),
@@ -373,7 +392,13 @@ export function normalizeCatalog(raw: unknown): {
     message: String(f.message ?? ''),
   }))
 
-  return { current, routable: v.routable !== false, groups, failures }
+  const routable = v.routable !== undefined
+    ? v.routable !== false
+    : Array.isArray(v.routableProviders)
+      ? v.routableProviders.length > 0
+      : groups.length > 0
+
+  return { current, routable, groups, failures }
 }
 
 /** 读取当前选中的智能体预设 ID。 */
@@ -465,6 +490,24 @@ export function normalizeScheduleTask(raw: unknown): Record<string, unknown> {
   }
 }
 
+/**
+ * 兼容读取会话实时投影快照：优先调用 DSH 0.3.0+ 的 `getProjections(live)`，
+ * 自动回退至 DSH 0.2.x 的 `snapshot(live)`。
+ */
+export function readSessionProjections(
+  registry: any,
+  live: unknown,
+): { values?: Record<string, unknown> } | undefined {
+  if (registry === null || registry === undefined || live === undefined || live === null) return undefined
+  if (typeof registry.getProjections === 'function') {
+    return registry.getProjections(live) as { values?: Record<string, unknown> } | undefined
+  }
+  if (typeof registry.snapshot === 'function') {
+    return registry.snapshot(live) as { values?: Record<string, unknown> } | undefined
+  }
+  return undefined
+}
+
 const DEEP_CACHE_CAP = 128
 const DEEP_TTL_MS = 15_000
 
@@ -492,9 +535,9 @@ export function createDeepContextReader(
       const live: any = sessions !== null && typeof sessions.get === 'function'
         ? sessions.get(sessionId)
         : undefined
-      if (registry !== null && live !== undefined && typeof registry.snapshot === 'function') {
-        const snap: any = registry.snapshot(live)
-        value = contextOf((snap?.values ?? {}) as Record<string, unknown>)
+      const snap = readSessionProjections(registry, live)
+      if (snap !== undefined) {
+        value = contextOf((snap.values ?? {}) as Record<string, unknown>)
       }
     } catch (error) {
       void record(logFile, `deep context failed: ${String(error)}`)

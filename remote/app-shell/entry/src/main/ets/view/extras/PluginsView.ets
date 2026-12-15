@@ -1,5 +1,7 @@
 import { Api, HostPluginGroup, HostPluginRow } from '../../common/Api';
+import { CardIcon } from '../../common/CardIcon';
 import { Mat } from '../../common/Mat';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../../common/Motion';
 import { Tokens } from '../../common/Tokens';
 import { EmptyState, InlineLoadingPill, PageLoadingState } from '../../common/Widgets';
 import { Haptics } from '../../common/Haptics';
@@ -8,6 +10,8 @@ import { PluginSettingsSheet } from './PluginSettingsSheet';
 
 interface PluginItemVm {
   key: string;
+  waveKey: string;
+  fallbackDistVp: number;
   profile: string;
   name: string;
   shortLabel: string;
@@ -18,6 +22,7 @@ interface PluginItemVm {
 
 interface PluginGroupVm {
   profile: string;
+  headerFallbackVp: number;
   countSummary: string;
   items: PluginItemVm[];
 }
@@ -36,6 +41,7 @@ export struct PluginsView {
   @StorageLink('bottomInset') bottomInset: number = 20;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @State private busy: boolean = false;
   @State private missing404: boolean = false;
@@ -44,13 +50,56 @@ export struct PluginsView {
   @State private pluginBusy: string = '';
   @State private rawGroups: HostPluginGroup[] = [];
   @State private groupVms: PluginGroupVm[] = [];
+  @State private listEntered: boolean = true;
+  @State private listBaseDelay: number = Motion.BLOOM_SUB_BASE_DELAY;
 
   @State private cfgSheetOn: boolean = false;
   @State private cfgProfile: string = '';
   @State private cfgPluginName: string = '';
 
+  private appearAt: number = 0;
+  private enterTimer: number = -1;
+  private hasBloomed: boolean = false;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
+
   aboutToAppear(): void {
+    this.appearAt = Date.now();
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
+      this.listEntered = false;
+    } else {
+      this.listEntered = true;
+      this.hasBloomed = true;
+    }
     void this.loadPlugins();
+  }
+
+  aboutToDisappear(): void {
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = -1;
+    }
+  }
+
+  private triggerListBloomIfNeeded(): void {
+    if (this.hasBloomed) {
+      return;
+    }
+    this.hasBloomed = true;
+    if (!Motion.isFlagship(this.motionMode) || Motion.isEnterSuppressed()) {
+      this.listEntered = true;
+      return;
+    }
+    const elapsed: number = Date.now() - this.appearAt;
+    const remain: number = Motion.BLOOM_SUB_BASE_DELAY - elapsed;
+    this.listBaseDelay = remain > 16 ? remain : 16;
+    this.wave.reset();
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+    }
+    this.enterTimer = setTimeout(() => {
+      this.enterTimer = -1;
+      this.listEntered = true;
+    }, 24);
   }
 
   onReload(): void {
@@ -68,8 +117,11 @@ export struct PluginsView {
 
   private rebuildVms(groups: HostPluginGroup[]): void {
     const out: PluginGroupVm[] = [];
+    let cursorVp: number = 0;
     for (let i = 0; i < groups.length; i++) {
       const g: HostPluginGroup = groups[i];
+      const headerVp: number = cursorVp;
+      cursorVp += 40;
       let enabledN: number = 0;
       const items: PluginItemVm[] = [];
       for (let j = 0; j < g.items.length; j++) {
@@ -79,6 +131,8 @@ export struct PluginsView {
         }
         items.push({
           key: g.profile + '/' + it.name + '/' + (it.enabled ? '1' : '0'),
+          waveKey: 'plg:' + g.profile + ':' + it.name,
+          fallbackDistVp: cursorVp,
           profile: g.profile,
           name: it.name,
           shortLabel: shortPluginName(it.name),
@@ -86,12 +140,15 @@ export struct PluginsView {
           enabled: it.enabled,
           raw: it
         });
+        cursorVp += 76;
       }
       out.push({
         profile: g.profile,
+        headerFallbackVp: headerVp,
         countSummary: String(enabledN) + ' / ' + String(g.items.length) + ' 已启用',
         items: items
       });
+      cursorVp += 16;
     }
     this.groupVms = out;
   }
@@ -116,6 +173,7 @@ export struct PluginsView {
     } finally {
       this.busy = false;
       this.onBusyChange(false);
+      this.triggerListBloomIfNeeded();
     }
   }
 
@@ -254,32 +312,63 @@ export struct PluginsView {
               Column() {
                 Row() {
                   Text(g.profile)
-                    .fontSize(Tokens.fsFoot)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Tokens.dim)
+                    .fontSize(Tokens.fsCaption)
+                    .fontColor(Tokens.dim2)
+                    .letterSpacing(1.4)
                     .layoutWeight(1)
                   Text(g.countSummary)
                     .fontSize(Tokens.fsCaption)
                     .fontColor(Tokens.dim2)
                 }
                 .width('100%')
-                .padding({ left: 4, right: 4, top: 10, bottom: 8 })
+                .padding({ left: 6, right: 6, top: 10, bottom: 8 })
+                .onAreaChange((_old: Area, area: Area) => {
+                  this.wave.record('plg:hdr:' + g.profile, area);
+                })
+                .animation(null)
+                .opacity(this.listEntered ? 1 : 0)
+                .animation(this.listEntered
+                  ? Motion.bloomHeaderOpacityAnimByDist(
+                    this.wave.distanceOf('plg:hdr:' + g.profile, g.headerFallbackVp),
+                    this.motionMode,
+                    this.listBaseDelay)
+                  : null)
+                .scale({
+                  x: this.listEntered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
+                  y: this.listEntered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
+                  centerX: '0%',
+                  centerY: '50%'
+                })
+                .animation(this.listEntered
+                  ? Motion.bloomHeaderScaleAnimByDist(
+                    this.wave.distanceOf('plg:hdr:' + g.profile, g.headerFallbackVp),
+                    this.motionMode,
+                    this.listBaseDelay)
+                  : null)
 
                 ForEach(g.items, (it: PluginItemVm) => {
                   Row() {
+                    CardIcon({
+                      symbol: $r('sys.symbol.puzzle_fill'),
+                      entered: this.listEntered,
+                      distanceVp: this.wave.distanceOf(it.waveKey, it.fallbackDistVp),
+                      baseDelay: this.listBaseDelay
+                    })
+                    .margin({ right: 12 })
+
                     Column() {
                       Text(it.shortLabel)
-                        .fontSize(Tokens.fsBody)
+                        .fontSize(Tokens.fsBodyLg)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Tokens.fg)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       Text(it.subLabel)
-                        .fontSize(Tokens.fsCaption)
+                        .fontSize(Tokens.fsFoot)
                         .fontColor(Tokens.dim2)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .margin({ top: 3 })
+                        .margin({ top: 2 })
                     }
                     .alignItems(HorizontalAlign.Start)
                     .layoutWeight(1)
@@ -309,13 +398,37 @@ export struct PluginsView {
                       })
                   }
                   .width('100%')
-                  .padding({ left: 14, right: 12, top: 11, bottom: 11 })
-                  .margin({ bottom: 8 })
+                  .padding({ left: 16, right: 14, top: 12, bottom: 12 })
+                  .margin({ bottom: 9 })
                   .backgroundColor(Mat.cardBg(this.hdsOn))
-                  .borderRadius(Tokens.rMd)
+                  .borderRadius(Tokens.rRow)
                   .border(Mat.cardBorder(this.hdsOn))
-                  .shadow(Mat.cardShadow(this.hdsOn))
+                  .shadow(Mat.rowShadow(this.hdsOn))
+                  .clip(true)
                   .alignItems(VerticalAlign.Center)
+                  .onAreaChange((_old: Area, area: Area) => {
+                    this.wave.record(it.waveKey, area);
+                  })
+                  .animation(null)
+                  .opacity(this.listEntered ? 1 : 0)
+                  .animation(this.listEntered
+                    ? Motion.bloomOpacityAnimByDist(
+                      this.wave.distanceOf(it.waveKey, it.fallbackDistVp),
+                      this.motionMode,
+                      this.listBaseDelay)
+                    : null)
+                  .scale({
+                    x: this.listEntered ? 1 : Motion.BLOOM_SCALE_START,
+                    y: this.listEntered ? 1 : Motion.BLOOM_SCALE_START,
+                    centerX: '50%',
+                    centerY: '50%'
+                  })
+                  .animation(this.listEntered
+                    ? Motion.bloomScaleAnimByDist(
+                      this.wave.distanceOf(it.waveKey, it.fallbackDistVp),
+                      this.motionMode,
+                      this.listBaseDelay)
+                    : null)
                 }, (it: PluginItemVm) => it.key)
               }
               .width('100%')

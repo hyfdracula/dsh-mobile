@@ -25,7 +25,7 @@ import {
   buildSessionRowModels, buildWsOptions, collectGroupLabels,
   collectRecentWsChoices, normCwdKey, plainPreview, readCachedBackends, readCachedPreviews,
   readCachedSessionRows, readListViewPrefs,
-  resolveBaseCwd, sigOfSessionRows, tidyCwd, writeCachedBackends, writeCachedPreviews,
+  resolveBaseCwd, sanitizeSessionRows, sigOfSessionRows, tidyCwd, writeCachedBackends, writeCachedPreviews,
   writeCachedSessionRows, writeListViewPrefs, wsLeafName
 } from './session/SessionModels';
 import { SessionTile } from './session/SessionTile';
@@ -464,7 +464,8 @@ export struct SessionList {
     }, remain + 28);
   }
 
-  private applyFetchedRows(fetched: SessionRow[], animatedDiff: boolean = false): void {
+  private applyFetchedRows(fetchedRaw: SessionRow[], animatedDiff: boolean = false): void {
+    const fetched: SessionRow[] = sanitizeSessionRows(fetchedRaw);
     const sig: string = sigOfSessionRows(fetched) + '|arch=' + (this.archivedView ? '1' : '0');
     this.allRows = fetched;
     if (!this.archivedView && fetched.length > 0) {

@@ -1,10 +1,11 @@
 import { Api } from '../../common/Api';
+import { CardIcon } from '../../common/CardIcon';
 import { copyText } from '../../common/Clipboard';
 import { envLine, setNotifyPref } from '../../common/Feedback';
 import { Haptics } from '../../common/Haptics';
 import { LinkLog } from '../../common/LinkLog';
 import { Mat } from '../../common/Mat';
-import { Motion, MOTION_VIVID } from '../../common/Motion';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../../common/Motion';
 import { Net } from '../../common/Net';
 import { PickerOption, PopupPicker } from '../../common/PopupPicker';
 import { Tokens } from '../../common/Tokens';
@@ -41,12 +42,31 @@ export struct FeedbackSubmitView {
   onSubmit: () => void = () => {};
 
   @State private logCount: number = 0;
+  @State private entered: boolean = true;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  private enterTimer: number = -1;
+  private wave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
     this.logCount = LinkLog.count();
+    if (Motion.isFlagship(this.motionMode) && !Motion.isEnterSuppressed()) {
+      this.entered = false;
+      this.enterTimer = setTimeout(() => {
+        this.enterTimer = -1;
+        this.entered = true;
+      }, 24);
+    } else {
+      this.entered = true;
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.enterTimer >= 0) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = -1;
+    }
   }
 
   private countOf(targetKind: string): number {
@@ -117,6 +137,13 @@ export struct FeedbackSubmitView {
   build() {
     Column() {
       Row() {
+        CardIcon({
+          symbol: $r('sys.symbol.list_bullet'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('sub:kind', 0)
+        })
+        .margin({ right: 12 })
+
         Text('反馈类型')
           .fontSize(Tokens.fsBodyLg)
           .fontColor(Tokens.fg)
@@ -134,14 +161,51 @@ export struct FeedbackSubmitView {
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .borderRadius(Tokens.rCard)
+      .borderRadius(Tokens.rRow)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .border(Mat.cardBorder(this.hdsOn))
-      .shadow(Mat.cardShadow(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
+      .clip(true)
       .alignItems(VerticalAlign.Center)
-      .transition(Motion.bloomCard(0, this.motionMode))
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:kind', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:kind', 0), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:kind', 0), this.motionMode)
+        : null)
 
-      Column() {
+      Column({ space: 10 }) {
+        Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.square_and_pencil'),
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('sub:body', 84)
+          })
+          .margin({ right: 12 })
+
+          Text('问题描述')
+            .fontSize(Tokens.fsBodyLg)
+            .fontColor(Tokens.fg)
+            .layoutWeight(1)
+
+          Text(String(this.text.length) + ' / 10000')
+            .fontSize(Tokens.fsCaption)
+            .fontColor(this.text.length > 10000 ? Tokens.err : Tokens.dim2)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
         TextArea({
           placeholder: '请描述发生了什么：在哪一步、看到什么提示、期待什么结果。第一行会自动作为工单标题。',
           text: this.text
@@ -151,35 +215,64 @@ export struct FeedbackSubmitView {
           .placeholderColor(Tokens.dim2)
           .lineHeight(21)
           .padding(12)
-          .backgroundColor(Mat.cardBg(this.hdsOn))
-          .borderRadius(Tokens.rCard)
-          .border(Mat.cardBorder(this.hdsOn))
-          .shadow(Mat.cardShadow(this.hdsOn))
-          .constraintSize({ minHeight: 136, maxHeight: 240 })
+          .backgroundColor(Mat.subCardBg(this.hdsOn))
+          .borderRadius(Tokens.rInput)
+          .border(Mat.subCardBorder(this.hdsOn))
+          .constraintSize({ minHeight: 132, maxHeight: 236 })
           .barState(BarState.Auto)
-          .margin({ top: 12 })
           .onChange((v: string) => {
             this.text = v;
           })
-
-        Row() {
-          Blank()
-          Text(String(this.text.length) + ' / 10000')
-            .fontSize(Tokens.fsCaption)
-            .fontColor(this.text.length > 10000 ? Tokens.err : Tokens.dim2)
-        }
-        .width('100%')
-        .margin({ top: 4, bottom: 14 })
       }
       .width('100%')
-      .transition(Motion.bloomCard(1, this.motionMode))
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+      .margin({ top: 10, bottom: 14 })
+      .borderRadius(Tokens.rRow)
+      .backgroundColor(Mat.cardBg(this.hdsOn))
+      .border(Mat.cardBorder(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
+      .clip(true)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:body', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:body', 84), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:body', 84), this.motionMode)
+        : null)
 
       Text('附件（可选）')
         .fontSize(Tokens.fsCaption)
         .fontColor(Tokens.dim2)
         .letterSpacing(1.4)
         .width('100%')
-        .margin({ left: 4, bottom: 8 })
+        .margin({ left: 6, bottom: 8 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('hdr:attach', area);
+        })
+        .animation(null)
+        .opacity(this.entered ? 1 : 0)
+        .animation(this.entered
+          ? Motion.bloomHeaderOpacityAnimByDist(this.wave.distanceOf('hdr:attach', 274), this.motionMode)
+          : null)
+        .scale({
+          x: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
+          y: this.entered ? 1 : Motion.BLOOM_HEADER_SCALE_START,
+          centerX: '0%',
+          centerY: '50%'
+        })
+        .animation(this.entered
+          ? Motion.bloomHeaderScaleAnimByDist(this.wave.distanceOf('hdr:attach', 274), this.motionMode)
+          : null)
 
       Flex({ wrap: FlexWrap.Wrap }) {
         this.attachBtn('添加截图', 'screenshot', () => {
@@ -193,6 +286,23 @@ export struct FeedbackSubmitView {
         })
       }
       .width('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:attach', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:attach', 316), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:attach', 316), this.motionMode)
+        : null)
 
       if (this.pend.length > 0) {
         Column() {
@@ -228,12 +338,20 @@ export struct FeedbackSubmitView {
         .padding({ left: 12, right: 12, top: 6, bottom: 6 })
         .margin({ top: 6 })
         .backgroundColor(Mat.cardBg(this.hdsOn))
-        .borderRadius(Tokens.rMd)
+        .borderRadius(Tokens.rRow)
         .border(Mat.cardBorder(this.hdsOn))
+        .shadow(Mat.rowShadow(this.hdsOn))
       }
 
       Column() {
         Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.info_circle_fill'),
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('sub:env', 392)
+          })
+          .margin({ right: 12 })
+
           Text('运行环境')
             .fontSize(Tokens.fsBodyLg)
             .fontColor(Tokens.fg)
@@ -250,7 +368,7 @@ export struct FeedbackSubmitView {
           .fontColor(Tokens.dim)
           .lineHeight(16)
           .width('100%')
-          .margin({ top: 6 })
+          .margin({ top: 8 })
 
         Text('不含账号、对话正文、访问令牌与本地私人文件。')
           .fontSize(Tokens.fsCaption)
@@ -272,13 +390,30 @@ export struct FeedbackSubmitView {
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding(14)
-      .margin({ top: 14 })
-      .borderRadius(Tokens.rCard)
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .margin({ top: 12 })
+      .borderRadius(Tokens.rRow)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .border(Mat.cardBorder(this.hdsOn))
-      .shadow(Mat.cardShadow(this.hdsOn))
-      .transition(Motion.bloomCard(2, this.motionMode))
+      .shadow(Mat.rowShadow(this.hdsOn))
+      .clip(true)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:env', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:env', 392), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:env', 392), this.motionMode)
+        : null)
 
       Column() {
         RowSwitch({
@@ -287,25 +422,49 @@ export struct FeedbackSubmitView {
             ? '已手动添加日志文件，提交时优先上传手动附件'
             : ('当前 ' + String(this.logCount) + ' 条记录 · 提交时自动上传，无需手动导出再导入'),
           value: this.autoAttachLog,
+          showIcon: true,
+          iconSymbol: $r('sys.symbol.doc_text_fill'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('sub:autolog', 524),
           onChanged: (on: boolean) => {
             this.autoAttachLog = on;
           }
         })
       }
       .width('100%')
-      .margin({ top: 10 })
-      .borderRadius(Tokens.rCard)
+      .margin({ top: 9 })
+      .borderRadius(Tokens.rRow)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .border(Mat.cardBorder(this.hdsOn))
-      .shadow(Mat.cardShadow(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
       .clip(true)
-      .transition(Motion.bloomCard(3, this.motionMode))
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:autolog', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:autolog', 524), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:autolog', 524), this.motionMode)
+        : null)
 
       Column() {
         RowSwitch({
           title: '工单有新动态时通知我',
           hint: '开发者回复或工单状态更新时发送提醒',
           value: this.notifyOn,
+          showIcon: true,
+          iconSymbol: $r('sys.symbol.bell_fill'),
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('sub:notify', 604),
           onChanged: (on: boolean) => {
             this.notifyOn = on;
             setNotifyPref(on);
@@ -313,16 +472,39 @@ export struct FeedbackSubmitView {
         })
       }
       .width('100%')
-      .margin({ top: 10 })
-      .borderRadius(Tokens.rCard)
+      .margin({ top: 9 })
+      .borderRadius(Tokens.rRow)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .border(Mat.cardBorder(this.hdsOn))
-      .shadow(Mat.cardShadow(this.hdsOn))
+      .shadow(Mat.rowShadow(this.hdsOn))
       .clip(true)
-      .transition(Motion.bloomCard(4, this.motionMode))
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:notify', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:notify', 604), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:notify', 604), this.motionMode)
+        : null)
 
       Column() {
         Row() {
+          CardIcon({
+            symbol: $r('sys.symbol.person_2_fill'),
+            entered: this.entered,
+            distanceVp: this.wave.distanceOf('sub:contact', 684)
+          })
+          .margin({ right: 12 })
+
           Text('联系方式')
             .fontSize(Tokens.fsBodyLg)
             .fontColor(Tokens.fg)
@@ -345,7 +527,7 @@ export struct FeedbackSubmitView {
           .backgroundColor(Mat.subCardBg(this.hdsOn))
           .border(Mat.subCardBorder(this.hdsOn))
           .borderRadius(Tokens.rInput)
-          .margin({ top: 8 })
+          .margin({ top: 10 })
           .onEditChange((editing: boolean) => {
             if (editing) {
               this.onBottomFieldFocus();
@@ -357,13 +539,30 @@ export struct FeedbackSubmitView {
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding(14)
-      .margin({ top: 10 })
-      .borderRadius(Tokens.rCard)
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .margin({ top: 9 })
+      .borderRadius(Tokens.rRow)
       .backgroundColor(Mat.cardBg(this.hdsOn))
       .border(Mat.cardBorder(this.hdsOn))
-      .shadow(Mat.cardShadow(this.hdsOn))
-      .transition(Motion.bloomCard(5, this.motionMode))
+      .shadow(Mat.rowShadow(this.hdsOn))
+      .clip(true)
+      .onAreaChange((_old: Area, area: Area) => {
+        this.wave.record('sub:contact', area);
+      })
+      .animation(null)
+      .opacity(this.entered ? 1 : 0)
+      .animation(this.entered
+        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:contact', 684), this.motionMode)
+        : null)
+      .scale({
+        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+        centerX: '50%',
+        centerY: '50%'
+      })
+      .animation(this.entered
+        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:contact', 684), this.motionMode)
+        : null)
 
       if (this.err !== '') {
         Text(this.err)
@@ -391,6 +590,23 @@ export struct FeedbackSubmitView {
         .backgroundColor(this.busy ? Tokens.surface3 : Tokens.accentStrong)
         .margin({ top: 16 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .onAreaChange((_old: Area, area: Area) => {
+          this.wave.record('sub:btn', area);
+        })
+        .animation(null)
+        .opacity(this.entered ? 1 : 0)
+        .animation(this.entered
+          ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('sub:btn', 780), this.motionMode)
+          : null)
+        .scale({
+          x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+          y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+          centerX: '50%',
+          centerY: '50%'
+        })
+        .animation(this.entered
+          ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('sub:btn', 780), this.motionMode)
+          : null)
         .onClick(() => {
           if (!this.busy) {
             Haptics.confirm();

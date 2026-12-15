@@ -26,6 +26,8 @@ export struct ConnectForm {
   @Prop stageIdx: number = 0;
   @Prop stageDetail: string = '';
   @Prop elapsedSec: number = 0;
+  @Prop entered: boolean = true;
+  @Prop distanceVp: number = 120;
   onSave: () => void = () => {};
   onRePair?: () => void;
 
@@ -74,6 +76,28 @@ export struct ConnectForm {
 
   build() {
     Column() {
+      Row({ space: 12 }) {
+        CardIcon({
+          symbol: $r('sys.symbol.key_shield_fill'),
+          entered: this.entered,
+          distanceVp: this.distanceVp
+        })
+        Column({ space: 2 }) {
+          Text('连接凭据配置')
+            .fontSize(Tokens.fsBodyLg)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Tokens.fg)
+          Text('修改后将自动重新探测连通性并校验访问令牌')
+            .fontSize(Tokens.fsCaption)
+            .fontColor(Tokens.dim2)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .margin({ bottom: 14 })
+
       Text('地址')
         .fontSize(Tokens.fsFoot)
         .fontColor(Tokens.dim)
@@ -306,6 +330,8 @@ export struct ConnectAddressPanel {
           stageIdx: this.stageIdx,
           stageDetail: this.stageDetail,
           elapsedSec: this.elapsedSec,
+          entered: this.entered,
+          distanceVp: this.wave.distanceOf('addr:form', 120),
           onSave: (): void => {
             this.onSave();
           },

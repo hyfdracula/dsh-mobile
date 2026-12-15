@@ -1,8 +1,10 @@
 import { isLanUrl } from '../common/ApiUtil';
+import { CardIcon } from '../common/CardIcon';
 import { ago } from '../common/Format';
 import { Haptics } from '../common/Haptics';
 import { Machine, Machines } from '../common/Machines';
 import { Mat } from '../common/Mat';
+import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
 
 /**
@@ -13,9 +15,12 @@ import { Tokens } from '../common/Tokens';
  */
 @Component
 export struct MachineList {
+  @Prop entered: boolean = true;
+  wave: BloomWaveTracker = new BloomWaveTracker();
   @StorageLink('machinesVer') ver: number = 0;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   onPick: (id: string) => void = () => {};
   onRemove: (id: string) => void = () => {};
   onRename: (id: string, name: string) => void = () => {};
@@ -90,8 +95,15 @@ export struct MachineList {
   }
 
   @Builder
-  row(m: Machine) {
+  row(m: Machine, idx: number) {
     Row() {
+      CardIcon({
+        symbol: $r('sys.symbol.display'),
+        entered: this.entered,
+        distanceVp: this.wave.distanceOf('mach:' + m.id, 56 + idx * 82)
+      })
+      .margin({ right: 12 })
+
       Column() {
         Row() {
           Text(m.name)
@@ -167,7 +179,8 @@ export struct MachineList {
       }
     }
     .width('100%')
-    .padding({ left: 14, right: 8, top: 11, bottom: 11 })
+    .padding({ left: 16, right: 10, top: 12, bottom: 12 })
+    .alignItems(VerticalAlign.Center)
     .borderRadius(Tokens.rRow)
     .backgroundColor(m.id === Machines.activeId() ? Tokens.accentSoft : Mat.cardBg(this.hdsOn))
     .border({
@@ -175,8 +188,26 @@ export struct MachineList {
       color: m.id === Machines.activeId() ? Tokens.accent : Mat.cardBorderColor(this.hdsOn)
     })
     .shadow(Mat.rowShadow(this.hdsOn))
+    .clip(true)
     .margin({ bottom: 9 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+    .onAreaChange((_old: Area, area: Area) => {
+      this.wave.record('mach:' + m.id, area);
+    })
+    .animation(null)
+    .opacity(this.entered ? 1 : 0)
+    .animation(this.entered
+      ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('mach:' + m.id, 56 + idx * 82), this.motionMode)
+      : null)
+    .scale({
+      x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+      y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+      centerX: '50%',
+      centerY: '50%'
+    })
+    .animation(this.entered
+      ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('mach:' + m.id, 56 + idx * 82), this.motionMode)
+      : null)
     .onClick(() => {
       Haptics.tap();
       this.onPick(m.id);
@@ -186,8 +217,8 @@ export struct MachineList {
 
   build() {
     Column() {
-      ForEach(Machines.list(), (m: Machine) => {
-        this.row(m)
+      ForEach(Machines.list(), (m: Machine, idx: number) => {
+        this.row(m, idx)
       }, (m: Machine) => this.rowKey(m))
     }
     .width('100%')

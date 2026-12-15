@@ -445,47 +445,33 @@ export struct ConnectPanel {
 
   build() {
     Column() {
-      // 1. 多电脑管理
+      // 1. 多电脑管理（内部逐台电脑独立卡片，共享同一空间波纹追踪器）
       this.sectionTitle('电脑', 6, 'hdr:machines', 0)
-      Column() {
-        MachineList({
-          onPick: (id: string) => {
-            this.onPickMachine(id);
-            Toast.ok('已切换电脑');
-          },
-          onRemove: (id: string) => {
-            this.confirmRemoveMachine(id);
-          },
-          onRename: (id: string, name: string) => {
-            this.renameId = id;
-            this.renameName = name;
-            this.renameErr = '';
-            this.renameOn = true;
-          }
-        })
-      }
-      .width('100%')
-      .onAreaChange((_old: Area, area: Area) => {
-        this.wave.record('conn:machines', area);
+      MachineList({
+        entered: this.entered,
+        wave: this.wave,
+        onPick: (id: string) => {
+          this.onPickMachine(id);
+          Toast.ok('已切换电脑');
+        },
+        onRemove: (id: string) => {
+          this.confirmRemoveMachine(id);
+        },
+        onRename: (id: string, name: string) => {
+          this.renameId = id;
+          this.renameName = name;
+          this.renameErr = '';
+          this.renameOn = true;
+        }
       })
-      .animation(null)
-      .opacity(this.entered ? 1 : 0)
-      .animation(this.entered
-        ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('conn:machines', 56), this.motionMode)
-        : null)
-      .scale({
-        x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
-        centerX: '50%',
-        centerY: '50%'
-      })
-      .animation(this.entered
-        ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('conn:machines', 56), this.motionMode)
-        : null)
-      .bindSheet($$this.renameOn, this.renameMachineSheet(),
-        Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
-          this.renameOn = false;
-        }, true, true))
+
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.renameOn, this.renameMachineSheet(),
+          Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
+            this.renameOn = false;
+          }, true, true))
 
       // 精简醒目的添加电脑入口区：主按钮一键扫码/粘贴令牌，下方并列手动添加与首次配对引导，消除顶栏与多芯片重复
       Column({ space: 8 }) {
@@ -582,10 +568,14 @@ export struct ConnectPanel {
       .animation(this.entered
         ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('conn:chips', 136), this.motionMode)
         : null)
-      .bindSheet($$this.addOn, this.addMachineSheet(),
-        Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
-          this.addOn = false;
-        }, true, true))
+
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.addOn, this.addMachineSheet(),
+          Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
+            this.addOn = false;
+          }, true, true))
 
       // 2. 网络与地址（逐条独立卡片；地址与令牌输入框收进二级菜单「连接地址与外网」）
       this.sectionTitle('网络与连接地址', 16, 'hdr:net', 176)

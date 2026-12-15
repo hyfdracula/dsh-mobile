@@ -26,14 +26,17 @@ import {
   withSessionLock,
 } from '../outbox.ts'
 import {
+  modelOf,
   normalizeAskAnswers,
   normalizeCatalog,
   planOf,
   presetCurrent,
   presetRows,
   projectSessions,
+  readSessionProjections,
   rowsOf,
   type ContextUsage,
+  type ModelRef,
   type PlanState,
   type SessionRow,
 } from '../projections.ts'
@@ -44,11 +47,17 @@ import {
   applyCompactMode,
   findSessionFile,
   historyOf,
+  historyOfEvents,
+  plainPreview,
   previewOf,
+  rawEventsJsonl,
   rawSessionJsonl,
   teamOf,
+  teamOfEvents,
   zstdDecompressSync,
   type ChatMessage,
+  type HistoryResult,
+  type TeamSnapshot,
 } from '../transcript.ts'
 
 export interface SessionRouteDeps {
@@ -111,6 +120,24 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
   const activeStreamClosers = new Set<() => void>()
 
   /**
+   * 解包 `resolveAgent` 返回值：DSH 0.3.0+ 返回 `{ agent } | { error }` 联合对象，
+   * 0.2.x 可能直接返回 `Agent` 实例；命中 `{ error }` 时返回 `null` 防止误传包装体。
+   */
+  const unwrapResolvedAgent = (raw: unknown): any => {
+    if (raw === null || raw === undefined) return null
+    if (typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>
+      if ('agent' in obj) {
+        return obj.agent ?? null
+      }
+      if ('error' in obj && !('session' in obj)) {
+        return null
+      }
+    }
+    return raw
+  }
+
+  /**
    * 优先读取内存中已存活的 agent；若是冷会话则自动调用 `sessionController.resolveAgent(sid)` 唤醒，
    * 彻底消除手机端操作冷会话时的 404/503 错误。
    */
@@ -127,11 +154,11 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
     const ctl = deps.controller()
     if (ctl && typeof ctl.resolveAgent === 'function') {
       try {
-        const resolved = await Promise.resolve(ctl.resolveAgent(sid))
+        const resolved = unwrapResolvedAgent(await Promise.resolve(ctl.resolveAgent(sid)))
         if (resolved !== null && resolved !== undefined) return resolved
       } catch {
         try {
-          const resolved = await Promise.resolve(ctl.resolveAgent({ sessionId: sid }))
+          const resolved = unwrapResolvedAgent(await Promise.resolve(ctl.resolveAgent({ sessionId: sid })))
           if (resolved !== null && resolved !== undefined) return resolved
         } catch {
           // fall through
@@ -140,7 +167,7 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
     }
     if (agents !== null && typeof agents.resolve === 'function') {
       try {
-        const resolved = await Promise.resolve(agents.resolve(sid))
+        const resolved = unwrapResolvedAgent(await Promise.resolve(agents.resolve(sid)))
         if (resolved !== null && resolved !== undefined) return resolved
       } catch {
         // fall through
@@ -184,14 +211,101 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       const registry = deps.service('sessionProjections')
       const sessions = deps.service('sessions')
       const liveSession = sessions !== null && typeof sessions.get === 'function' ? sessions.get(sid) : undefined
-      if (registry !== null && liveSession !== undefined && typeof registry.snapshot === 'function') {
-        const snap = registry.snapshot(liveSession) as { values?: Record<string, unknown> } | undefined
-        return planOf(snap?.values)
+      const snap = readSessionProjections(registry, liveSession)
+      if (snap !== undefined) {
+        return planOf(snap.values)
       }
     } catch {
       // ignore
     }
     return { active: false, pending: false }
+  }
+
+  const hasControllerHistory = (ctl: any): boolean =>
+    Boolean(ctl && (typeof ctl.events === 'function' || typeof ctl.page === 'function'))
+
+  /**
+   * 通过 DSH `sessionController.events()`（或弃用的 `page()`）按页读取会话事件记录：
+   * 当宿主启用可选 SQLite 持久化（无 `session.v4.jsonl.zstd` 磁盘文件）或 Node 缺少 zstd 时作为透明回退。
+   */
+  const fetchControllerEventRecords = async (
+    sessionId: string,
+    ctl: any,
+    maxPages = 4,
+    maxMessages = 200,
+  ): Promise<unknown[] | null> => {
+    const fetchFn = ctl && typeof ctl.events === 'function'
+      ? (req: unknown, signal: AbortSignal) => ctl.events(req, signal)
+      : ctl && typeof ctl.page === 'function'
+        ? (req: unknown, signal: AbortSignal) => ctl.page(req, signal)
+        : null
+    if (fetchFn === null) return null
+
+    const collected: Record<string, unknown>[] = []
+    const seenSeq = new Set<number>()
+    let beforeSeq: number | undefined
+    try {
+      for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+        const req: Record<string, unknown> = {
+          address: { kind: 'session', sessionId },
+          maxMessages,
+        }
+        if (beforeSeq !== undefined) req.beforeSeq = beforeSeq
+        const page = await Promise.resolve(fetchFn(req, AbortSignal.timeout(8000))) as {
+          records?: unknown[]
+          hasMore?: boolean
+        } | null
+        const records = Array.isArray(page?.records) ? page.records : []
+        if (records.length === 0) break
+        let minSeq = Number.POSITIVE_INFINITY
+        for (const rec of records) {
+          if (rec === null || typeof rec !== 'object') continue
+          const obj = rec as Record<string, unknown>
+          const ev = (obj.event !== null && typeof obj.event === 'object')
+            ? (obj.event as Record<string, unknown>)
+            : obj
+          const seq = Number(ev.seq)
+          if (Number.isFinite(seq) && seq >= 0) {
+            if (seq < minSeq) minSeq = seq
+            if (seenSeq.has(seq)) continue
+            seenSeq.add(seq)
+          }
+          collected.push(ev)
+        }
+        if (page?.hasMore !== true || !Number.isFinite(minSeq) || minSeq <= 0) break
+        beforeSeq = minSeq
+      }
+      collected.sort((a, b) => (Number(a.seq ?? 0) || 0) - (Number(b.seq ?? 0) || 0))
+      return collected
+    } catch {
+      return null
+    }
+  }
+
+  /** 优先走零开销 JSONL 增量缓存，缺失时自动回退至 `sessionController.events()`（兼容 SQLite 存储）。 */
+  const loadSessionHistory = async (sessionId: string, ctl: any): Promise<HistoryResult | null> => {
+    if (zstdDecompressSync !== undefined) {
+      const file = findSessionFile(sessionId)
+      if (file !== null) {
+        return historyOf(file)
+      }
+    }
+    const records = await fetchControllerEventRecords(sessionId, ctl, 4, 200)
+    if (records === null) return null
+    return historyOfEvents(records)
+  }
+
+  /** 优先读取 JSONL 缓存中的 AgentTeams 快照，缺失时回退至 `sessionController.events()`。 */
+  const loadSessionTeam = async (sessionId: string, ctl: any): Promise<TeamSnapshot | null> => {
+    if (zstdDecompressSync !== undefined) {
+      const file = findSessionFile(sessionId)
+      if (file !== null) {
+        return teamOf(file)
+      }
+    }
+    const records = await fetchControllerEventRecords(sessionId, ctl, 4, 200)
+    if (records === null) return null
+    return teamOfEvents(records)
   }
 
   const disposeStreams = (): void => {
@@ -268,31 +382,28 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         let histBuckets: ContextRawBuckets | null = null
         let histModel = ''
 
-        if (zstdDecompressSync !== undefined) {
-          const file = findSessionFile(sessionId)
-          if (file !== null) {
-            try {
-              const hist = historyOf(file)
-              all = hist.messages
-              lastTurn = hist.lastTurn
-              lastErr = hist.lastErr
-              byteOffset = hist.byteOffset
-              tasks = hist.tasks
-              histContext = hist.context
-              histBuckets = hist.contextBuckets
-              histModel = hist.contextModel
-              total = all.length
-              firstSeq = all.length > 0 ? (all[0]?.seq ?? 0) : 0
-            } catch {
-              // 会话文件正在创建或暂不可读。
-            }
+        const ctl = deps.controller()
+        try {
+          const hist = await loadSessionHistory(sessionId, ctl)
+          if (hist !== null) {
+            all = hist.messages
+            lastTurn = hist.lastTurn
+            lastErr = hist.lastErr
+            byteOffset = hist.byteOffset
+            tasks = hist.tasks
+            histContext = hist.context
+            histBuckets = hist.contextBuckets
+            histModel = hist.contextModel
+            total = all.length
+            firstSeq = all.length > 0 ? (all[0]?.seq ?? 0) : 0
           }
+        } catch {
+          // 会话日志正在创建或暂不可读。
         }
 
         let running = false
         let context: ContextUsage | null = null
         let projectedPlan: PlanState | undefined
-        const ctl = deps.controller()
         let listed: unknown = []
         if (ctl && typeof ctl.list === 'function') {
           try {
@@ -507,12 +618,30 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
           continue
         }
         const file = findSessionFile(id)
-        if (file === null) continue
-        try {
-          const one = previewOf(file)
-          if (one.preview !== '') previews.push({ id, preview: one.preview, count: one.count })
-        } catch {
-          // 跳过不可读的会话日志。
+        if (file !== null) {
+          try {
+            const one = previewOf(file)
+            if (one.preview !== '') previews.push({ id, preview: one.preview, count: one.count })
+          } catch {
+            // 跳过不可读的会话日志。
+          }
+          continue
+        }
+        const ctl = deps.controller()
+        if (hasControllerHistory(ctl)) {
+          try {
+            const records = await fetchControllerEventRecords(id, ctl, 1, 6)
+            if (records !== null && records.length > 0) {
+              const hist = historyOfEvents(records)
+              const last = hist.messages.length > 0 ? hist.messages[hist.messages.length - 1] : undefined
+              const preview = plainPreview(last?.text ?? '')
+              if (preview !== '') {
+                previews.push({ id, preview, count: hist.messages.length })
+              }
+            }
+          } catch {
+            // 跳过不可读的 SQLite 会话预览。
+          }
         }
       }
       send(res, 200, { ok: true, previews })
@@ -657,12 +786,13 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
     const historyMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(path)
     if (historyMatch !== null && method === 'GET') {
       const sessionId = decodeURIComponent(historyMatch[1] as string)
-      if (zstdDecompressSync === undefined) {
+      const ctl = deps.controller()
+      if (zstdDecompressSync === undefined && !hasControllerHistory(ctl)) {
         send(res, 501, { error: 'this Node build has no zstd support' })
         return true
       }
-      const file = findSessionFile(sessionId)
-      if (file === null) {
+      const hist = await loadSessionHistory(sessionId, ctl)
+      if (hist === null) {
         send(res, 404, { error: 'session log not found', sessionId })
         return true
       }
@@ -683,12 +813,11 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         context: histContext,
         contextBuckets,
         contextModel,
-      } = historyOf(file)
+      } = hist
       let tokens = stats.tokens
       let running = false
       let context: ContextUsage | null = null
       let projectedPlan: PlanState | undefined
-      const ctl = deps.controller()
       let listed: unknown = []
       if (ctl && typeof ctl.list === 'function') {
         try {
@@ -762,12 +891,45 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
     }
 
     if (path === '/api/models' && method === 'GET') {
+      const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+      const modelCtl = deps.service('modelController')
       const ctl = deps.controller()
-      if (!ctl || typeof ctl.modelCatalog !== 'function') {
-        send(res, 503, { error: 'sessionController.modelCatalog unavailable' })
+
+      // DSH 0.3.0+ 将模型目录迁移至 `modelController.catalog()`（独立于单会话）；
+      // 保留 `sessionController.modelCatalog` 回退以无缝兼容 DSH 0.2.x。
+      if (modelCtl !== null && typeof modelCtl.catalog === 'function') {
+        let sessionCurrent: ModelRef | null = null
+        if (sessionId !== '') {
+          try {
+            const sessions = deps.service('sessions')
+            const registry = deps.service('sessionProjections')
+            const liveSession = sessions !== null && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined
+            const snap = readSessionProjections(registry, liveSession)
+            if (snap !== undefined) {
+              sessionCurrent = modelOf(snap.values)
+            }
+          } catch {
+            // fall through to session list
+          }
+          if (sessionCurrent === null && ctl && typeof ctl.list === 'function') {
+            try {
+              const listed = await Promise.resolve(ctl.list({}, AbortSignal.timeout(5000)))
+              const row = projectSessions(listed).find((r) => r.id === sessionId)
+              if (row?.model) sessionCurrent = row.model
+            } catch {
+              // keep deployment default
+            }
+          }
+        }
+        const catalog = await Promise.resolve(modelCtl.catalog())
+        send(res, 200, { ok: true, sessionId, catalog: normalizeCatalog(catalog, sessionCurrent) })
         return true
       }
-      const sessionId = url.searchParams.get('sessionId') ?? ''
+
+      if (!ctl || typeof ctl.modelCatalog !== 'function') {
+        send(res, 503, { error: 'modelController.catalog / sessionController.modelCatalog unavailable' })
+        return true
+      }
       if (sessionId === '') {
         send(res, 400, { error: 'sessionId is required' })
         return true
@@ -835,7 +997,12 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       const sessionId = decodeURIComponent(archiveMatch[1] as string)
       const ctl = deps.controller()
       const reg = deps.service('workspaceRegistry')
-      if (!(ctl && typeof ctl.archive === 'function') && !(reg && typeof reg.archiveSession === 'function')) {
+      const wc = deps.service('workspaceController')
+      if (
+        !(ctl && typeof ctl.archive === 'function')
+        && !(reg && typeof reg.archiveSession === 'function')
+        && !(wc && typeof wc.archiveSession === 'function')
+      ) {
         send(res, 503, { error: 'archiving is unavailable on this host' })
         return true
       }
@@ -844,7 +1011,11 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
           await Promise.resolve(ctl.archive({ sessionId, stopActivity }))
           return
         }
-        await Promise.resolve(reg.archiveSession(sessionId, { stopActivity }))
+        if (reg && typeof reg.archiveSession === 'function') {
+          await Promise.resolve(reg.archiveSession(sessionId, { stopActivity }))
+          return
+        }
+        await Promise.resolve(wc.archiveSession({ sessionId, stopActivity }))
       }
       let cancelledFirst = false
       let stoppedFirst = false
@@ -916,7 +1087,10 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         attempts.push({ who: 'workspaceRegistry.unarchiveSession', run: () => Promise.resolve(reg.unarchiveSession(sessionId)) })
       }
       if (wc && typeof wc.unarchiveSession === 'function') {
-        attempts.push({ who: 'workspaceController.unarchiveSession', run: () => Promise.resolve(wc.unarchiveSession(sessionId)) })
+        attempts.push({
+          who: 'workspaceController.unarchiveSession',
+          run: () => Promise.resolve(wc.unarchiveSession({ sessionId })),
+        })
       }
       if (attempts.length === 0) {
         send(res, 503, { error: 'unarchiving is unavailable on this host' })
@@ -944,8 +1118,10 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       const want = body.pinned === undefined ? true : body.pinned === true
       const ctl = deps.controller()
       const reg = deps.service('workspaceRegistry')
+      const wc = deps.service('workspaceController')
       const anyCtl = ctl as unknown as Record<string, ((arg: unknown) => unknown) | undefined> | null
       const anyReg = reg as unknown as Record<string, ((arg: unknown) => unknown) | undefined> | null
+      const anyWc = wc as unknown as Record<string, ((arg: unknown) => unknown) | undefined> | null
       const attempts: Array<{ who: string; run: () => Promise<unknown> }> = []
       const ctlFn = anyCtl === null ? undefined : anyCtl[want ? 'pin' : 'unpin']
       if (typeof ctlFn === 'function') {
@@ -959,6 +1135,13 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         attempts.push({
           who: `workspaceRegistry.${want ? 'pinSession' : 'unpinSession'}`,
           run: () => Promise.resolve(regFn.call(reg, sessionId)),
+        })
+      }
+      const wcFn = anyWc === null ? undefined : anyWc[want ? 'pinSession' : 'unpinSession']
+      if (typeof wcFn === 'function') {
+        attempts.push({
+          who: `workspaceController.${want ? 'pinSession' : 'unpinSession'}`,
+          run: () => Promise.resolve(wcFn.call(wc, { sessionId })),
         })
       }
       if (attempts.length === 0) {
@@ -1566,13 +1749,12 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
     const teamMatch = /^\/api\/sessions\/([^/]+)\/team$/.exec(path)
     if (teamMatch !== null && method === 'GET') {
       const sessionId = decodeURIComponent(teamMatch[1] as string)
-      const file = findSessionFile(sessionId)
-      if (file === null) {
-        send(res, 404, { error: 'session log not found' })
-        return true
-      }
       try {
-        const snap = teamOf(file)
+        const snap = await loadSessionTeam(sessionId, deps.controller())
+        if (snap === null) {
+          send(res, 404, { error: 'session log not found' })
+          return true
+        }
         send(res, 200, { ok: true, sessionId, ...snap })
       } catch (error) {
         send(res, 500, { error: `cannot read session log: ${String(error)}` })
@@ -2011,15 +2193,19 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         await Promise.resolve(sessionsSvc.flush(liveSession)).catch(() => undefined)
       }
 
-      const file = findSessionFile(sid)
+      const ctl = deps.controller()
+      const file = zstdDecompressSync !== undefined ? findSessionFile(sid) : null
+      let fallbackRecords: unknown[] | null = null
       if (file === null) {
-        send(res, 404, { error: 'session log not found', sessionId: sid })
-        return true
+        fallbackRecords = await fetchControllerEventRecords(sid, ctl, 8, 200)
+        if (fallbackRecords === null) {
+          send(res, 404, { error: 'session log not found', sessionId: sid })
+          return true
+        }
       }
 
       let title = sid
       let cwd = ''
-      const ctl = deps.controller()
       if (ctl && typeof ctl.list === 'function') {
         try {
           const listed = await Promise.resolve(ctl.list({}, AbortSignal.timeout(5000)))
@@ -2034,7 +2220,7 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       }
 
       const exportedAt = new Date().toISOString()
-      const hist = historyOf(file)
+      const hist = file !== null ? historyOf(file) : historyOfEvents(fallbackRecords ?? [])
 
       // 优先尝试宿主可选导出包 `@deepseek-ai/dsh-session-log-export`，否则回退到内置渲染器。
       let markdown = ''
@@ -2076,7 +2262,7 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         return true
       }
 
-      const jsonl = rawSessionJsonl(file)
+      const jsonl = file !== null ? rawSessionJsonl(file) : rawEventsJsonl(fallbackRecords ?? [])
       const metaJson = buildExportMetaJson({
         sessionId: sid,
         title,

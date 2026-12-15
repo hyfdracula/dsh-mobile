@@ -1,4 +1,5 @@
 import { bundleManager } from '@kit.AbilityKit';
+import { CardIcon } from '../common/CardIcon';
 import { ChangelogEntry, filterChangelogEntries, isDevVersionName } from '../common/Changelog';
 import { Haptics } from '../common/Haptics';
 import { Mat } from '../common/Mat';
@@ -156,6 +157,16 @@ export struct ChangelogPanel {
     return Tokens.surface2;
   }
 
+  private entrySymbol(entry: ChangelogEntry): Resource {
+    if (this.currentVer !== '' && entry.version === this.currentVer) {
+      return $r('sys.symbol.wand_and_stars');
+    }
+    if (entry.channel === 'release') {
+      return $r('sys.symbol.checkmark_circle_fill');
+    }
+    return $r('sys.symbol.clock_fill');
+  }
+
   build() {
     Column() {
       Row({ space: 8 }) {
@@ -212,8 +223,15 @@ export struct ChangelogPanel {
       Column({ space: 10 }) {
         ForEach(this.visibleEntries(), (entry: ChangelogEntry, idx: number) => {
           Column() {
-            // 卡片头部：版本号 + 通道/当前标签 + 日期 + 折叠箭头
+            // 卡片头部：图标 + 版本号 + 通道/当前标签 + 日期 + 折叠箭头
             Row({ space: 8 }) {
+              CardIcon({
+                symbol: this.entrySymbol(entry),
+                entered: this.entered,
+                distanceVp: this.wave.distanceOf('ver:' + entry.version, 34 + idx * 82)
+              })
+              .margin({ right: 2 })
+
               Text(entry.version)
                 .fontSize(15 * this.textScale)
                 .fontWeight(FontWeight.Bold)

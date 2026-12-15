@@ -10,7 +10,7 @@ import type { BackendRegistry } from './backends/registry.ts'
 import type { BackendNotifyEvent } from './backends/types.ts'
 import { projectSessions, type SessionRow } from './projections.ts'
 import { PRESENCE_TTL_MS, pushTargets, record, removePushTarget } from './state.ts'
-import { findSessionFile, historyOf } from './transcript.ts'
+import { findSessionFile, historyOf, historyOfEvents, type HistoryResult } from './transcript.ts'
 
 export const DEFAULT_PUSH_RELAY = 'https://feedback.juo.de5.net'
 const POLL_MS = 3500
@@ -163,33 +163,88 @@ export class NotifyMonitor {
     return true
   }
 
+  private inspectTurnFromHistory(hist: HistoryResult): { turnKey: string; status: string; finishedAt: number; structuralOk: boolean } {
+    const tail = hist.messages.length > 0 ? hist.messages[hist.messages.length - 1] : undefined
+    if (!tail || tail.role !== 'assistant') {
+      return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+    }
+    // 严禁在工具执行中或空正文中间步骤触发完成通知
+    if (tail.tools && tail.tools.some((t) => t.status === 'run')) {
+      return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+    }
+    const status = hist.lastTurn || tail.turn?.status || ''
+    const isFailure = status === 'error' || status === 'interrupted'
+    if (!isFailure && tail.text.trim() === '') {
+      return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+    }
+    const finishedAt = tail.turn?.finishedAt || tail.time || 0
+    const seq = tail.seq ?? 0
+    if (status === '' && seq === 0) {
+      return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
+    }
+    const turnKey = `${status || 'done'}:${String(seq)}:${String(finishedAt)}`
+    return { turnKey, status: status || 'completed', finishedAt, structuralOk: true }
+  }
+
   private inspectDshTurn(sessionId: string): { turnKey: string; status: string; finishedAt: number; structuralOk: boolean } | null {
     const file = findSessionFile(sessionId)
     if (file === null) return null
     try {
-      const hist = historyOf(file)
-      const tail = hist.messages.length > 0 ? hist.messages[hist.messages.length - 1] : undefined
-      if (!tail || tail.role !== 'assistant') {
-        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
-      }
-      // 严禁在工具执行中或空正文中间步骤触发完成通知
-      if (tail.tools && tail.tools.some((t) => t.status === 'run')) {
-        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
-      }
-      const status = hist.lastTurn || tail.turn?.status || ''
-      const isFailure = status === 'error' || status === 'interrupted'
-      if (!isFailure && tail.text.trim() === '') {
-        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
-      }
-      const finishedAt = tail.turn?.finishedAt || tail.time || 0
-      const seq = tail.seq ?? 0
-      if (status === '' && seq === 0) {
-        return { turnKey: '', status: '', finishedAt: 0, structuralOk: false }
-      }
-      const turnKey = `${status || 'done'}:${String(seq)}:${String(finishedAt)}`
-      return { turnKey, status: status || 'completed', finishedAt, structuralOk: true }
+      return this.inspectTurnFromHistory(historyOf(file))
     } catch {
       return null
+    }
+  }
+
+  /** 无磁盘 JSONL 文件（如 DSH 0.3.0 启用 SQLite 持久化）时，通过 `ctl.events` 异步检查末尾回合状态。 */
+  private async inspectDshTurnViaController(
+    sessionId: string,
+    title: string,
+    allowDispatch: boolean,
+    stoppedRunning: boolean,
+  ): Promise<void> {
+    const ctl = this.deps.controller()
+    const fetchFn = ctl && typeof ctl.events === 'function'
+      ? (req: unknown, signal: AbortSignal) => ctl.events(req, signal)
+      : ctl && typeof ctl.page === 'function'
+        ? (req: unknown, signal: AbortSignal) => ctl.page(req, signal)
+        : null
+    if (fetchFn === null) return
+    try {
+      const page = await Promise.resolve(
+        fetchFn({ address: { kind: 'session', sessionId }, maxMessages: 6 }, AbortSignal.timeout(5000)),
+      ) as { records?: unknown[] } | null
+      const records = Array.isArray(page?.records) ? page.records : []
+      if (records.length === 0) return
+      const info = this.inspectTurnFromHistory(historyOfEvents(records))
+      if (!info.structuralOk) return
+      const tracked = this.tracked.get(sessionId)
+      const prevTurnId = tracked?.lastTurnId ?? ''
+      const genuinelyNew = (stoppedRunning || info.finishedAt >= this.gatewayStartedAt)
+        && info.turnKey !== prevTurnId
+        && this.lastNotifiedTurnKeyBySession.get(sessionId) !== info.turnKey
+      if (genuinelyNew) {
+        this.lastNotifiedTurnKeyBySession.set(sessionId, info.turnKey)
+        if (tracked !== undefined) {
+          this.setTracked(sessionId, {
+            ...tracked,
+            lastTurnId: info.turnKey,
+            lastTurnStatus: info.status,
+            lastDoneAt: Date.now(),
+          })
+        }
+        if (allowDispatch) {
+          void this.dispatchPush('done', sessionId, title, info.turnKey, info.status)
+        }
+      } else if (prevTurnId === '' && tracked !== undefined) {
+        this.setTracked(sessionId, {
+          ...tracked,
+          lastTurnId: info.turnKey,
+          lastTurnStatus: info.status,
+        })
+      }
+    } catch {
+      // 忽略暂不可读的冷会话。
     }
   }
 
@@ -224,7 +279,9 @@ export class NotifyMonitor {
         const fastTurnUpdated = prev !== undefined && !prev.running && !nowRunning && row.updatedAt > prev.updatedAt
         if (stoppedRunning || fastTurnUpdated) {
           const info = this.inspectDshTurn(row.id)
-          if (info !== null && info.structuralOk) {
+          if (info === null) {
+            void this.inspectDshTurnViaController(row.id, row.title, allowDispatch, stoppedRunning)
+          } else if (info.structuralOk) {
             const genuinelyNew = (stoppedRunning || info.finishedAt >= this.gatewayStartedAt) &&
               info.turnKey !== lastTurnId &&
               this.lastNotifiedTurnKeyBySession.get(row.id) !== info.turnKey

@@ -34,11 +34,12 @@ export interface ListViewPrefs {
 /**
  * 将服务端返回的 Markdown 摘要压成单行纯文本。
  */
-export function plainPreview(text: string): string {
-  if (text === '') {
+export function plainPreview(text: string | undefined): string {
+  const safe: string = typeof text === 'string' ? text : '';
+  if (safe === '') {
     return '';
   }
-  return text
+  return safe
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
@@ -52,11 +53,60 @@ export function plainPreview(text: string): string {
 }
 
 /**
+ * 归一化单条会话行（兼容旧本地缓存、异构后端或无工作目录会话，杜绝缺失字段导致冷启动崩坏）。
+ */
+export function sanitizeSessionRow(raw: SessionRow): SessionRow {
+  const id: string = typeof raw.id === 'string' ? raw.id : '';
+  const title: string = typeof raw.title === 'string' ? raw.title : '';
+  const updatedAt: number = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
+  const cwd: string = typeof raw.cwd === 'string' ? raw.cwd : '';
+  const out: SessionRow = {
+    id: id,
+    title: title,
+    updatedAt: updatedAt,
+    cwd: cwd,
+    running: raw.running === true,
+    asking: raw.asking === true,
+    archived: raw.archived === true,
+    pinned: raw.pinned === true,
+    agents: raw.agents,
+    model: raw.model,
+    context: raw.context,
+    plan: raw.plan,
+    backend: typeof raw.backend === 'string' ? raw.backend : undefined,
+    preview: typeof raw.preview === 'string' ? raw.preview : undefined,
+    lastTurnId: typeof raw.lastTurnId === 'string' ? raw.lastTurnId : undefined,
+    lastTurnStatus: typeof raw.lastTurnStatus === 'string' ? raw.lastTurnStatus : undefined,
+    lastDoneAt: typeof raw.lastDoneAt === 'number' && Number.isFinite(raw.lastDoneAt) ? raw.lastDoneAt : undefined
+  };
+  return out;
+}
+
+export function sanitizeSessionRows(list: SessionRow[] | undefined): SessionRow[] {
+  const out: SessionRow[] = [];
+  if (!Array.isArray(list)) {
+    return out;
+  }
+  for (let i = 0; i < list.length; i++) {
+    const item: SessionRow = list[i];
+    if (item === null || item === undefined || typeof item !== 'object') {
+      continue;
+    }
+    const clean: SessionRow = sanitizeSessionRow(item);
+    if (clean.id !== '') {
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+/**
  * 清理多余重复分隔符但保留宿主原始路径风格（Windows 反斜杠或 Unix 正斜杠），
  * 确保用于创建会话时传给宿主的 cwd 真实准确（I4）。
  */
-export function tidyCwd(raw: string): string {
-  const trimmed: string = raw.trim();
+export function tidyCwd(raw: string | undefined): string {
+  const safe: string = typeof raw === 'string' ? raw : '';
+  const trimmed: string = safe.trim();
   if (trimmed === '') {
     return '';
   }
@@ -83,8 +133,9 @@ export function tidyCwd(raw: string): string {
 /**
  * 跨平台归一化工作区路径键，用于精确归并同一目录（同时兼容 / 与 \）。
  */
-export function normCwdKey(cwd: string): string {
-  const trimmed: string = cwd.trim();
+export function normCwdKey(cwd: string | undefined): string {
+  const safe: string = typeof cwd === 'string' ? cwd : '';
+  const trimmed: string = safe.trim();
   if (trimmed === '') {
     return '';
   }
@@ -101,8 +152,9 @@ export function normCwdKey(cwd: string): string {
 /**
  * 跨平台提取工作区末尾目录名（兼容 / 与 Windows \）。
  */
-export function wsLeafName(cwd: string): string {
-  const norm: string = cwd.replace(/\\/g, '/');
+export function wsLeafName(cwd: string | undefined): string {
+  const safe: string = typeof cwd === 'string' ? cwd : '';
+  const norm: string = safe.replace(/\\/g, '/');
   const parts: string[] = norm.split('/').filter((s: string) => s.length > 0);
   if (parts.length === 0) {
     return norm.startsWith('/') ? '/' : '未分组';
@@ -114,24 +166,26 @@ export function wsLeafName(cwd: string): string {
 /**
  * 跨平台提取工作区末尾两级短路径，用于区分同名目录或弹窗列表展示。
  */
-export function wsShortLabel(cwd: string): string {
-  const norm: string = cwd.replace(/\\/g, '/');
+export function wsShortLabel(cwd: string | undefined): string {
+  const safe: string = typeof cwd === 'string' ? cwd : '';
+  const norm: string = safe.replace(/\\/g, '/');
   const parts: string[] = norm.split('/').filter((s: string) => s.length > 0);
   if (parts.length === 0) {
-    return cwd !== '' ? cwd : '默认目录';
+    return safe !== '' ? safe : '默认目录';
   }
   if (parts.length === 1) {
     return parts[0];
   }
-  const sep: string = cwd.indexOf('\\') >= 0 ? '\\' : '/';
+  const sep: string = safe.indexOf('\\') >= 0 ? '\\' : '/';
   return parts[parts.length - 2] + sep + parts[parts.length - 1];
 }
 
 /**
  * 跨平台拼接父目录与新子目录名（保留父目录原有的 / 或 \ 分隔符）。
  */
-export function joinHostPath(parentDir: string, subName: string): string {
-  const cleanSub: string = subName.trim().replace(/[\\/:*?"<>|]/g, '');
+export function joinHostPath(parentDir: string | undefined, subName: string | undefined): string {
+  const safeSub: string = typeof subName === 'string' ? subName : '';
+  const cleanSub: string = safeSub.trim().replace(/[\\/:*?"<>|]/g, '');
   const cleanDir: string = tidyCwd(parentDir);
   if (cleanSub === '') {
     return cleanDir;
@@ -585,8 +639,9 @@ export function readCachedSessionRows(scopeId: string): SessionRow[] {
       return empty;
     }
     const parsed: SessionRow[] = JSON.parse(raw) as SessionRow[];
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed;
+    const clean: SessionRow[] = sanitizeSessionRows(parsed);
+    if (clean.length > 0) {
+      return clean;
     }
   } catch (_e) {
   }
@@ -609,7 +664,10 @@ export function writeCachedSessionRows(scopeId: string, list: SessionRow[]): voi
     });
     const slim: SessionRow[] = [];
     for (let i = 0; i < active.length && slim.length < 36; i++) {
-      const r: SessionRow = active[i];
+      const r: SessionRow = sanitizeSessionRow(active[i]);
+      if (r.id === '') {
+        continue;
+      }
       slim.push({
         id: r.id,
         title: r.title,
