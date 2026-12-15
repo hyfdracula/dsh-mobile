@@ -41,15 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
-    version: 'v3.5.3',
+    version: 'v3.5.5',
     date: '2026-12-15',
     channel: 'release',
-    summary: 'v3.5.2 -> v3.5.3 正式版：全面统一设置全层级卡片波纹飞入与纯蓝图标、桌面网关插件适配 DSH v0.3.0-rc.1 与 SQLite 存储，并加固会话缓存冷启动容错',
+    summary: 'v3.5.5 正式版（客户端与桌面网关插件版本号统一）：全面统一设置全层级卡片波纹飞入与纯蓝图标、桌面网关插件适配 DSH v0.3.0-rc.1 与 SQLite 存储，并加固会话缓存冷启动容错',
     items: [
       '全面统一设置全层级子页的 BloomWaveTracker 卡片距离波纹飞入动效与纯品牌蓝 CardIcon 视觉规范（覆盖连接与设备、已配对电脑列表、智能体引擎、预设与权限、电脑端插件、自动化任务、数据与存储、存储空间、关于与协议、更新说明及反馈全流程子页）',
-      '桌面端网关插件 dsh-mobile-connect@3.5.3 全面适配官方 DeepSeek Harness v0.3.0-rc.1（兼容 0.2.x），放宽 engines.dsh 与 React 19 peerDependencies 声明，支持新模型目录/冷会话唤醒/投影接口与 SQLite 会话事件透明历史回退',
+      '桌面端网关插件 dsh-mobile-connect@3.5.5 全面适配官方 DeepSeek Harness v0.3.0-rc.1（兼容 0.2.x），放宽 engines.dsh 与 React 19 peerDependencies 声明，支持新模型目录/冷会话唤醒/投影接口与 SQLite 会话事件透明历史回退',
       '加固会话列表本地缓存与接口返回字段归一化（SessionModels / SessionApi），彻底杜绝缺失 cwd/title 字段导致的冷启动闪退隐患，并优化长地址断行与存储空间缓存行紧凑排布',
-      '同步适配华为应用市场 AGC 托管隐私合规流程，简化首次启动体验'
+      '同步适配华为应用市场 AGC 托管隐私合规流程，统一鸿蒙客户端与桌面网关插件版本号至 3.5.5'
     ]
   },
   {
