@@ -64,6 +64,7 @@ export struct WebConsolePage {
   @StorageLink('themeBg') themeBg: string = Tokens.bg;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('machineName') liveMachineName: string = '';
   @StorageLink('wcMobileCompat') wcMobileCompat: boolean = true;
   @StorageLink('wcAutoDismissPromo') wcAutoDismissPromo: boolean = false;
 
@@ -112,6 +113,9 @@ export struct WebConsolePage {
   }
 
   private subtitleText(): string {
+    if (this.liveMachineName !== '') {
+      return this.liveMachineName;
+    }
     if (this.hostName !== '') {
       return this.hostName;
     }

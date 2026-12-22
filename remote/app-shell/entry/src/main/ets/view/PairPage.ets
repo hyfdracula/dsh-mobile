@@ -8,6 +8,7 @@ import { CardIcon } from '../common/CardIcon';
 import { PageHeader } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
+import { MAX_MACHINE_NAME_LEN, sanitizeMachineName } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { PairClaim, PairError, Pairing, PairLink } from '../common/Pairing';
@@ -78,7 +79,16 @@ export struct PairPage {
   @Prop subPageDepth: number = 2;
   onExit: () => void = () => {};
   onGoOtherStep: () => void = () => {};
-  onPaired: (b: string, t: string, host: string, lan: string[], hostId?: string, e2eePub?: string) => void = () => {};
+  onPaired: (
+    b: string,
+    t: string,
+    host: string,
+    lan: string[],
+    hostId?: string,
+    e2eePub?: string,
+    isCustomName?: boolean,
+    rawHost?: string
+  ) => void = () => {};
 
   @StorageLink('topInset') topInset: number = 40;
   @StorageLink('bottomInset') bottomInset: number = 20;
@@ -390,7 +400,8 @@ export struct PairPage {
       if (seq !== this.claimSeq) {
         return;
       }
-      this.onPaired(preferredBase, res.token, hostLabel, lanOut, hostId, e2eePub);
+      const reportedHost: string = res.host !== undefined ? res.host.trim() : '';
+      this.onPaired(preferredBase, res.token, hostLabel, lanOut, hostId, e2eePub, false, reportedHost);
     } catch (e) {
       if (seq !== this.claimSeq) {
         return;
@@ -489,9 +500,11 @@ export struct PairPage {
       } catch (e) {
         throw new Error('返回内容格式异常，请确认地址指向电脑端 Agent Mobile 服务。');
       }
-      const hostName: string = customName !== ''
-        ? customName
-        : (info.host !== undefined && info.host !== '' ? info.host : normBase);
+      const cleanCustom: string = sanitizeMachineName(customName);
+      const reportedHost: string = info.host !== undefined ? info.host.trim() : '';
+      const hostName: string = cleanCustom !== ''
+        ? cleanCustom
+        : (reportedHost !== '' ? reportedHost : normBase);
       const hid: string = info.hostId !== undefined ? info.hostId : '';
       const pub: string = info.e2eePub !== undefined ? info.e2eePub : '';
       const lanList: string[] = [];
@@ -503,7 +516,7 @@ export struct PairPage {
           const ip: string = info.addresses[i];
           if (ip !== '' && ip !== '127.0.0.1' && ip.indexOf(':') < 0) {
             const url: string = 'http://' + ip + ':' + String(info.port);
-            if (lanList.indexOf(url) < 0) {
+            if (isLanUrl(url) && lanList.indexOf(url) < 0) {
               lanList.push(url);
             }
           }
@@ -521,7 +534,7 @@ export struct PairPage {
       if (seq !== this.claimSeq) {
         return;
       }
-      this.onPaired(saveBase, rawToken, hostName, lanList, hid, pub);
+      this.onPaired(saveBase, rawToken, hostName, lanList, hid, pub, cleanCustom !== '', reportedHost);
     } catch (e) {
       if (seq !== this.claimSeq) {
         return;
@@ -747,10 +760,13 @@ export struct PairPage {
               }
             })
 
-          TextInput({ text: this.manualName, placeholder: '给这台电脑起个备注名（可选）' })
+          TextInput({ text: this.manualName, placeholder: '自定义设备名称（可选，如公司台式机）' })
+            .id('pair_manual_name_input')
             .fontSize(Tokens.fsBody)
             .fontColor(Tokens.fg)
             .placeholderColor(Tokens.dim2)
+            .maxLength(MAX_MACHINE_NAME_LEN)
+            .cancelButton({ style: CancelButtonStyle.INPUT })
             .height(44)
             .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rInput)

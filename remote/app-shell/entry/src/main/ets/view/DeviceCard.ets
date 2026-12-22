@@ -17,6 +17,7 @@ export struct DeviceCard {
   @Prop startIdx: number = 7;
   @Prop entered: boolean = true;
   wave: BloomWaveTracker = new BloomWaveTracker();
+  onRename: () => void = () => {};
   onReconnect: () => void = () => {};
   onRemove: () => void = () => {};
   @StorageLink('hdsOn') hdsOn: boolean = true;
@@ -24,8 +25,8 @@ export struct DeviceCard {
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @Builder
-  devRowCard(label: string, value: string, mono: boolean, copyable: boolean, waveKey: string, fallbackDistVp: number,
-    iconSymbol: Resource) {
+  devRowCard(label: string, field: string, mono: boolean, copyable: boolean, editable: boolean, waveKey: string,
+    fallbackDistVp: number, iconSymbol: Resource, rowId: string = '') {
     Row() {
       CardIcon({
         symbol: iconSymbol,
@@ -39,7 +40,13 @@ export struct DeviceCard {
         .fontColor(Tokens.dim)
         .constraintSize({ minWidth: 52 })
         .margin({ right: 10 })
-      Text(value)
+      Text(field === 'name'
+        ? (this.name !== '' ? this.name : '-')
+        : (field === 'base'
+          ? (this.base !== '' ? this.base : '-')
+          : (field === 'ver'
+            ? (this.pluginVersion !== '' ? this.pluginVersion : '-')
+            : (this.sessions >= 0 ? (String(this.sessions) + ' 个') : '-'))))
         .fontSize(mono ? Tokens.fsFoot : Tokens.fsBody)
         .fontColor(Tokens.fg)
         .fontFamily(mono ? 'monospace' : 'sans-serif')
@@ -48,7 +55,12 @@ export struct DeviceCard {
         .wordBreak(WordBreak.BREAK_ALL)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.End)
-      if (copyable && this.base !== '') {
+      if (editable) {
+        SymbolGlyph($r('sys.symbol.square_and_pencil'))
+          .fontSize(14)
+          .fontColor([Tokens.accent])
+          .margin({ left: 8 })
+      } else if (copyable && this.base !== '') {
         Image($r('app.media.ic_copy'))
           .width(14)
           .height(14)
@@ -57,6 +69,7 @@ export struct DeviceCard {
           .margin({ left: 6 })
       }
     }
+    .id(rowId !== '' ? rowId : waveKey)
     .width('100%')
     .padding({ left: 16, right: 16, top: 13, bottom: 13 })
     .alignItems(VerticalAlign.Center)
@@ -65,7 +78,7 @@ export struct DeviceCard {
     .shadow(Mat.rowShadow(this.hdsOn))
     .borderRadius(Tokens.rRow)
     .clip(true)
-    .clickEffect(copyable && this.base !== '' ? { level: ClickEffectLevel.LIGHT, scale: 0.98 } : null)
+    .clickEffect((editable || (copyable && this.base !== '')) ? { level: ClickEffectLevel.LIGHT, scale: 0.98 } : null)
     .onAreaChange((_old: Area, area: Area) => {
       this.wave.record(waveKey, area);
     })
@@ -84,7 +97,10 @@ export struct DeviceCard {
       ? Motion.bloomScaleAnimByDist(this.wave.distanceOf(waveKey, fallbackDistVp), this.motionMode)
       : null)
     .onClick(() => {
-      if (copyable && this.base !== '') {
+      if (editable) {
+        Haptics.tap();
+        this.onRename();
+      } else if (copyable && this.base !== '') {
         void copyText(this.base, '已复制当前地址');
       }
     })
@@ -117,14 +133,14 @@ export struct DeviceCard {
           : null)
 
       Column({ space: 9 }) {
-        this.devRowCard('名称', this.name !== '' ? this.name : '-', false, false, 'dev:name', (this.startIdx + 1) * 78,
-          $r('sys.symbol.display'))
-        this.devRowCard('地址', this.base !== '' ? this.base : '-', true, true, 'dev:base', (this.startIdx + 2) * 78,
-          $r('sys.symbol.link'))
-        this.devRowCard('连接插件', this.pluginVersion !== '' ? this.pluginVersion : '-', false, false, 'dev:ver', (this.startIdx + 3) * 78,
-          $r('sys.symbol.puzzle_fill'))
-        this.devRowCard('会话', this.sessions >= 0 ? (String(this.sessions) + ' 个') : '-', false, false, 'dev:sess', (this.startIdx + 4) * 78,
-          $r('sys.symbol.ellipsis_message_fill'))
+        this.devRowCard('名称', 'name', false, false, true, 'dev:name',
+          (this.startIdx + 1) * 78, $r('sys.symbol.display'), 'device_card_name_row')
+        this.devRowCard('地址', 'base', true, true, false, 'dev:base',
+          (this.startIdx + 2) * 78, $r('sys.symbol.link'))
+        this.devRowCard('连接插件', 'ver', false, false, false, 'dev:ver',
+          (this.startIdx + 3) * 78, $r('sys.symbol.puzzle_fill'))
+        this.devRowCard('会话', 'sess', false, false, false, 'dev:sess',
+          (this.startIdx + 4) * 78, $r('sys.symbol.ellipsis_message_fill'))
 
         Row() {
           CardIcon({

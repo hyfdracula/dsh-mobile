@@ -97,6 +97,9 @@ export class ApiTransport {
     this.wanBase = wanBase.replace(/\/+$/, '');
     this.lanBase = lanBase.replace(/\/+$/, '');
     this.token = token;
+    if (this.lanBase === '' && this.wanBase !== '' && isLanUrl(this.wanBase)) {
+      this.lanBase = this.wanBase;
+    }
     if (this.lanBase !== '') {
       this.lanCands.push(this.lanBase);
     }
@@ -143,14 +146,29 @@ export class ApiTransport {
     this.chosen = '';
   }
 
+  /** 判断指定入口是否属于局域网通道（命中静态/同子网规则或已确认的局域网候选）。 */
+  isLanBase(url: string): boolean {
+    const clean: string = url.replace(/\/+$/, '');
+    if (clean === '') {
+      return false;
+    }
+    if (isLanUrl(clean)) {
+      return true;
+    }
+    if (this.lanBase !== '' && clean === this.lanBase) {
+      return true;
+    }
+    return this.lanCands.indexOf(clean) >= 0;
+  }
+
   isLan(): boolean {
     if (this.chosen === '') {
-      return false;
+      return this.wanBase !== '' && this.isLanBase(this.wanBase);
     }
     if (this.chosen !== this.wanBase) {
       return true;
     }
-    return isLanUrl(this.wanBase);
+    return this.isLanBase(this.wanBase);
   }
 
   lanCandidates(): string[] {
@@ -167,7 +185,7 @@ export class ApiTransport {
   }
 
   onWan(): boolean {
-    if (this.chosen === '') {
+    if (this.wanBase === '') {
       return true;
     }
     return !this.isLan();
@@ -269,6 +287,10 @@ export class ApiTransport {
         this.lanCands.push(one);
       }
     }
+    if (this.lanBase === '' && this.lanCands.length === 0 && this.wanBase !== '' && isLanUrl(this.wanBase)) {
+      this.lanBase = this.wanBase;
+      this.lanCands.push(this.wanBase);
+    }
     this.rebaseGen++;
     this.pinnedHostId = hostId.trim();
     this.token = token;
@@ -334,7 +356,7 @@ export class ApiTransport {
     }
   }
 
-  /** 把 /api/info 自报的地址合进候选（只取 IPv4，跳过回环） */
+  /** 把 /api/info 自报的局域网 IPv4 合进候选（跳过回环与非局域网公网 IP，兼容同子网与非标 172.168 内网） */
   seedLan(addresses: string[] | undefined, port: number): void {
     if (addresses === undefined || addresses.length === 0 || port <= 0) {
       return;
@@ -345,6 +367,9 @@ export class ApiTransport {
         continue;
       }
       const base: string = 'http://' + a + ':' + String(port);
+      if (!isLanUrl(base)) {
+        continue;
+      }
       if (this.lanCands.indexOf(base) < 0) {
         this.lanCands.push(base);
       }
@@ -472,6 +497,7 @@ export class ApiTransport {
           if (hit !== '') {
             this.chosen = hit;
             this.lanFailStreak = 0;
+            this.syncLinkStatus(false);
             console.info('DSH_BASE lan-only ' + hit);
             return this.chosen;
           }
@@ -482,10 +508,12 @@ export class ApiTransport {
         if (this.chosen === '') {
           throw new Error('现在是「仅局域网」模式，但这台电脑没有可用的局域网地址；到「连接」里切回自动，或先在同一 Wi-Fi 下配对');
         }
+        this.syncLinkStatus(false);
         return this.chosen;
       }
       if (this.forceWan || !this.autoLan) {
         this.chosen = this.wanBase;
+        this.syncLinkStatus(false);
         console.info('DSH_BASE wan (forced) ' + this.wanBase);
         return this.chosen;
       }
@@ -494,9 +522,11 @@ export class ApiTransport {
         this.chosen = this.wanBase;
         this.lanDownUntil = Date.now() + 90000;
         this.nextLanProbe = Date.now() + 90000;
-        this.emitStage(stageCb, 1, '蜂窝网络直连公网 ' + this.wanBase);
-        LinkLog.record('NET', 'cellular fast-path -> wan ' + this.wanBase + ' bearers=' + Net.describeBearers());
-        console.info('DSH_BASE cellular -> wan ' + this.wanBase);
+        this.syncLinkStatus(false);
+        this.emitStage(stageCb, 1, (this.isLanBase(this.wanBase) ? '直连局域网 ' : '蜂窝网络直连公网 ') + this.wanBase);
+        LinkLog.record('NET', 'cellular fast-path -> ' + (this.isLanBase(this.wanBase) ? 'lan ' : 'wan ') +
+          this.wanBase + ' bearers=' + Net.describeBearers());
+        console.info('DSH_BASE cellular -> ' + (this.isLanBase(this.wanBase) ? 'lan ' : 'wan ') + this.wanBase);
         if (this.lanCands.length > 0) {
           this.triggerBgLanProbe(1200);
         }
@@ -510,6 +540,7 @@ export class ApiTransport {
         if (hit !== '') {
           this.chosen = hit;
           this.lanFailStreak = 0;
+          this.syncLinkStatus(false);
           return this.chosen;
         }
         const cool: number = Date.now() + 60000;
@@ -520,8 +551,9 @@ export class ApiTransport {
         throw new Error('连接已切换');
       }
       this.chosen = this.wanBase;
-      this.emitStage(stageCb, 1, '切换公网隧道 ' + this.wanBase);
-      console.info('DSH_BASE wan ' + this.wanBase);
+      this.syncLinkStatus(false);
+      this.emitStage(stageCb, 1, (this.isLanBase(this.wanBase) ? '直连局域网 ' : '切换公网隧道 ') + this.wanBase);
+      console.info('DSH_BASE ' + (this.isLanBase(this.wanBase) ? 'lan-fallback ' : 'wan ') + this.wanBase);
       return this.chosen;
     };
     const p: Promise<string> = resolveBase();
@@ -551,8 +583,12 @@ export class ApiTransport {
       if (hit !== '') {
         this.chosen = hit;
         this.lanFailStreak = 0;
+        this.syncLinkStatus(false);
       } else if (prevChosen === '') {
         this.chosen = this.lanBase !== '' ? this.lanBase : (this.lanCands.length > 0 ? this.lanCands[0] : '');
+        if (this.chosen !== '') {
+          this.syncLinkStatus(false);
+        }
       }
       this.nextLanProbe = Date.now() + 15000;
       console.info('DSH_BASE poke lan-only ' + (this.chosen !== '' ? this.chosen : '-'));
@@ -581,8 +617,8 @@ export class ApiTransport {
     this.lanDownUntil = cool;
     this.nextLanProbe = cool;
     this.syncLinkStatus(false);
-    this.emitStage(stageCb, 1, '使用公网入口 ' + this.wanBase);
-    console.info('DSH_BASE poke wan ' + this.wanBase);
+    this.emitStage(stageCb, 1, (this.isLanBase(this.wanBase) ? '直连局域网 ' : '使用公网入口 ') + this.wanBase);
+    console.info('DSH_BASE poke ' + (this.isLanBase(this.wanBase) ? 'lan-fallback ' : 'wan ') + this.wanBase);
     if (this.autoLan && !this.forceWan && cellOnly && this.lanCands.length > 0) {
       this.triggerBgLanProbe(1200);
     }
@@ -658,7 +694,7 @@ export class ApiTransport {
   protected async rawPostJsonOn(base: string, path: string, payload: string,
     extraReadMs: number = 8000): Promise<E2eeRawHttpResp> {
     const req = http.createHttp();
-    const isLanReq: boolean = isLanUrl(base);
+    const isLanReq: boolean = this.isLanBase(base);
     const connectMs: number = isLanReq ? 5000 : 18000;
     const sizeBoostMs: number = payload.length > 262144
       ? Math.min(160000, 35000 + Math.ceil(payload.length / 80000) * 1000)
@@ -751,7 +787,7 @@ export class ApiTransport {
     }
 
     const req = http.createHttp();
-    const isLanReq: boolean = isLanUrl(base);
+    const isLanReq: boolean = this.isLanBase(base);
     const connectMs: number = isLanReq ? 5000 : 18000;
     const payloadLen: number = payload !== undefined ? payload.length : 0;
     const sizeBoostMs: number = payloadLen > 262144
@@ -852,12 +888,18 @@ export class ApiTransport {
             msg.indexOf('EHOSTUNREACH') >= 0 || msg.indexOf('Couldn\'t connect') >= 0 ||
             msg.indexOf('Failed to connect') >= 0 || msg.indexOf('Operation timeout') >= 0 ||
             msg.indexOf('timed out') >= 0 || msg.indexOf('Timeout') >= 0;
-          if (this.lanFailStreak >= 2 || (hardUnreachable && this.wanBase !== '' && !isLanUrl(this.wanBase))) {
+          const hasDistinctWan: boolean = this.wanBase !== '' && !this.isLanBase(this.wanBase);
+          if (hasDistinctWan && (this.lanFailStreak >= 2 || hardUnreachable)) {
             this.lanFailStreak = 0;
             this.lanDownUntil = Date.now() + 45000;
             this.chosen = this.wanBase;
+            this.syncLinkStatus(false);
             LinkLog.record('NET', 'demote lan -> wan after ' + msg);
             console.info('DSH_BASE demote lan -> wan after ' + msg);
+          } else if (!hasDistinctWan && this.lanFailStreak >= 2) {
+            this.lanFailStreak = 0;
+            this.chosen = '';
+            this.lanDownUntil = 0;
           }
         } else if (i === attempts && !Net.isCellularOnly()) {
           this.chosen = '';

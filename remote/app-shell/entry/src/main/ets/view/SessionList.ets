@@ -16,10 +16,11 @@ import { buildTransparentHdsTitle } from '../common/Chrome';
 import { EmptyState } from '../common/Widgets';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
-import { Machines } from '../common/Machines';
+import { Machine, Machines } from '../common/Machines';
 import { Toast } from '../common/Toast';
 import { Unread } from '../common/Unread';
 import { ChatParam } from '../common/Types';
+import { MachineRenameSheet, machineRenameSheetOpts } from './MachineRenameSheet';
 import {
   ListViewPrefs, RowModel, SessionDataSource, WsBuildResult, WsOpt,
   buildSessionRowModels, buildWsOptions, collectGroupLabels,
@@ -100,6 +101,13 @@ export struct SessionList {
   @State @Watch('syncSheet') private renameOn: boolean = false;
   @State private renameId: string = '';
   @State private renameText: string = '';
+  @State @Watch('syncSheet') private machineRenameOn: boolean = false;
+  @State private machineRenameId: string = '';
+  @State private machineRenameName: string = '';
+  @State private machineRenameDefault: string = '';
+  @State private machineRenameAddr: string = '';
+  @State private machineRenameIsCustom: boolean = false;
+  @State private machineRenameOpenSeq: number = 0;
   @State @Watch('syncSheet') private wsSheetOn: boolean = false;
   @State private wsSheetTab: string = 'pick';
   @State @Watch('syncSheet') private headerSheetOn: boolean = false;
@@ -229,7 +237,7 @@ export struct SessionList {
 
   private syncSheet(): void {
     AppStorage.setOrCreate('sheetOpen',
-      this.selectOn || this.renameOn || this.wsSheetOn || this.headerSheetOn);
+      this.selectOn || this.renameOn || this.machineRenameOn || this.wsSheetOn || this.headerSheetOn);
   }
 
   private onOpenReq(): void {
@@ -256,7 +264,7 @@ export struct SessionList {
   }
 
   private onSharedSessions(): void {
-    if (this.sharedSessionsTick <= 0 || this.renameOn || this.creating) {
+    if (this.sharedSessionsTick <= 0 || this.renameOn || this.machineRenameOn || this.creating) {
       return;
     }
     this.timedOut = false;
@@ -499,7 +507,7 @@ export struct SessionList {
       this.loadSlow = false;
       this.timedOut = true;
     }
-    if (this.renameOn || this.creating) {
+    if (this.renameOn || this.machineRenameOn || this.creating) {
       return;
     }
     try {
@@ -1064,6 +1072,47 @@ export struct SessionList {
     .padding({ left: 10, right: 2 })
   }
 
+  private openActiveMachineRename(): void {
+    const cur: Machine | null = Machines.active();
+    if (cur === null) {
+      return;
+    }
+    this.machineRenameId = cur.id;
+    this.machineRenameName = cur.name;
+    this.machineRenameDefault = Machines.defaultNameOf(cur);
+    this.machineRenameAddr = Machines.primaryAddressOf(cur);
+    this.machineRenameIsCustom = cur.customName === true;
+    this.machineRenameOpenSeq += 1;
+    this.machineRenameOn = true;
+  }
+
+  @Builder
+  private machineRenameSheetBody() {
+    MachineRenameSheet({
+      machineId: this.machineRenameId,
+      initialName: this.machineRenameName,
+      openSeq: this.machineRenameOpenSeq,
+      defaultName: this.machineRenameDefault,
+      primaryAddr: this.machineRenameAddr,
+      isCustom: this.machineRenameIsCustom,
+      onCancel: () => {
+        this.machineRenameOn = false;
+      },
+      onConfirm: (nextName: string) => {
+        if (Machines.rename(this.machineRenameId, nextName)) {
+          this.machineRenameOn = false;
+          Toast.ok('已更新设备名称');
+        }
+      },
+      onResetDefault: () => {
+        if (Machines.resetName(this.machineRenameId) !== '') {
+          this.machineRenameOn = false;
+          Toast.ok('已恢复默认名称');
+        }
+      }
+    })
+  }
+
   @Builder
   private renameSheetBody() {
     SessionRenameSheet({
@@ -1122,6 +1171,7 @@ export struct SessionList {
       onOpenNewWs: () => { this.wsSheetTab = 'browse'; this.wsSheetOn = true; },
       onExitArchived: () => { this.setArchivedMode(false); },
       onPickMachine: (id: string) => { this.onPickMachine(id); },
+      onRenameActiveMachine: () => { this.openActiveMachineRename(); },
       onOpenRemoteDesktop: () => { this.stack.pushPathByName('remote_desktop', null); },
       onSelectGroupBy: (g: string) => {
         Haptics.tap(); this.groupBy = g;
@@ -1471,6 +1521,10 @@ export struct SessionList {
       Row().width(0).height(0)
         .bindSheet($$this.renameOn, this.renameSheetBody(),
           Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => { this.renameOn = false; }))
+
+      Row().width(0).height(0)
+        .bindSheet($$this.machineRenameOn, this.machineRenameSheetBody(),
+          machineRenameSheetOpts(this.hdsOn, () => { this.machineRenameOn = false; }))
       }
       .width('100%')
       .height('100%')

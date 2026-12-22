@@ -25,7 +25,7 @@ import {
 } from './crypto/noise.ts'
 import {
   hostPort,
-  isLocalHostHeader,
+  isLocalRequest,
   lanAddresses,
   parsePreviewPorts,
   presentedToken,
@@ -277,6 +277,14 @@ export function apply(ctx: any, rawConfig?: Config): void {
       host: String(inner.outerReq.headers.host ?? `127.0.0.1:${String(port)}`),
       authorization: `Bearer ${token}`,
     }
+    for (const fwdKey of ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'] as const) {
+      const fwdVal = inner.outerReq.headers[fwdKey]
+      if (typeof fwdVal === 'string' && fwdVal.trim().length > 0) {
+        headers[fwdKey] = fwdVal
+      } else if (Array.isArray(fwdVal) && fwdVal.length > 0) {
+        headers[fwdKey] = fwdVal.join(', ')
+      }
+    }
     if (bodyBuf.length > 0) {
       headers['content-type'] = 'application/json; charset=utf-8'
       headers['content-length'] = String(bodyBuf.length)
@@ -449,7 +457,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
         send(res, 403, { error: 'pairing is off', hint: 'turn 允许连接 on in the DSH panel' })
         return
       }
-      const local = isLocalHostHeader(req.headers.host)
+      const local = isLocalRequest(req)
       if (local && !prefs.allowLan) {
         send(res, 403, { error: 'lan pairing is off', hint: 'turn 局域网直连 on in the DSH panel' })
         return
@@ -532,7 +540,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
         send(res, 403, { error: '电脑端已关闭允许连接，请先在 DSH 面板打开' })
         return
       }
-      const local = isLocalHostHeader(req.headers.host)
+      const local = isLocalRequest(req)
       if (local && !prefs.allowLan) {
         send(res, 403, { error: '电脑端已关闭局域网配对' })
         return
@@ -666,7 +674,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
 
     {
       const prefs = pairPrefs()
-      const local = isLocalHostHeader(req.headers.host)
+      const local = isLocalRequest(req)
       if (local && !prefs.allowLan) {
         send(res, 403, { error: 'lan access is off', hint: 'turn 局域网直连 on in the DSH panel' })
         return
@@ -1128,7 +1136,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
 
   server.on('upgrade', (req, socket, head) => {
     const prefs = pairPrefs()
-    const local = isLocalHostHeader(req.headers.host)
+    const local = isLocalRequest(req)
     if ((local && !prefs.allowLan) || (!local && !prefs.allowRemote)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       socket.destroy()

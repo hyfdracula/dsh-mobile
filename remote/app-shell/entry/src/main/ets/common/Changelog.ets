@@ -41,6 +41,17 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.6',
+    date: '2026-12-22',
+    channel: 'release',
+    summary: 'v3.5.5 -> v3.5.6 正式版汇总：建议支持自定义设备名称，便于区分多台设备（#524）',
+    items: [
+      '建议支持自定义设备名称，便于区分多台设备（#524）',
+      '网段被误判为外网，实际为局域网（#559）',
+      'chunk D1 IN queries at 80 variables to avoid SQLITE_ERROR',
+    ],
+  },
+  {
     version: 'v3.5.5',
     date: '2026-12-15',
     channel: 'release',

@@ -22,6 +22,7 @@ import { ShellPage } from '../view/ShellPage';
 import { GlassToastHost } from '../common/GlassToastHost';
 import { Haptics } from '../common/Haptics';
 import { LinkLog } from '../common/LinkLog';
+import { resolveSaveCfgEndpoints, SaveCfgEndpoints } from '../common/MachineLogic';
 import { Machines } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { Motion, MOTION_VIVID } from '../common/Motion';
@@ -68,8 +69,8 @@ struct Index {
   private themeSwapTimers: number[] = [];
   /** 网络策略：auto（自动）/ lan（仅局域网）/ wan（仅公网）。 */
   @State private netMode: string = 'auto';
-  /** 当前连着的电脑名字（多台电脑共用同一套界面，切换时整体换地址与令牌）。 */
-  @State private machineName: string = '';
+  /** 当前连着的电脑名字（与 Machines 持久化记录经 AppStorage 单源实时同步）。 */
+  @StorageLink('machineName') machineName: string = '';
   @State private haptics: boolean = true;
   @State private hdsOn: boolean = true;
   @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
@@ -306,13 +307,15 @@ struct Index {
         const hid: string = info.hostId !== undefined ? info.hostId : '';
         const pub: string = info.e2eePub !== undefined ? info.e2eePub : '';
         const pubUrl: string = info.publicUrl !== undefined ? info.publicUrl.trim() : '';
+        const hostName: string = info.host !== undefined ? info.host.trim() : '';
         const updated = Machines.updateMeta(
           active.id,
           hid,
           pub,
           this.api.lanCandidates(),
           pubUrl,
-          this.api.isLan()
+          this.api.isLan(),
+          hostName
         );
         if (updated !== null && updated.wan !== '' && updated.wan !== this.wanBase) {
           this.wanBase = updated.wan;
@@ -709,19 +712,30 @@ struct Index {
     lan: string[] = [],
     name: string = '',
     hostId: string = '',
-    e2eePub: string = ''
+    e2eePub: string = '',
+    isCustomName: boolean = false,
+    rawHostName: string = ''
   ): Promise<void> {
-    let lanOne: string = lan.length > 0 ? lan[0] : '';
-    let wan: string = b;
-    if (isLanUrl(b)) {
-      lanOne = lanOne !== '' ? lanOne : b;
-      wan = isLanUrl(this.wanBase) || this.wanBase === '' ? DEFAULT_BASE : this.wanBase;
-    }
-    if (wan === '' && lanOne !== '') {
-      wan = lanOne;
-    }
     const prev = Machines.active();
     const prevId: string = prev !== null ? prev.id : '';
+    const prevTok: string = prev !== null
+      ? (Secret.loadFor(prev.id) !== '' ? Secret.loadFor(prev.id) : prev.token)
+      : '';
+    const prevHid: string = prev !== null && prev.hostId !== undefined ? prev.hostId.trim() : '';
+    const cleanHid: string = hostId.trim();
+    const sameActiveHost: boolean = prev !== null &&
+      (prevHid === '' || cleanHid === '' || prevHid === cleanHid) &&
+      ((cleanHid !== '' && prevHid === cleanHid) || (t !== '' && prevTok === t));
+    const endpoints: SaveCfgEndpoints = resolveSaveCfgEndpoints(
+      b,
+      lan,
+      this.wanBase,
+      sameActiveHost,
+      DEFAULT_BASE,
+      Net.localIpv4Subnets()
+    );
+    const lanOne: string = endpoints.lanOne;
+    const wan: string = endpoints.wan;
     const lanAll: string[] = [];
     if (lanOne !== '') {
       lanAll.push(lanOne);
@@ -731,10 +745,7 @@ struct Index {
         lanAll.push(lan[i]);
       }
     }
-    const prevTok: string = prev !== null
-      ? (Secret.loadFor(prev.id) !== '' ? Secret.loadFor(prev.id) : prev.token)
-      : '';
-    if (prev !== null && t !== '' && prevTok === t) {
+    if (sameActiveHost && prev !== null) {
       for (let i = 0; i < prev.lan.length; i++) {
         if (lanAll.indexOf(prev.lan[i]) < 0) {
           lanAll.push(prev.lan[i]);
@@ -747,7 +758,7 @@ struct Index {
         }
       }
     }
-    const saved = Machines.upsertEx(wan, t, lanAll, name, true, hostId, e2eePub);
+    const saved = Machines.upsertEx(wan, t, lanAll, name, true, hostId, e2eePub, isCustomName, rawHostName);
     const savedLanOne: string = saved.lan.length > 0 ? saved.lan[0] : '';
     const savedHostId: string = saved.hostId !== undefined ? saved.hostId : hostId;
     const savedPub: string = saved.e2eePub !== undefined ? saved.e2eePub : e2eePub;
@@ -1159,9 +1170,19 @@ struct Index {
           onGoOtherStep: () => {
             this.stack.pop();
           },
-          onPaired: (b: string, t: string, host: string, lan: string[], hostId?: string, e2eePub?: string) => {
+          onPaired: (
+            b: string,
+            t: string,
+            host: string,
+            lan: string[],
+            hostId?: string,
+            e2eePub?: string,
+            isCustomName?: boolean,
+            rawHost?: string
+          ) => {
             this.stack.clear(false);
-            void this.saveCfg(b, t, lan, host, hostId !== undefined ? hostId : '', e2eePub !== undefined ? e2eePub : '');
+            void this.saveCfg(b, t, lan, host, hostId !== undefined ? hostId : '',
+              e2eePub !== undefined ? e2eePub : '', isCustomName === true, rawHost !== undefined ? rawHost : '');
           }
         })
       }
@@ -1214,11 +1235,21 @@ struct Index {
                     void this.removeMachine(id);
                   },
                   onAddMachine: (wan: string, token: string, name: string) => {
-                    void this.saveCfg(wan, token, [], name);
+                    void this.saveCfg(wan, token, [], name, '', '', name.trim() !== '', '');
                   },
-                  onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => {
+                  onSaveLan: (
+                    b: string,
+                    t: string,
+                    lan: string[],
+                    hostId?: string,
+                    e2eePub?: string,
+                    hostName?: string,
+                    isCustomName?: boolean,
+                    rawHost?: string
+                  ) => {
                     void this.saveCfg(b, t, lan, hostName !== undefined ? hostName : '',
-                      hostId !== undefined ? hostId : '', e2eePub !== undefined ? e2eePub : '');
+                      hostId !== undefined ? hostId : '', e2eePub !== undefined ? e2eePub : '',
+                      isCustomName === true, rawHost !== undefined ? rawHost : '');
                   },
                   onTheme: (m: string) => {
                     void this.saveTheme(m);
@@ -1246,8 +1277,18 @@ struct Index {
                 onGoOtherStep: () => {
                   this.stack.pushPathByName('pair_connect', null);
                 },
-                onPaired: (b: string, t: string, host: string, lan: string[], hostId?: string, e2eePub?: string) => {
-                  void this.saveCfg(b, t, lan, host, hostId !== undefined ? hostId : '', e2eePub !== undefined ? e2eePub : '');
+                onPaired: (
+                  b: string,
+                  t: string,
+                  host: string,
+                  lan: string[],
+                  hostId?: string,
+                  e2eePub?: string,
+                  isCustomName?: boolean,
+                  rawHost?: string
+                ) => {
+                  void this.saveCfg(b, t, lan, host, hostId !== undefined ? hostId : '',
+                    e2eePub !== undefined ? e2eePub : '', isCustomName === true, rawHost !== undefined ? rawHost : '');
                 }
               })
             }

@@ -79,7 +79,16 @@ export struct SettingsPage {
   defaultLan: string = '';
 
   onSave: (b: string, t: string) => void = () => {};
-  onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => void = () => {};
+  onSaveLan: (
+    b: string,
+    t: string,
+    lan: string[],
+    hostId?: string,
+    e2eePub?: string,
+    hostName?: string,
+    isCustomName?: boolean,
+    rawHost?: string
+  ) => void = () => {};
   onPickMachine: (id: string) => void = () => {};
   onRemoveMachine: (id: string) => void = () => {};
   onAddMachine: (wan: string, token: string, name: string) => void = () => {};
@@ -96,6 +105,7 @@ export struct SettingsPage {
   @StorageLink('themeBg') themeBg: string = Tokens.bg;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('machinesVer') machinesVer: number = 0;
+  @StorageLink('machineName') liveMachineName: string = '';
   @StorageLink('settingsSub') sub: string = '';
   @StorageLink('settingsBack') @Watch('onSettingsBack') settingsBack: number = 0;
   @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
@@ -280,7 +290,11 @@ export struct SettingsPage {
         this.base = SettingsPage.cachedBase;
         this.lan = SettingsPage.cachedLan;
         this.loading = false;
+      } else {
+        this.lan = this.api.isLan();
       }
+    } else {
+      this.lan = this.api.isLan();
     }
     this.syncSubFromStack();
     const nd: boolean | undefined = AppStorage.get<boolean>('notifyDone');
@@ -399,13 +413,20 @@ export struct SettingsPage {
     }
   }
 
+  private activeMachineLabel(): string {
+    return this.liveMachineName !== '' ? this.liveMachineName : this.machineName;
+  }
+
   private async reconnectHost(): Promise<void> {
     await this.api.poke();
     await this.load();
     void this.loadDeviceCount();
     if (this.err === '') {
       Haptics.success();
-      Toast.ok('已刷新连接 · ' + (this.info !== null ? this.info.host : '在线'));
+      const label: string = this.activeMachineLabel() !== ''
+        ? this.activeMachineLabel()
+        : (this.info !== null ? this.info.host : '在线');
+      Toast.ok('已刷新连接 · ' + label);
     } else {
       Toast.err(this.err);
     }
@@ -463,10 +484,11 @@ export struct SettingsPage {
       this.lan = this.api.isLan();
       this.err = '';
       this.saveErr = '';
-      this.saved = '已连接 · ' + inf.host;
+      const label: string = this.activeMachineLabel() !== '' ? this.activeMachineLabel() : inf.host;
+      this.saved = '已连接 · ' + label;
       void this.loadDeviceCount();
       Haptics.success();
-      Toast.ok('已连接 ' + inf.host);
+      Toast.ok('已连接 ' + label);
     } catch (e) {
       const msg: string = (e as Error).message !== undefined && (e as Error).message !== ''
         ? (e as Error).message
@@ -635,9 +657,11 @@ export struct SettingsPage {
   }
 
   private aboutRows(): AboutRow[] {
+    const label: string = this.activeMachineLabel();
+    const hostDisp: string = label !== '' ? label : (this.info !== null ? this.info.host : '');
     return [
       { k: '客户端', v: this.verText, mono: false },
-      { k: '电脑网关', v: this.info !== null ? (this.info.version + ' · ' + this.info.host) : '未连接', mono: false },
+      { k: '电脑网关', v: this.info !== null ? (this.info.version + ' · ' + hostDisp) : '未连接', mono: false },
       { k: '监听端口', v: this.info !== null ? String(this.info.port) : '-', mono: true },
       { k: '数据流向', v: '仅在授权设备间加密传输', mono: false }
     ];
@@ -729,6 +753,7 @@ export struct SettingsPage {
         Text('›').fontSize(17).fontColor(Tokens.dim2)
       }
     }
+    .id('settings_entry_' + r.id)
     .width('100%')
     .padding({ left: 16, right: 16, top: 13, bottom: 13 })
     .alignItems(VerticalAlign.Center)
@@ -771,7 +796,7 @@ export struct SettingsPage {
         .border({ width: 0.5, color: Tokens.line })
       Column() {
         Row({ space: 6 }) {
-          Text(this.machineName !== '' ? this.machineName : (this.info !== null ? this.info.host : '电脑连接'))
+          Text(this.activeMachineLabel() !== '' ? this.activeMachineLabel() : (this.info !== null ? this.info.host : '电脑连接'))
             .fontSize(Tokens.fsBodyLg).fontWeight(FontWeight.Medium).fontColor(Tokens.fg)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           if (!this.loading && this.err === '' && this.linkEncrypted) {
@@ -924,9 +949,18 @@ export struct SettingsPage {
         onGoOtherStep: () => {
           this.switchPairSub(name === 'pair_prepare' ? 'pair_connect' : 'pair_prepare');
         },
-        onPaired: (b: string, t: string, host: string, lan: string[], hostId?: string, e2eePub?: string) => {
+        onPaired: (
+          b: string,
+          t: string,
+          host: string,
+          lan: string[],
+          hostId?: string,
+          e2eePub?: string,
+          isCustomName?: boolean,
+          rawHost?: string
+        ) => {
           this.popAllPairSub();
-          this.onSaveLan(b, t, lan, hostId, e2eePub, host);
+          this.onSaveLan(b, t, lan, hostId, e2eePub, host, isCustomName, rawHost);
           this.editBase = b;
           this.editToken = t;
           Api.clearBackendsCache();
@@ -945,7 +979,7 @@ export struct SettingsPage {
     } else if (name === 'web_console') {
       WebConsolePage({
         api: this.api,
-        hostName: this.machineName !== '' ? this.machineName : (this.info !== null ? this.info.host : ''),
+        hostName: this.activeMachineLabel() !== '' ? this.activeMachineLabel() : (this.info !== null ? this.info.host : ''),
         onExit: () => { this.closeSub(); }
       })
     }

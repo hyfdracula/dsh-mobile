@@ -5,6 +5,14 @@
  */
 import http from '@ohos.net.http';
 import { ErrBody } from './ApiTypes';
+import {
+  isLanUrlWithSubnets,
+  isRawHttpIpv4Url as isRawHttpIpv4UrlPure,
+  isRawIpv4Url as isRawIpv4UrlPure,
+  isRawIpv6Url as isRawIpv6UrlPure,
+  isStaticLanUrl
+} from './LanRules';
+import { Net } from './Net';
 
 export function httpMethodOf(method: string): http.RequestMethod {
   if (method === 'POST') {
@@ -73,82 +81,33 @@ export function classifyError(msg: string): string {
 }
 
 /**
- * 判断地址是否为局域网/本机回环地址：
- * 覆盖 IPv4 私有段（10/127/169.254/192.168/172.16..31）、localhost、单段主机名/.local、
- * 以及 IPv6 回环与链路/唯一本地地址（::1 / fe80 / fc / fd）。
+ * 判断地址是否为局域网/本机回环/私网地址：
+ * 覆盖 IPv4 私有段与共享内网（10/127/169.254/192.168/172.16..31/100.64..127/0）、常见非标 172.168/16 路由局域网段、
+ * 当前设备活跃 Wi-Fi/以太网真实子网（覆盖任意企业/校园内网）、localhost、单段主机名/.local/.lan、
+ * 以及 IPv6 回环与链路/唯一本地地址（::1 / fe80::/10 / fc00::/7）。
+ * 仅对非静态裸 IPv4 字面量查询活跃子网缓存，避免空串/域名/常规私网触发无谓的系统网络查询。
  */
 export function isLanUrl(u: string): boolean {
-  const trimmed: string = u.trim();
-  if (trimmed === '') {
+  if (u.trim() === '') {
     return false;
   }
-  const noScheme: string = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
-  const cutMatch: number = noScheme.search(/[/?#]/);
-  const hostPort: string = cutMatch >= 0 ? noScheme.substring(0, cutMatch) : noScheme;
-  let host: string = '';
-  if (hostPort.startsWith('[')) {
-    const closeIdx: number = hostPort.indexOf(']');
-    host = closeIdx > 1 ? hostPort.substring(1, closeIdx) : hostPort.substring(1);
-  } else if (hostPort.indexOf(':') !== hostPort.lastIndexOf(':')) {
-    host = hostPort;
-  } else {
-    const colonIdx: number = hostPort.indexOf(':');
-    host = colonIdx >= 0 ? hostPort.substring(0, colonIdx) : hostPort;
-  }
-  const zoneIdx: number = host.indexOf('%');
-  if (zoneIdx >= 0) {
-    host = host.substring(0, zoneIdx);
-  }
-  host = host.toLowerCase();
-  if (host === '') {
-    return false;
-  }
-  if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') {
+  if (isStaticLanUrl(u)) {
     return true;
   }
-  if (host.indexOf(':') >= 0) {
-    if (host.startsWith('fe80') || host.startsWith('fc') || host.startsWith('fd')) {
-      return true;
-    }
+  if (!isRawIpv4UrlPure(u)) {
     return false;
   }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
-    if (host.startsWith('127.') || host.startsWith('10.') || host.startsWith('192.168.') ||
-      host.startsWith('169.254.') || host.startsWith('0.')) {
-      return true;
-    }
-    const parts: string[] = host.split('.');
-    if (parts[0] === '172') {
-      const second: number = Number.parseInt(parts[1], 10);
-      return second >= 16 && second <= 31;
-    }
-    return false;
-  }
-  if (host.endsWith('.local') || host.endsWith('.lan')) {
-    return true;
-  }
-  return host.indexOf('.') < 0;
+  return isLanUrlWithSubnets(u, Net.localIpv4Subnets());
+}
+
+/** 判断地址是否为明文 HTTP 裸 IPv4 字面量（如 http://172.168.1.70:8901）。 */
+export function isRawHttpIpv4Url(u: string): boolean {
+  return isRawHttpIpv4UrlPure(u);
 }
 
 /** 判断地址主机部分是否为裸 IPv6 字面量（如 http://[2409:...]:8901）。家用宽带路由器常默认拦截入站 IPv6，不可当作公网隧道入口。 */
 export function isRawIpv6Url(u: string): boolean {
-  const trimmed: string = u.trim();
-  if (trimmed === '') {
-    return false;
-  }
-  const noScheme: string = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
-  const cutMatch: number = noScheme.search(/[/?#]/);
-  const hostPort: string = cutMatch >= 0 ? noScheme.substring(0, cutMatch) : noScheme;
-  let host: string = '';
-  if (hostPort.startsWith('[')) {
-    const closeIdx: number = hostPort.indexOf(']');
-    host = closeIdx > 1 ? hostPort.substring(1, closeIdx) : hostPort.substring(1);
-  } else if (hostPort.indexOf(':') !== hostPort.lastIndexOf(':')) {
-    host = hostPort;
-  } else {
-    return false;
-  }
-  return host.indexOf(':') >= 0;
+  return isRawIpv6UrlPure(u);
 }
 
 export function sleep(ms: number): Promise<void> {

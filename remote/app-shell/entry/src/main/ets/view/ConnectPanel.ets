@@ -2,7 +2,7 @@ import { Api } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
 import { CardIcon } from '../common/CardIcon';
 import { Haptics } from '../common/Haptics';
-import { Machines } from '../common/Machines';
+import { Machine, Machines, MAX_MACHINE_NAME_LEN, sanitizeMachineName } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Pairing } from '../common/Pairing';
@@ -12,6 +12,7 @@ import { Tokens } from '../common/Tokens';
 import { HintLabel } from '../common/Widgets';
 import { DeviceCard } from './DeviceCard';
 import { MachineList } from './MachineList';
+import { MachineRenameSheet, machineRenameSheetOpts } from './MachineRenameSheet';
 
 const NET_MODE_OPTIONS: PickerOption[] = [
   { id: 'auto', label: '自动', sub: '同 Wi-Fi 优先局域网直连，出门自动切公网' },
@@ -59,6 +60,7 @@ export struct ConnectPanel {
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('machineName') liveMachineName: string = '';
 
   @State private addOn: boolean = false;
   @State private addBase: string = '';
@@ -69,7 +71,10 @@ export struct ConnectPanel {
   @State private renameOn: boolean = false;
   @State private renameId: string = '';
   @State private renameName: string = '';
-  @State private renameErr: string = '';
+  @State private renameDefault: string = '';
+  @State private renameAddr: string = '';
+  @State private renameIsCustom: boolean = false;
+  @State private renameOpenSeq: number = 0;
   @State private entered: boolean = true;
   private enterTimer: number = -1;
   private wave: BloomWaveTracker = new BloomWaveTracker();
@@ -133,22 +138,46 @@ export struct ConnectPanel {
     Haptics.confirm();
     this.addErr = '';
     this.addOn = false;
-    this.onAddMachine(norm, rawToken, this.addName.trim());
+    this.onAddMachine(norm, rawToken, sanitizeMachineName(this.addName));
     Toast.ok('已添加并切换');
   }
 
-  private submitRenameMachine(): void {
-    const name: string = this.renameName.trim();
-    if (name === '') {
-      this.renameErr = '电脑名称不能为空。';
-      Haptics.error();
-      return;
+  private openRenameFor(id: string, fallbackName: string = ''): void {
+    const m: Machine | null = Machines.getById(id);
+    if (m !== null) {
+      this.renameId = m.id;
+      this.renameName = m.name !== '' ? m.name : fallbackName;
+      this.renameDefault = Machines.defaultNameOf(m);
+      this.renameAddr = Machines.primaryAddressOf(m);
+      this.renameIsCustom = m.customName === true;
+    } else {
+      const targetId: string = id !== '' ? id : Machines.activeId();
+      if (targetId === '') {
+        return;
+      }
+      this.renameId = targetId;
+      this.renameName = fallbackName !== '' ? fallbackName : (this.liveMachineName !== '' ? this.liveMachineName : this.machineName);
+      this.renameDefault = '';
+      this.renameAddr = this.currentBase;
+      this.renameIsCustom = false;
     }
-    Haptics.confirm();
-    Machines.rename(this.renameId, name);
-    this.renameErr = '';
-    this.renameOn = false;
-    Toast.ok('已重命名');
+    this.renameOpenSeq += 1;
+    this.renameOn = true;
+  }
+
+  private commitRenameMachine(nextName: string): void {
+    if (Machines.rename(this.renameId, nextName)) {
+      this.renameOn = false;
+      Toast.ok('已更新设备名称');
+    }
+  }
+
+  private resetRenameMachine(): void {
+    const restored: string = Machines.resetName(this.renameId);
+    if (restored !== '') {
+      this.renameOn = false;
+      Toast.ok('已恢复默认名称');
+    }
   }
 
   @Builder
@@ -196,11 +225,14 @@ export struct ConnectPanel {
         .alignItems(VerticalAlign.Center)
         .margin({ bottom: 14 })
 
-        TextInput({ text: this.addName, placeholder: '备注名称（可留空）' })
+        TextInput({ text: this.addName, placeholder: '自定义设备名称（可选，如公司台式机）' })
+          .id('add_machine_name_input')
           .height(44)
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
           .placeholderColor(Tokens.dim2)
+          .maxLength(MAX_MACHINE_NAME_LEN)
+          .cancelButton({ style: CancelButtonStyle.INPUT })
           .borderRadius(Tokens.rInput)
           .backgroundColor(Tokens.surface2)
           .margin({ bottom: 10 })
@@ -292,78 +324,23 @@ export struct ConnectPanel {
 
   @Builder
   renameMachineSheet() {
-    Scroll() {
-      Column() {
-        Text('重命名这台电脑')
-          .fontSize(Tokens.fsTitle)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(Tokens.fg)
-          .margin({ bottom: 14 })
-
-        TextInput({ text: this.renameName, placeholder: '给这台电脑起个名字' })
-          .height(44)
-          .fontSize(Tokens.fsBody)
-          .fontColor(Tokens.fg)
-          .placeholderColor(Tokens.dim2)
-          .borderRadius(Tokens.rInput)
-          .backgroundColor(Tokens.surface2)
-          .onChange((v: string) => {
-            this.renameName = v;
-            if (this.renameErr !== '') {
-              this.renameErr = '';
-            }
-          })
-
-        if (this.renameErr !== '') {
-          Text(this.renameErr)
-            .fontSize(Tokens.fsFoot)
-            .fontColor(Tokens.err)
-            .lineHeight(18)
-            .width('100%')
-            .padding(10)
-            .margin({ top: 10 })
-            .backgroundColor(Tokens.intrBg)
-            .borderRadius(Tokens.rSm)
-        }
-
-        Row() {
-          Text('取消')
-            .fontSize(Tokens.fsBody)
-            .fontColor(Tokens.fg)
-            .layoutWeight(1)
-            .height(46)
-            .textAlign(TextAlign.Center)
-            .borderRadius(Tokens.rInput)
-            .backgroundColor(Tokens.surface2)
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              Haptics.soft();
-              this.renameOn = false;
-            })
-          Text('保存')
-            .fontSize(Tokens.fsBody)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Tokens.accentInk)
-            .layoutWeight(1)
-            .height(46)
-            .textAlign(TextAlign.Center)
-            .borderRadius(Tokens.rInput)
-            .backgroundColor(Tokens.accent)
-            .margin({ left: 10 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              this.submitRenameMachine();
-            })
-        }
-        .width('100%')
-        .margin({ top: 16 })
+    MachineRenameSheet({
+      machineId: this.renameId,
+      initialName: this.renameName,
+      openSeq: this.renameOpenSeq,
+      defaultName: this.renameDefault,
+      primaryAddr: this.renameAddr,
+      isCustom: this.renameIsCustom,
+      onCancel: () => {
+        this.renameOn = false;
+      },
+      onConfirm: (nextName: string) => {
+        this.commitRenameMachine(nextName);
+      },
+      onResetDefault: () => {
+        this.resetRenameMachine();
       }
-      .width('100%')
-      .padding({ left: 18, right: 18, top: 18, bottom: this.bottomInset + 20 })
-      .alignItems(HorizontalAlign.Start)
-    }
-    .width('100%')
-    .scrollBar(BarState.Off)
+    })
   }
 
   @Builder
@@ -458,10 +435,7 @@ export struct ConnectPanel {
           this.confirmRemoveMachine(id);
         },
         onRename: (id: string, name: string) => {
-          this.renameId = id;
-          this.renameName = name;
-          this.renameErr = '';
-          this.renameOn = true;
+          this.openRenameFor(id, name);
         }
       })
 
@@ -469,9 +443,9 @@ export struct ConnectPanel {
         .width(0)
         .height(0)
         .bindSheet($$this.renameOn, this.renameMachineSheet(),
-          Mat.sheetOpts(this.hdsOn, SheetSize.FIT_CONTENT, () => {
+          machineRenameSheetOpts(this.hdsOn, () => {
             this.renameOn = false;
-          }, true, true))
+          }))
 
       // 精简醒目的添加电脑入口区：主按钮一键扫码/粘贴令牌，下方并列手动添加与首次配对引导，消除顶栏与多芯片重复
       Column({ space: 8 }) {
@@ -719,13 +693,19 @@ export struct ConnectPanel {
 
       // 7-12. 当前设备概况与断开/移除（内部逐条独立卡片，共享同一空间波纹追踪器）
       DeviceCard({
-        name: this.machineName,
+        name: this.liveMachineName !== '' ? this.liveMachineName : this.machineName,
         base: this.currentBase,
         pluginVersion: this.pluginVersion,
         sessions: this.sessionsCount,
         startIdx: 7,
         entered: this.entered,
         wave: this.wave,
+        onRename: (): void => {
+          const cur: Machine | null = Machines.active();
+          if (cur !== null) {
+            this.openRenameFor(cur.id, cur.name);
+          }
+        },
         onReconnect: (): void => {
           this.onReconnect();
         },

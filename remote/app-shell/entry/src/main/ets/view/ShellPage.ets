@@ -34,7 +34,16 @@ export struct ShellPage {
   defaultLan: string = '';
   onReset: () => void = () => {};
   onSave: (b: string, t: string) => void = () => {};
-  onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => void = () => {};
+  onSaveLan: (
+    b: string,
+    t: string,
+    lan: string[],
+    hostId?: string,
+    e2eePub?: string,
+    hostName?: string,
+    isCustomName?: boolean,
+    rawHost?: string
+  ) => void = () => {};
   /** 当前电脑名（多电脑切换时显示在设置 -> 连接里） */
   @Prop machineName: string = '';
   onPickMachine: (id: string) => void = () => {};
@@ -614,8 +623,17 @@ export struct ShellPage {
       onAddMachine: (wan: string, token: string, name: string) => {
         this.onAddMachine(wan, token, name);
       },
-      onSaveLan: (b: string, t: string, lan: string[], hostId?: string, e2eePub?: string, hostName?: string) => {
-        this.onSaveLan(b, t, lan, hostId, e2eePub, hostName);
+      onSaveLan: (
+        b: string,
+        t: string,
+        lan: string[],
+        hostId?: string,
+        e2eePub?: string,
+        hostName?: string,
+        isCustomName?: boolean,
+        rawHost?: string
+      ) => {
+        this.onSaveLan(b, t, lan, hostId, e2eePub, hostName, isCustomName, rawHost);
       },
       onTheme: (m: string) => {
         this.onTheme(m);

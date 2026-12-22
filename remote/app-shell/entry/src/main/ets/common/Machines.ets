@@ -1,33 +1,35 @@
 import preferences from '@ohos.data.preferences';
 import { AppCtx } from './AppCtx';
-import { isLanUrl, isRawIpv6Url } from './ApiUtil';
+import { LocalIpv4Subnet } from './LanRules';
 import { LinkLog } from './LinkLog';
+import {
+  Machine,
+  MAX_MACHINE_NAME_LEN,
+  applyMachineHostNameMeta,
+  applyMachineRename,
+  applyMachineResetName,
+  hasMachineLanChannel,
+  hasMachineWanChannel,
+  hostOfMachineUrl,
+  looksDefaultMachineName,
+  machineChannelLabel,
+  machineDefaultName,
+  machineHasE2ee,
+  machinePopupSub,
+  machinePrimaryAddress,
+  machineSubInfoLine,
+  mergeMachineUrls,
+  migrateLegacyLanInWan,
+  normalizeMachineLanList,
+  rowWanPriorityWithSubnets,
+  sanitizeMachineName,
+  trimMachineUrl,
+  wanPriorityWithSubnets
+} from './MachineLogic';
+import { Net } from './Net';
 import { Secret } from './Secret';
 
-/**
- * 一台已经配对过的电脑。
- * 一个手机可以同时记着多台，切换时只换「当前这台」的地址与令牌，
- * 会话列表、聊天页都跟着换过去。
- */
-export interface Machine {
-  /** 稳定标识：优先用配对时电脑报的 host，没有就用公网地址 */
-  id: string;
-  /** 显示名，默认取 host（局域网 IP:端口或主机名） */
-  name: string;
-  /** 公网/隧道入口（仅当无公网地址时暂存局域网地址） */
-  wan: string;
-  /** 局域网候选地址（同一个 Wi-Fi 下优先走这个） */
-  lan: string[];
-  token: string;
-  /** 最后一次使用时间，用来排序 */
-  at: number;
-  /** 宿主持久设备 ID（用于同机公网/局域网自动去重合并与 E2EE 会话绑定） */
-  hostId?: string;
-  /** 宿主 X25519 静态公钥（Base64URL，用于 Noise_IK 端到端加密） */
-  e2eePub?: string;
-  /** 用户是否手动重命名过（true 时合并刷新不覆盖自定义名称） */
-  customName?: boolean;
-}
+export { Machine, MAX_MACHINE_NAME_LEN, sanitizeMachineName };
 
 interface MachineFile {
   rows: Machine[];
@@ -42,40 +44,8 @@ let rows: Machine[] = [];
 let activeId: string = '';
 let ver: number = 0;
 
-function trimUrl(raw: string): string {
-  const s: string = raw.trim();
-  let end: number = s.length;
-  while (end > 0 && s.charAt(end - 1) === '/') {
-    end -= 1;
-  }
-  return s.substring(0, end);
-}
-
-function hostOf(base: string): string {
-  let s: string = trimUrl(base);
-  const i: number = s.indexOf('://');
-  if (i >= 0) {
-    s = s.substring(i + 3);
-  }
-  const j: number = s.indexOf('/');
-  if (j >= 0) {
-    s = s.substring(0, j);
-  }
-  return s;
-}
-
-function normalizeLanList(list: string[] | undefined): string[] {
-  const out: string[] = [];
-  if (list === undefined || list === null) {
-    return out;
-  }
-  for (let i = 0; i < list.length; i++) {
-    const u: string = trimUrl(list[i]);
-    if (u !== '' && out.indexOf(u) < 0) {
-      out.push(u);
-    }
-  }
-  return out;
+function activeSubnets(): LocalIpv4Subnet[] {
+  return Net.localIpv4Subnets();
 }
 
 function tokenOfRow(row: Machine): string {
@@ -88,12 +58,12 @@ function tokenOfRow(row: Machine): string {
 
 function allUrlsOf(wan: string, lan: string[]): string[] {
   const out: string[] = [];
-  const w: string = trimUrl(wan);
+  const w: string = trimMachineUrl(wan);
   if (w !== '') {
     out.push(w);
   }
   for (let i = 0; i < lan.length; i++) {
-    const u: string = trimUrl(lan[i]);
+    const u: string = trimMachineUrl(lan[i]);
     if (u !== '' && out.indexOf(u) < 0) {
       out.push(u);
     }
@@ -129,101 +99,6 @@ function sameMachineRow(a: Machine, b: Machine): boolean {
   return false;
 }
 
-/** 评估一个地址作为公网入口的优先级：0=局域网/空，1=裸 IPv6（家用路由器常默认拦截入站），2=公网 HTTP 域名/IPv4，3=公网 HTTPS 隧道。 */
-function wanPriority(u: string): number {
-  const clean: string = trimUrl(u);
-  if (clean === '' || isLanUrl(clean)) {
-    return 0;
-  }
-  if (isRawIpv6Url(clean)) {
-    return 1;
-  }
-  return clean.toLowerCase().startsWith('https://') ? 3 : 2;
-}
-
-function mergeUrlsInto(target: Machine, incomingWan: string, incomingLan: string[]): void {
-  const curWan: string = trimUrl(target.wan);
-  const newWan: string = trimUrl(incomingWan);
-  const curLan: string[] = normalizeLanList(target.lan);
-  const newLan: string[] = normalizeLanList(incomingLan);
-
-  // 优先选 HTTPS/公网域名入口写入 wan；绝不把 lan[] 中附带的裸 IPv6（如家用宽带 2409:...）提拔为公网入口
-  let bestWan: string = '';
-  let bestScore: number = 0;
-  const considerWan = (u: string, allowIpv6: boolean): void => {
-    const clean: string = trimUrl(u);
-    const score: number = wanPriority(clean);
-    if (score === 0) {
-      return;
-    }
-    if (score === 1 && !allowIpv6) {
-      return;
-    }
-    if (score > bestScore) {
-      bestWan = clean;
-      bestScore = score;
-    }
-  };
-
-  // 先看显式入参（新地址优先级同分时胜出，便于无缝切换新隧道），再看现有 wan
-  considerWan(newWan, false);
-  for (let i = 0; i < newLan.length; i++) {
-    considerWan(newLan[i], false);
-  }
-  considerWan(curWan, false);
-  for (let i = 0; i < curLan.length; i++) {
-    considerWan(curLan[i], false);
-  }
-  // 仅当无任何 HTTPS / 公网域名 / IPv4 入口，且调用方显式把裸 IPv6 作为主入口传入时才保底
-  if (bestWan === '') {
-    considerWan(newWan, true);
-    considerWan(curWan, true);
-  }
-
-  const lanMerged: string[] = [];
-  const pushLan = (u: string): void => {
-    if (u !== '' && isLanUrl(u) && lanMerged.indexOf(u) < 0) {
-      lanMerged.push(u);
-    }
-  };
-  if (newWan !== '' && isLanUrl(newWan)) {
-    pushLan(newWan);
-  }
-  for (let i = 0; i < newLan.length; i++) {
-    pushLan(newLan[i]);
-  }
-  if (curWan !== '' && isLanUrl(curWan)) {
-    pushLan(curWan);
-  }
-  for (let i = 0; i < curLan.length; i++) {
-    pushLan(curLan[i]);
-  }
-
-  if (bestWan === '') {
-    if (newWan !== '') {
-      bestWan = newWan;
-    } else if (curWan !== '') {
-      bestWan = curWan;
-    } else if (lanMerged.length > 0) {
-      bestWan = lanMerged[0];
-    }
-  }
-
-  target.wan = bestWan;
-  target.lan = lanMerged;
-}
-
-function looksDefaultName(row: Machine): boolean {
-  if (row.customName === true) {
-    return false;
-  }
-  const n: string = row.name !== undefined ? row.name.trim() : '';
-  if (n === '' || n === row.id || n === hostOf(row.wan) || n === row.wan) {
-    return true;
-  }
-  return false;
-}
-
 /**
  * 扫描并合并历史分裂记录（同 hostId、同 Secret 令牌或重叠地址）。
  * 返回是否发生了合并。
@@ -232,6 +107,7 @@ function dedupeRows(): boolean {
   if (rows.length <= 1) {
     return false;
   }
+  const subnets: LocalIpv4Subnet[] = activeSubnets();
   // 优先保留当前激活项、带公网地址项以及最近使用项
   const sorted: Machine[] = rows.slice();
   sorted.sort((a: Machine, b: Machine) => {
@@ -240,8 +116,8 @@ function dedupeRows(): boolean {
     if (aAct !== bAct) {
       return bAct - aAct;
     }
-    const aWan: number = wanPriority(a.wan);
-    const bWan: number = wanPriority(b.wan);
+    const aWan: number = rowWanPriorityWithSubnets(a, subnets);
+    const bWan: number = rowWanPriorityWithSubnets(b, subnets);
     if (aWan !== bWan) {
       return bWan - aWan;
     }
@@ -268,17 +144,23 @@ function dedupeRows(): boolean {
     const dupTok: string = tokenOfRow(cand);
     const bestTok: string = keepTok !== '' ? keepTok : dupTok;
 
-    mergeUrlsInto(hit, cand.wan, cand.lan);
+    mergeMachineUrls(hit, cand.wan, cand.lan, subnets);
     if ((hit.hostId === undefined || hit.hostId === '') && cand.hostId !== undefined && cand.hostId !== '') {
       hit.hostId = cand.hostId;
     }
     if ((hit.e2eePub === undefined || hit.e2eePub === '') && cand.e2eePub !== undefined && cand.e2eePub !== '') {
       hit.e2eePub = cand.e2eePub;
     }
+    if ((hit.hostName === undefined || hit.hostName === '') && cand.hostName !== undefined && cand.hostName !== '') {
+      hit.hostName = cand.hostName;
+    }
     if (cand.customName === true && hit.customName !== true && cand.name !== '') {
+      if ((hit.hostName === undefined || hit.hostName === '') && hit.name !== '' && !looksDefaultMachineName(hit)) {
+        hit.hostName = hit.name;
+      }
       hit.name = cand.name;
       hit.customName = true;
-    } else if (looksDefaultName(hit) && cand.name !== '' && !looksDefaultName(cand)) {
+    } else if (looksDefaultMachineName(hit) && cand.name !== '' && !looksDefaultMachineName(cand)) {
       hit.name = cand.name;
     }
     if (cand.at > hit.at) {
@@ -328,9 +210,13 @@ function load(): void {
       rows = f.rows !== undefined && f.rows !== null ? f.rows : [];
       activeId = f.active !== undefined && f.active !== null ? f.active : '';
       let dirty: boolean = false;
+      const subnets: LocalIpv4Subnet[] = rows.length > 0 ? activeSubnets() : [];
       for (let i = 0; i < rows.length; i++) {
-        rows[i].wan = trimUrl(rows[i].wan !== undefined ? rows[i].wan : '');
-        rows[i].lan = normalizeLanList(rows[i].lan);
+        rows[i].wan = trimMachineUrl(rows[i].wan !== undefined ? rows[i].wan : '');
+        rows[i].lan = normalizeMachineLanList(rows[i].lan);
+        if (migrateLegacyLanInWan(rows[i], subnets)) {
+          dirty = true;
+        }
         // 旧版本把每台电脑的令牌明文写在这里：迁进 Asset Store，然后把明文清掉。
         if (rows[i].token !== undefined && rows[i].token !== '') {
           if (Secret.saveFor(rows[i].id, rows[i].token)) {
@@ -346,6 +232,7 @@ function load(): void {
         flush();
       } else {
         AppStorage.setOrCreate('activeMachineId', activeId);
+        AppStorage.setOrCreate('machineName', nameOf(activeId));
       }
     }
   } catch (e) {
@@ -411,6 +298,62 @@ export class Machines {
     return m !== null ? m.name : '';
   }
 
+  static getById(id: string): Machine | null {
+    load();
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) {
+        return rows[i];
+      }
+    }
+    return null;
+  }
+
+  /** 返回这台电脑未自定义时的默认展示名（优先原始主机名，回退地址主机部分或 ID）。 */
+  static defaultNameOf(m: Machine): string {
+    return machineDefaultName(m);
+  }
+
+  /** 返回这台电脑的主连接地址（优先公网/隧道地址，回退首个局域网地址）。 */
+  static primaryAddressOf(m: Machine): string {
+    return machinePrimaryAddress(m);
+  }
+
+  /** 判断电脑是否具备独立公网通路（全仓 MachineList 与 SessionHeaderBar 单源共享）。 */
+  static hasWanChannel(m: Machine): boolean {
+    return hasMachineWanChannel(m, activeSubnets());
+  }
+
+  /** 判断电脑是否具备局域网通路（全仓 MachineList 与 SessionHeaderBar 单源共享）。 */
+  static hasLanChannel(m: Machine): boolean {
+    return hasMachineLanChannel(m, activeSubnets());
+  }
+
+  /** 是否同时拥有局域网与公网双通路。 */
+  static isDualChannel(m: Machine): boolean {
+    const subnets: LocalIpv4Subnet[] = activeSubnets();
+    return hasMachineWanChannel(m, subnets) && hasMachineLanChannel(m, subnets);
+  }
+
+  /** 统一通路标签文案（局域网 + 公网 / 局域网 / 公网）。 */
+  static channelLabel(m: Machine): string {
+    return machineChannelLabel(m, activeSubnets());
+  }
+
+  /** 是否已钉扎端到端加密主机公钥。 */
+  static hasE2ee(m: Machine): boolean {
+    return machineHasE2ee(m);
+  }
+
+  /** 首页「切换电脑」弹出项副标题。 */
+  static popupSub(m: Machine): string {
+    return machinePopupSub(m, activeSubnets());
+  }
+
+  /** 电脑列表项底行说明（含自定义名称时的原始主机名对照）。 */
+  static subInfoLine(m: Machine, timeAgoText: string): string {
+    return machineSubInfoLine(m, timeAgoText);
+  }
+
   /** 按优先级查找是否为同一台已配对电脑；hostId 不同视为另一台电脑绝不合并。 */
   private static findMatch(wan: string, token: string, lan: string[], hostId: string): Machine | null {
     const hid: string = hostId.trim();
@@ -437,7 +380,7 @@ export class Machines {
         return rows[i];
       }
     }
-    const h: string = hostOf(wan);
+    const h: string = hostOfMachineUrl(wan);
     if (h !== '') {
       for (let i = 0; i < rows.length; i++) {
         if (!hostMismatch(rows[i]) && rows[i].id === h) {
@@ -451,7 +394,7 @@ export class Machines {
   /**
    * 新增或合并更新一台电脑（F08 / L6）：
    * 按 hostId -> 同 Secret 令牌 -> 地址交集 -> hostOf(wan) 顺序自动去重合并，
-   * 保留非局域网地址在 wan、所有局域网地址去重并入 lan[]。
+   * 保留非局域网地址在 wan、所有局域网地址去重并入 lan[]，并保护用户自定义名称与原始主机名。
    */
   static upsertEx(
     wan: string,
@@ -460,19 +403,24 @@ export class Machines {
     name: string = '',
     activate: boolean = true,
     hostId: string = '',
-    e2eePub: string = ''
+    e2eePub: string = '',
+    isCustomName: boolean = false,
+    rawHostName: string = ''
   ): Machine {
     load();
-    const normWan: string = trimUrl(wan);
-    const normLan: string[] = normalizeLanList(lan);
+    const subnets: LocalIpv4Subnet[] = activeSubnets();
+    const normWan: string = trimMachineUrl(wan);
+    const normLan: string[] = normalizeMachineLanList(lan);
     const cleanHostId: string = hostId.trim();
     const cleanPub: string = e2eePub.trim();
-    const cleanName: string = name.trim();
+    const cleanName: string = isCustomName ? sanitizeMachineName(name) : name.trim();
+    const cleanRawHost: string = rawHostName.trim();
+    const effectiveRawHost: string = cleanRawHost !== '' ? cleanRawHost : (!isCustomName ? cleanName : '');
     const now: number = Date.now();
 
     let found: Machine | null = Machines.findMatch(normWan, token, normLan, cleanHostId);
     if (found !== null) {
-      mergeUrlsInto(found, normWan, normLan);
+      mergeMachineUrls(found, normWan, normLan, subnets);
       if (token !== '') {
         found.token = Secret.saveFor(found.id, token) ? '' : token;
       }
@@ -489,7 +437,13 @@ export class Machines {
           found.e2eePub = cleanPub;
         }
       }
-      if (cleanName !== '' && found.customName !== true) {
+      if (effectiveRawHost !== '') {
+        found.hostName = effectiveRawHost;
+      }
+      if (isCustomName && cleanName !== '') {
+        found.name = cleanName;
+        found.customName = true;
+      } else if (cleanName !== '' && found.customName !== true) {
         found.name = cleanName;
       } else if (found.name === '') {
         found.name = cleanName !== '' ? cleanName : found.id;
@@ -504,13 +458,19 @@ export class Machines {
         token: '',
         at: now
       };
-      mergeUrlsInto(temp, normWan, normLan);
-      const idBase: string = hostOf(temp.wan);
+      mergeMachineUrls(temp, normWan, normLan, subnets);
+      const idBase: string = hostOfMachineUrl(temp.wan);
       const id: string = idBase !== '' ? idBase : (cleanHostId !== '' ? cleanHostId : temp.wan);
       const stored: string = token !== '' ? (Secret.saveFor(id, token) ? '' : token) : '';
       temp.id = id;
       temp.name = cleanName !== '' ? cleanName : id;
       temp.token = stored;
+      if (isCustomName && cleanName !== '') {
+        temp.customName = true;
+      }
+      if (effectiveRawHost !== '') {
+        temp.hostName = effectiveRawHost;
+      }
       if (cleanHostId !== '') {
         temp.hostId = cleanHostId;
       }
@@ -534,14 +494,15 @@ export class Machines {
     return Machines.upsertEx(wan, token, lan, name, activate, '', '');
   }
 
-  /** 回写 /api/info 探测到的 hostId / e2eePub / 新局域网候选 / 公网隧道地址并触发同机去重与公网入口自愈。 */
+  /** 回写 /api/info 探测到的 hostId / e2eePub / 新局域网候选 / 公网隧道地址与原始主机名并触发同机去重与入口自愈。 */
   static updateMeta(
     id: string,
     hostId: string,
     e2eePub: string,
     lanAdd: string[] = [],
     publicUrl: string = '',
-    allowReplaceWan: boolean = false
+    allowReplaceWan: boolean = false,
+    hostName: string = ''
   ): Machine | null {
     load();
     let target: Machine | null = null;
@@ -554,12 +515,16 @@ export class Machines {
     if (target === null) {
       return null;
     }
+    const subnets: LocalIpv4Subnet[] = activeSubnets();
     let changed: boolean = false;
     const cleanHid: string = hostId.trim();
     const cleanPub: string = e2eePub.trim();
-    const cleanPubUrl: string = trimUrl(publicUrl);
+    const cleanPubUrl: string = trimMachineUrl(publicUrl);
     const oldHid: string = target.hostId !== undefined ? target.hostId.trim() : '';
     const oldPub: string = target.e2eePub !== undefined ? target.e2eePub.trim() : '';
+    if (applyMachineHostNameMeta(target, hostName)) {
+      changed = true;
+    }
     if (cleanHid !== '' && target.hostId !== cleanHid) {
       target.hostId = cleanHid;
       changed = true;
@@ -573,9 +538,12 @@ export class Machines {
         changed = true;
       }
     }
-    if (cleanPubUrl !== '' && wanPriority(cleanPubUrl) >= 2 && target.wan !== cleanPubUrl) {
-      const curScore: number = wanPriority(target.wan);
-      const nextScore: number = wanPriority(cleanPubUrl);
+    if (migrateLegacyLanInWan(target, subnets)) {
+      changed = true;
+    }
+    if (cleanPubUrl !== '' && wanPriorityWithSubnets(cleanPubUrl, subnets) >= 2 && target.wan !== cleanPubUrl) {
+      const curScore: number = rowWanPriorityWithSubnets(target, subnets);
+      const nextScore: number = wanPriorityWithSubnets(cleanPubUrl, subnets);
       if (nextScore > curScore || (allowReplaceWan && nextScore >= curScore)) {
         target.wan = cleanPubUrl;
         changed = true;
@@ -584,7 +552,7 @@ export class Machines {
     if (lanAdd.length > 0) {
       const beforeCount: number = target.lan.length;
       const beforeWan: string = target.wan;
-      mergeUrlsInto(target, '', lanAdd);
+      mergeMachineUrls(target, '', lanAdd, subnets);
       if (target.lan.length !== beforeCount || target.wan !== beforeWan) {
         changed = true;
       }
@@ -611,19 +579,32 @@ export class Machines {
     return null;
   }
 
-  static rename(id: string, name: string): void {
+  static rename(id: string, name: string): boolean {
     load();
-    const trimmed: string = name.trim();
-    if (trimmed === '') {
-      return;
-    }
+    let hit: boolean = false;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].id === id) {
-        rows[i].name = trimmed;
-        rows[i].customName = true;
+        hit = applyMachineRename(rows[i], name);
+        break;
       }
     }
-    flush();
+    if (hit) {
+      flush();
+    }
+    return hit;
+  }
+
+  /** 恢复为设备默认名称（优先电脑上报的主机名，回退地址主机部分），并清除自定义标记。 */
+  static resetName(id: string): string {
+    load();
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) {
+        const fallback: string = applyMachineResetName(rows[i]);
+        flush();
+        return fallback;
+      }
+    }
+    return '';
   }
 
   static remove(id: string): void {

@@ -1,7 +1,6 @@
 import { Tokens } from '../../common/Tokens';
 import { Motion, MOTION_VIVID } from '../../common/Motion';
 import { Machine, Machines } from '../../common/Machines';
-import { isLanUrl } from '../../common/ApiUtil';
 import { Marks } from '../../common/Marks';
 import { Unread } from '../../common/Unread';
 import { Toast } from '../../common/Toast';
@@ -34,6 +33,7 @@ export struct SessionHeaderBar {
   onOpenNewWs: () => void = () => {};
   onExitArchived: () => void = () => {};
   onPickMachine: (id: string) => void = () => {};
+  onRenameActiveMachine: () => void = () => {};
   onOpenRemoteDesktop: () => void = () => {};
   onSelectGroupBy: (g: string) => void = () => {};
   onSelectSortBy: (sb: string) => void = () => {};
@@ -272,14 +272,6 @@ export struct SessionHeaderBar {
     })
   }
 
-  private machineSub(m: Machine): string {
-    const hasWan: boolean = m.wan !== '' && !isLanUrl(m.wan);
-    const hasLan: boolean = (m.lan !== undefined && m.lan.length > 0) || (m.wan !== '' && isLanUrl(m.wan));
-    const channel: string = hasWan && hasLan ? '局域网 + 公网' : (hasLan ? '局域网' : '公网');
-    const enc: string = m.e2eePub !== undefined && m.e2eePub !== '' ? ' · 加密' : '';
-    return channel + enc;
-  }
-
   private buildDevSections(): PopupSection[] {
     const _v: number = this.machinesVer;
     const list: Machine[] = _v >= 0 ? Machines.list() : [];
@@ -296,7 +288,7 @@ export struct SessionHeaderBar {
       const item: PopupItem = {
         id: 'dev:' + m.id,
         label: m.name !== '' ? m.name : m.id,
-        sub: this.machineSub(m),
+        sub: Machines.popupSub(m),
         checked: m.id === curId
       };
       items.push(item);
@@ -304,11 +296,27 @@ export struct SessionHeaderBar {
     const sections: PopupSection[] = [
       { title: '选择电脑', items: items }
     ];
+    const curMachine: Machine | null = Machines.active();
+    if (curMachine !== null) {
+      const curLabel: string = curMachine.name !== '' ? curMachine.name : curMachine.id;
+      const actItems: PopupItem[] = [
+        {
+          id: '__rename_cur__',
+          label: '重命名当前电脑...',
+          sub: '当前：' + curLabel
+        }
+      ];
+      sections.push({ title: '操作', items: actItems });
+    }
     return sections;
   }
 
   private handleDevSelect(id: string): void {
     this.devOn = false;
+    if (id === '__rename_cur__') {
+      this.onRenameActiveMachine();
+      return;
+    }
     if (!id.startsWith('dev:')) {
       return;
     }
@@ -517,6 +525,7 @@ export struct SessionHeaderBar {
                 .fillColor((this.machinesVer >= 0 && Machines.list().length > 1) ? Tokens.accent : Tokens.fg)
                 .objectFit(ImageFit.Contain)
             }
+            .id('session_header_dev_btn')
             .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 7 })
             .backgroundColor(this.pillBg())
             .backdropBlur(this.pillBlur())

@@ -1,15 +1,101 @@
 import connection from '@ohos.net.connection';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { LocalIpv4Subnet, parseIpv4ToUint32 } from './LanRules';
 import { LinkLog } from './LinkLog';
+
+/** 活跃局域网接口子网快照缓存时长（毫秒），避免 UI 渲染高频触发同步 Binder 查询。 */
+const SUBNET_CACHE_TTL_MS: number = 5000;
 
 /**
  * 网络连通与传输类型监听：
- * 冷启动读取真实系统默认网络，支持 stop() 注销监听，bearer 集合去重防风暴。
+ * 冷启动读取真实系统默认网络，支持 stop() 注销监听，bearer 集合去重防风暴，
+ * 并缓存本机活跃 Wi-Fi / 以太网 IPv4 子网供非 RFC1918 局域网段实时识别。
  */
 export class Net {
   private static started: boolean = false;
   private static conn: connection.NetConnection | null = null;
   private static lastBearerSig: string = '';
+  private static cachedLocalSubnets: LocalIpv4Subnet[] = [];
+  private static subnetsCachedAt: number = 0;
+
+  private static refreshLocalSubnets(): LocalIpv4Subnet[] {
+    const out: LocalIpv4Subnet[] = [];
+    const seen: string[] = [];
+    const inspectHandle = (h: connection.NetHandle | undefined): void => {
+      if (h === undefined || h.netId === 0) {
+        return;
+      }
+      try {
+        const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(h);
+        if (caps === undefined || caps.bearerTypes === undefined) {
+          return;
+        }
+        const bearers: number[] = caps.bearerTypes;
+        let isLocalBearer: boolean = false;
+        for (let i = 0; i < bearers.length; i++) {
+          if (bearers[i] === connection.NetBearType.BEARER_WIFI ||
+            bearers[i] === connection.NetBearType.BEARER_ETHERNET) {
+            isLocalBearer = true;
+            break;
+          }
+        }
+        if (!isLocalBearer) {
+          return;
+        }
+        const props: connection.ConnectionProperties = connection.getConnectionPropertiesSync(h);
+        if (props === undefined || props.linkAddresses === undefined) {
+          return;
+        }
+        for (let i = 0; i < props.linkAddresses.length; i++) {
+          const la: connection.LinkAddress = props.linkAddresses[i];
+          if (la === undefined || la.address === undefined || la.address.address === undefined) {
+            continue;
+          }
+          const rawAddr: string = la.address.address.trim();
+          const zoneIdx: number = rawAddr.indexOf('%');
+          const cleanAddr: string = zoneIdx >= 0 ? rawAddr.substring(0, zoneIdx) : rawAddr;
+          if (parseIpv4ToUint32(cleanAddr) < 0) {
+            continue;
+          }
+          const prefixLen: number = la.prefixLength;
+          if (!Number.isInteger(prefixLen) || prefixLen < 8 || prefixLen > 32) {
+            continue;
+          }
+          const key: string = cleanAddr + '/' + String(prefixLen);
+          if (seen.indexOf(key) < 0) {
+            seen.push(key);
+            out.push({ address: cleanAddr, prefixLength: prefixLen });
+          }
+        }
+      } catch (_e) {
+      }
+    };
+    try {
+      const all: connection.NetHandle[] = connection.getAllNetsSync();
+      if (all !== undefined && all.length > 0) {
+        for (let i = 0; i < all.length; i++) {
+          inspectHandle(all[i]);
+        }
+      }
+    } catch (_e) {
+    }
+    try {
+      inspectHandle(connection.getDefaultNetSync());
+    } catch (_e) {
+    }
+    Net.cachedLocalSubnets = out;
+    Net.subnetsCachedAt = Date.now();
+    return out;
+  }
+
+  /** 返回当前设备活跃 Wi-Fi / 以太网 IPv4 子网快照（带 5 秒内存缓存）。 */
+  static localIpv4Subnets(): LocalIpv4Subnet[] {
+    const now: number = Date.now();
+    if (Net.subnetsCachedAt === 0 || now - Net.subnetsCachedAt > SUBNET_CACHE_TTL_MS) {
+      return Net.refreshLocalSubnets();
+    }
+    return Net.cachedLocalSubnets;
+  }
 
   private static collectBearers(fallbackCaps?: connection.NetCapabilities): number[] {
     const seen: number[] = [];
@@ -105,10 +191,12 @@ export class Net {
     Net.started = true;
     AppStorage.setOrCreate('online', Net.checkInitialOnline());
     Net.lastBearerSig = Net.bearerSignature();
+    Net.refreshLocalSubnets();
     try {
       const nc: connection.NetConnection = connection.createNetConnection();
       nc.on('netAvailable', () => {
         Net.set(true);
+        Net.refreshLocalSubnets();
         const sig: string = Net.bearerSignature();
         if (sig !== '' && sig !== Net.lastBearerSig) {
           Net.lastBearerSig = sig;
@@ -117,6 +205,7 @@ export class Net {
         }
       });
       nc.on('netCapabilitiesChange', (data: connection.NetCapabilityInfo) => {
+        Net.refreshLocalSubnets();
         const sig: string = Net.bearerSignature(data !== undefined ? data.netCap : undefined);
         if (sig !== '' && sig !== Net.lastBearerSig) {
           Net.lastBearerSig = sig;
@@ -126,6 +215,7 @@ export class Net {
       });
       nc.on('netLost', () => {
         const stillOnline: boolean = Net.checkInitialOnline();
+        Net.refreshLocalSubnets();
         Net.lastBearerSig = Net.bearerSignature();
         Net.set(stillOnline);
       });
@@ -145,6 +235,8 @@ export class Net {
       return;
     }
     Net.started = false;
+    Net.cachedLocalSubnets = [];
+    Net.subnetsCachedAt = 0;
     if (Net.conn !== null) {
       try {
         Net.conn.unregister(() => {});
