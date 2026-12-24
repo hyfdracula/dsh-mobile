@@ -1,6 +1,8 @@
 import preferences from '@ohos.data.preferences';
 import { AppCtx } from '../../common/AppCtx';
 import { BackendInfo, SessionRow } from '../../common/Api';
+import { sessionRowsCacheStorageKey } from '../../common/BackendScopeLogic';
+import { HOST_SNAPSHOT_STORE, HostCache } from '../../common/HostCache';
 import { dayKey } from '../../common/Format';
 import { Marks } from '../../common/Marks';
 
@@ -509,118 +511,45 @@ export function writeListViewPrefs(groupBy: string, listState: string, sortBy: s
   }
 }
 
-interface CachedPreviewEntry {
-  id: string;
-  p: string;
-  c: number;
-}
-
-const PREVIEW_CACHE_STORE: string = 'dsh_mobile_previews';
-
 /**
- * 同步读取本地最近一次会话摘要与消息数缓存，使冷启动首屏渲染即可按完整三行高度展示，避免公网等待摘要造成的高度跳变。
+ * 同步读取当前配对电脑的最近一次会话摘要与消息数缓存（按主机作用域严格隔离，委托 HostCache）。
  */
-export function readCachedPreviews(textMap: Map<string, string>, countMap: Map<string, number>): void {
-  try {
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
-    const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    const raw: string = store.getSync('items', '') as string;
-    if (raw === '') {
-      return;
-    }
-    const parsed: CachedPreviewEntry[] = JSON.parse(raw) as CachedPreviewEntry[];
-    if (!Array.isArray(parsed)) {
-      return;
-    }
-    for (let i = 0; i < parsed.length; i++) {
-      const item: CachedPreviewEntry = parsed[i];
-      if (item === null || item === undefined || typeof item.id !== 'string' || item.id === '' ||
-        typeof item.p !== 'string') {
-        continue;
-      }
-      if (!textMap.has(item.id)) {
-        textMap.set(item.id, item.p);
-      }
-      if (!countMap.has(item.id)) {
-        const cnt: number = typeof item.c === 'number' && item.c >= 0 ? item.c : 0;
-        countMap.set(item.id, cnt);
-      }
-    }
-  } catch (e) {
-  }
+export function readCachedPreviews(
+  scopeId: string,
+  textMap: Map<string, string>,
+  countMap: Map<string, number>
+): void {
+  HostCache.readPreviews(scopeId, textMap, countMap);
 }
 
 /**
- * 将首屏与近期活跃会话的摘要与消息数写入本地轻量缓存（最多保留 80 条）。
+ * 将当前配对电脑的首屏与近期活跃会话摘要与消息数写入按主机隔离的本地轻量缓存（最多保留 80 条）。
  */
 export function writeCachedPreviews(
+  scopeId: string,
   textMap: Map<string, string>,
   countMap: Map<string, number>,
   orderIds: string[]
 ): void {
-  try {
-    const out: CachedPreviewEntry[] = [];
-    const seen: Set<string> = new Set<string>();
-    for (let i = 0; i < orderIds.length && out.length < 80; i++) {
-      const id: string = orderIds[i];
-      if (id === '' || seen.has(id)) {
-        continue;
-      }
-      if (textMap.has(id) || (countMap.get(id) ?? 0) > 0) {
-        seen.add(id);
-        out.push({
-          id: id,
-          p: textMap.get(id) ?? '',
-          c: countMap.get(id) ?? 0
-        });
-      }
-    }
-    textMap.forEach((pv: string, id: string) => {
-      if (out.length >= 80 || id === '' || seen.has(id)) {
-        return;
-      }
-      const cnt: number = countMap.get(id) ?? 0;
-      if (pv !== '' || cnt > 0) {
-        seen.add(id);
-        out.push({ id: id, p: pv, c: cnt });
-      }
-    });
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
-    const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    store.putSync('items', JSON.stringify(out));
-    store.flushSync();
-  } catch (e) {
-  }
+  HostCache.writePreviews(scopeId, textMap, countMap, orderIds);
 }
 
 /**
- * 读取上次已启用的智能体引擎缓存，消除冷启动首屏之后引擎筛选胶囊插入导致的 42vp 二次微闪跳变。
+ * 按配对电脑作用域读取智能体引擎缓存（不再回退读旧全局 'backends' 键，彻底杜绝多设备串机与反向覆盖）。
  */
-export function readCachedBackends(outShape: BackendInfo[]): BackendInfo[] {
-  try {
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
-    const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    const raw: string = store.getSync('backends', '') as string;
-    if (raw === '') {
-      return outShape;
-    }
-    const parsed: BackendInfo[] = JSON.parse(raw) as BackendInfo[];
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed;
-    }
-  } catch (_e) {
-  }
-  return outShape;
+export function readCachedBackends(scopeId: string, outShape: BackendInfo[]): BackendInfo[] {
+  return HostCache.readBackends(scopeId, outShape);
 }
 
-export function writeCachedBackends(list: BackendInfo[]): void {
-  try {
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
-    const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    store.putSync('backends', JSON.stringify(list));
-    store.flushSync();
-  } catch (_e) {
-  }
+export function writeCachedBackends(scopeId: string, list: BackendInfo[]): void {
+  HostCache.writeBackends(scopeId, list);
+}
+
+/**
+ * 忘记某台电脑时同步清理该主机对应的全部磁盘快照缓存（引擎列表、会话行、摘要）。
+ */
+export function clearCachedMachineCaches(scopeId: string): void {
+  HostCache.clearScope(scopeId);
 }
 
 /**
@@ -628,13 +557,14 @@ export function writeCachedBackends(list: BackendInfo[]): void {
  */
 export function readCachedSessionRows(scopeId: string): SessionRow[] {
   const empty: SessionRow[] = [];
-  if (scopeId === '') {
+  const key: string = sessionRowsCacheStorageKey(scopeId);
+  if (key === '') {
     return empty;
   }
   try {
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
+    const opts: preferences.Options = { name: HOST_SNAPSHOT_STORE };
     const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    const raw: string = store.getSync('rows_v1_' + scopeId, '') as string;
+    const raw: string = store.getSync(key, '') as string;
     if (raw === '') {
       return empty;
     }
@@ -649,7 +579,8 @@ export function readCachedSessionRows(scopeId: string): SessionRow[] {
 }
 
 export function writeCachedSessionRows(scopeId: string, list: SessionRow[]): void {
-  if (scopeId === '' || list.length === 0) {
+  const key: string = sessionRowsCacheStorageKey(scopeId);
+  if (key === '' || list.length === 0) {
     return;
   }
   try {
@@ -681,9 +612,9 @@ export function writeCachedSessionRows(scopeId: string, list: SessionRow[]): voi
         preview: r.preview
       });
     }
-    const opts: preferences.Options = { name: PREVIEW_CACHE_STORE };
+    const opts: preferences.Options = { name: HOST_SNAPSHOT_STORE };
     const store: preferences.Preferences = preferences.getPreferencesSync(AppCtx.ability(), opts);
-    store.putSync('rows_v1_' + scopeId, JSON.stringify(slim));
+    store.putSync(key, JSON.stringify(slim));
     store.flushSync();
   } catch (_e) {
   }

@@ -2478,9 +2478,17 @@ export struct ChatPage {
   private async loadBackendCaps(): Promise<void> {
     const g: number = this.gen;
     const bid: string = this.sessionBackend();
+    const reqScope: string = Machines.activeId();
+    const cached: BackendInfo[] = Api.cachedBackends(reqScope);
+    for (let i = 0; i < cached.length; i++) {
+      if (cached[i].id === bid && cached[i].capabilities !== undefined) {
+        this.backendCaps = cached[i].capabilities!;
+        break;
+      }
+    }
     try {
       const rows: BackendInfo[] = await this.api.backends(false);
-      if (!this.alive || g !== this.gen) return;
+      if (!this.alive || g !== this.gen || reqScope !== Machines.activeId()) return;
       for (let i = 0; i < rows.length; i++) {
         if (rows[i].id === bid && rows[i].capabilities !== undefined) {
           this.backendCaps = rows[i].capabilities!;

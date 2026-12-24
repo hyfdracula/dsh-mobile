@@ -1,6 +1,8 @@
 import { FilePart } from './Files';
 import { ImagePart } from './Images';
 import { ApiTransport } from './ApiTransport';
+import { BackendScopedCache, normalizeBackendScopeId } from './BackendScopeLogic';
+import { HostCache } from './HostCache';
 import { LinkLog } from './LinkLog';
 import { AgentConfigApi } from './api/AgentConfigApi';
 import { DeviceApi } from './api/DeviceApi';
@@ -76,6 +78,7 @@ import {
   RdOkResp,
   RdWindowItem,
   RdWindowsResp,
+  registerBackendLabels,
   QueueImage,
   QueueTextBody,
   QueuedItem,
@@ -203,20 +206,37 @@ export {
  * - HostFsApi（插件与插件配置、定时任务、目录浏览、文件系统读写、Git、终端、本机预览代理）
  */
 export class Api extends ApiTransport {
-  private static backendsCache: BackendInfo[] = [];
-  private static templatesCache: AcpAgentTemplate[] = [];
+  private static scopedBackends: BackendScopedCache = new BackendScopedCache();
 
-  static cachedBackends(): BackendInfo[] {
-    return Api.backendsCache.slice();
+  private static resolveScope(scopeId?: string): string {
+    if (scopeId !== undefined) {
+      return normalizeBackendScopeId(scopeId);
+    }
+    const active: string | undefined = AppStorage.get<string>('activeMachineId');
+    return normalizeBackendScopeId(active);
   }
 
-  static cachedTemplates(): AcpAgentTemplate[] {
-    return Api.templatesCache.slice();
+  private static persistScopeBackends(scopeId: string): void {
+    const latest: BackendInfo[] = Api.scopedBackends.getBackends(scopeId);
+    if (latest.length > 0) {
+      HostCache.writeBackends(scopeId, latest);
+    }
   }
 
-  static clearBackendsCache(): void {
-    Api.backendsCache = [];
-    Api.templatesCache = [];
+  static cachedBackends(scopeId?: string): BackendInfo[] {
+    return Api.scopedBackends.getBackends(Api.resolveScope(scopeId));
+  }
+
+  static cachedTemplates(scopeId?: string): AcpAgentTemplate[] {
+    return Api.scopedBackends.getTemplates(Api.resolveScope(scopeId));
+  }
+
+  static clearBackendsCache(scopeId?: string): void {
+    if (scopeId !== undefined && normalizeBackendScopeId(scopeId) !== '') {
+      Api.scopedBackends.clearScope(scopeId);
+      return;
+    }
+    Api.scopedBackends.clearAll();
   }
 
   // ---------- 设备与网页控制台（DeviceApi） ----------
@@ -281,10 +301,14 @@ export class Api extends ApiTransport {
   }
 
   async backendsBundle(refresh: boolean = false): Promise<BackendsBundle> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const bundle: BackendsBundle = await SessionApi.backendsBundle(this, refresh);
-    Api.backendsCache = bundle.backends.slice();
-    if (bundle.templates.length > 0) {
-      Api.templatesCache = bundle.templates.slice();
+    if (this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      Api.scopedBackends.setBundle(reqScope, bundle.backends, bundle.templates);
+      const clean: BackendInfo[] = Api.scopedBackends.getBackends(reqScope);
+      registerBackendLabels(clean);
+      HostCache.writeBackends(reqScope, clean);
     }
     LinkLog.record('ENGINE', 'backends count=' + String(bundle.backends.length) + ' refresh=' + (refresh ? '1' : '0'));
     return bundle;
@@ -296,22 +320,27 @@ export class Api extends ApiTransport {
   }
 
   async toggleBackend(id: string, enabled: boolean): Promise<BackendInfo | null> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const updated: BackendInfo | null = await SessionApi.toggleBackend(this, id, enabled);
-    if (updated !== null && Api.backendsCache.length > 0) {
-      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    if (updated !== null && this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      registerBackendLabels([updated]);
+      Api.scopedBackends.patchBackend(reqScope, updated);
+      Api.persistScopeBackends(reqScope);
     }
     LinkLog.record('ENGINE', 'toggle ' + id + ' -> ' + (enabled ? 'on' : 'off'));
     return updated;
   }
 
   async upsertCustomBackend(body: CustomBackendBody): Promise<BackendInfo | null> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const saved: BackendInfo | null = await SessionApi.upsertCustomBackend(this, body);
     if (saved !== null) {
-      const exists: boolean = Api.backendsCache.some((x: BackendInfo): boolean => x.id === saved.id);
-      if (exists) {
-        Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === saved.id ? saved : x);
-      } else {
-        Api.backendsCache = Api.backendsCache.concat([saved]);
+      if (this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+        registerBackendLabels([saved]);
+        Api.scopedBackends.upsertBackend(reqScope, saved);
+        Api.persistScopeBackends(reqScope);
       }
       LinkLog.record('ENGINE', 'upsert custom ' + saved.id);
     }
@@ -319,36 +348,48 @@ export class Api extends ApiTransport {
   }
 
   async deleteCustomBackend(id: string): Promise<boolean> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const ok: boolean = await SessionApi.deleteCustomBackend(this, id);
-    if (ok && Api.backendsCache.length > 0) {
-      Api.backendsCache = Api.backendsCache.filter((x: BackendInfo): boolean => x.id !== id);
+    if (ok && this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      Api.scopedBackends.removeBackend(reqScope, id);
+      Api.persistScopeBackends(reqScope);
     }
     LinkLog.record('ENGINE', 'delete custom ' + id + ' ok=' + (ok ? '1' : '0'));
     return ok;
   }
 
   async installBackendPlugin(id: string): Promise<BackendInfo | null> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const updated: BackendInfo | null = await SessionApi.installBackendPlugin(this, id);
-    if (updated !== null && Api.backendsCache.length > 0) {
-      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    if (updated !== null && this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      Api.scopedBackends.patchBackend(reqScope, updated);
+      Api.persistScopeBackends(reqScope);
     }
     LinkLog.record('ENGINE', 'plugin install ' + id);
     return updated;
   }
 
   async uninstallBackendPlugin(id: string): Promise<BackendInfo | null> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const updated: BackendInfo | null = await SessionApi.uninstallBackendPlugin(this, id);
-    if (updated !== null && Api.backendsCache.length > 0) {
-      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    if (updated !== null && this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      Api.scopedBackends.patchBackend(reqScope, updated);
+      Api.persistScopeBackends(reqScope);
     }
     LinkLog.record('ENGINE', 'plugin uninstall ' + id);
     return updated;
   }
 
   async configBackendPlugin(id: string, remoteApproval: boolean): Promise<BackendInfo | null> {
+    const reqGen: number = this.currentRebaseGen();
+    const reqScope: string = Api.resolveScope();
     const updated: BackendInfo | null = await SessionApi.configBackendPlugin(this, id, remoteApproval);
-    if (updated !== null && Api.backendsCache.length > 0) {
-      Api.backendsCache = Api.backendsCache.map((x: BackendInfo): BackendInfo => x.id === updated.id ? updated : x);
+    if (updated !== null && this.currentRebaseGen() === reqGen && reqScope !== '' && Api.resolveScope() === reqScope) {
+      Api.scopedBackends.patchBackend(reqScope, updated);
+      Api.persistScopeBackends(reqScope);
     }
     LinkLog.record('ENGINE', 'plugin config ' + id + ' remoteApproval=' + (remoteApproval ? '1' : '0'));
     return updated;

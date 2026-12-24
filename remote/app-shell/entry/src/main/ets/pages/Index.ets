@@ -21,6 +21,7 @@ import { PairPage } from '../view/PairPage';
 import { ShellPage } from '../view/ShellPage';
 import { GlassToastHost } from '../common/GlassToastHost';
 import { Haptics } from '../common/Haptics';
+import { HostCache } from '../common/HostCache';
 import { LinkLog } from '../common/LinkLog';
 import { resolveSaveCfgEndpoints, SaveCfgEndpoints } from '../common/MachineLogic';
 import { Machines } from '../common/Machines';
@@ -769,6 +770,8 @@ struct Index {
     if (saved.id !== prevId) {
       this.stack.clear(false);
       this.bumpMachineEpoch();
+    } else {
+      Api.clearBackendsCache(saved.id);
     }
     Unread.refresh();
     AppStorage.setOrCreate('listDirty', Date.now());
@@ -798,6 +801,7 @@ struct Index {
     this.wanBase = '';
     this.token = '';
     this.machineName = '';
+    Api.clearBackendsCache();
     this.api.rebase('', '', '', [], '', '');
     this.stack.clear(false);
     this.bumpMachineEpoch();
@@ -875,6 +879,8 @@ struct Index {
 
   /** 忘掉一台电脑；删的是最后一台时清空活跃配对，否则切到剩下的第一台。 */
   private async removeMachine(id: string): Promise<void> {
+    Api.clearBackendsCache(id);
+    HostCache.clearScope(id);
     Machines.remove(id);
     const cur = Machines.active();
     if (cur !== null) {
@@ -1215,11 +1221,7 @@ struct Index {
                   onReset: () => {
                     const cur = Machines.active();
                     if (cur !== null) {
-                      Machines.remove(cur.id);
-                    }
-                    const next = Machines.active();
-                    if (next !== null) {
-                      void this.switchMachine(next.id);
+                      void this.removeMachine(cur.id);
                     } else {
                       void this.clearActivePairing();
                     }

@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.7',
+    date: '2026-12-24',
+    channel: 'release',
+    summary: 'v3.5.6 -> v3.5.7 正式版汇总：我在一台设备上安装并启用DevEco Code后，切换到其他设备时发现所有设备都显示该功能；此外，其分类显示有时会消失，',
+    items: [
+      '我在一台设备上安装并启用DevEco Code后，切换到其他设备时发现所有设备都显示该功能；此外，其分类显示有时会消失，（#595）',
+    ],
+  },
+  {
     version: 'v3.5.6',
     date: '2026-12-22',
     channel: 'release',

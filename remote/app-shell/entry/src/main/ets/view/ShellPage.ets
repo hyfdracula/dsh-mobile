@@ -211,14 +211,15 @@ export struct ShellPage {
       return;
     }
     const epochAtStart: number = this.machineEpoch;
+    const rebaseGenAtStart: number = this.api.currentRebaseGen();
     const scopeId: string = Machines.activeId();
     this.watchBusy = true;
     try {
       const rows = await this.api.sessions();
-      if (this.machineEpoch !== epochAtStart) {
+      if (this.machineEpoch !== epochAtStart || this.api.currentRebaseGen() !== rebaseGenAtStart) {
         return;
       }
-      this.api.cacheSessions(rows);
+      this.api.cacheSessions(rows, rebaseGenAtStart);
       const visibleIds: Set<string> = new Set<string>();
       let changedN: number = 0;
 

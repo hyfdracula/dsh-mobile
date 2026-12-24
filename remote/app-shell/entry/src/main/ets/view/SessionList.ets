@@ -9,6 +9,18 @@ import {
   backendLabelOf,
   defaultBackendCapabilities
 } from '../common/Api';
+import {
+  BACKEND_HEAL_MIN_INTERVAL_MS,
+  BACKEND_RETRY_UNSYNCED_INTERVAL_MS,
+  BACKEND_SYNC_MIN_INTERVAL_MS,
+  hasUnlistedExternalSession,
+  isStaleBackendResponse,
+  reconcileBackendFilter,
+  sanitizeBackendList,
+  selectEnabledBackends,
+  shouldAttemptBackendSync,
+  shouldShowBackendFilterBar
+} from '../common/BackendScopeLogic';
 import { Mat } from '../common/Mat';
 import { Tokens } from '../common/Tokens';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
@@ -26,7 +38,7 @@ import {
   buildSessionRowModels, buildWsOptions, collectGroupLabels,
   collectRecentWsChoices, normCwdKey, plainPreview, readCachedBackends, readCachedPreviews,
   readCachedSessionRows, readListViewPrefs,
-  resolveBaseCwd, sanitizeSessionRows, sigOfSessionRows, tidyCwd, writeCachedBackends, writeCachedPreviews,
+  resolveBaseCwd, sanitizeSessionRows, sigOfSessionRows, tidyCwd, writeCachedPreviews,
   writeCachedSessionRows, writeListViewPrefs, wsLeafName
 } from './session/SessionModels';
 import { SessionTile } from './session/SessionTile';
@@ -64,6 +76,8 @@ export struct SessionList {
   @StorageLink('marksVer') @Watch('onMarksVer') marksVer: number = 0;
   @StorageLink('listDirty') @Watch('onListDirty') listDirty: number = 0;
   @StorageLink('backendsDirty') @Watch('onBackendsDirty') backendsDirty: number = 0;
+  @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
+  @StorageLink('fgProbe') @Watch('onForegroundProbe') fgProbe: number = 0;
   @StorageLink('sharedSessionsTick') @Watch('onSharedSessions') sharedSessionsTick: number = 0;
   @StorageLink('openSessionReq') @Watch('onOpenReq') openReq: string = '';
 
@@ -123,6 +137,11 @@ export struct SessionList {
   private loadStart: number = 0;
   private slowTimer: number = -1;
   private loadGen: number = 0;
+  private backendsGen: number = 0;
+  private backendsSyncedAt: number = 0;
+  private backendsLastAttemptAt: number = 0;
+  private backendsUnsupported: boolean = false;
+  private lastMachineSwitchAt: number = 0;
   private rowSig: string = '';
   private poll: number = 0;
   private revealDone: boolean = false;
@@ -139,16 +158,17 @@ export struct SessionList {
     this.groupBy = prefs.groupBy;
     this.listState = prefs.listState;
     this.sortBy = prefs.sortBy;
-    readCachedPreviews(this.previewTextMap, this.previewCountMap);
-    const memBackends: BackendInfo[] = Api.cachedBackends();
-    this.backends = memBackends.length > 0 ? memBackends : readCachedBackends([]);
+    const scopeId: string = Machines.activeId();
+    readCachedPreviews(scopeId, this.previewTextMap, this.previewCountMap);
+    const memBackends: BackendInfo[] = Api.cachedBackends(scopeId);
+    this.backends = memBackends.length > 0 ? sanitizeBackendList(memBackends) : readCachedBackends(scopeId, []);
 
     const isColdFirstMount: boolean = !SessionList.coldMountDone || Motion.isEnterSuppressed();
     SessionList.coldMountDone = true;
 
     const age: number = Date.now() - this.api.cachedSessionsUpdatedAt();
     if (this.api.cachedSessionsUpdatedAt() > 0 && age < 8000) {
-      this.applyFetchedRows(this.api.cachedSessions());
+      this.applyFetchedRows(this.api.cachedSessions(), false, scopeId);
       this.loading = false;
       if (isColdFirstMount) {
         this.listEntered = true;
@@ -158,10 +178,10 @@ export struct SessionList {
         this.triggerInitialReveal();
       }
     } else {
-      const diskRows: SessionRow[] = readCachedSessionRows(Machines.activeId());
+      const diskRows: SessionRow[] = readCachedSessionRows(scopeId);
       if (diskRows.length > 0) {
         this.loadStart = Date.now();
-        this.applyFetchedRows(diskRows);
+        this.applyFetchedRows(diskRows, false, scopeId);
         this.loading = false;
         if (isColdFirstMount) {
           // 冷启动已有本地快照时首帧直接呈现完整卡片，杜绝启动屏退场后 28ms 空白底板微闪
@@ -177,7 +197,7 @@ export struct SessionList {
         void this.load(true);
       }
     }
-    void this.loadBackends();
+    void this.loadBackends(true);
 
     this.poll = setInterval(() => {
       if (AppStorage.get<boolean>('appFg') === false) {
@@ -199,11 +219,7 @@ export struct SessionList {
     }, 10000);
   }
 
-  aboutToDisappear(): void {
-    if (this.poll !== 0) {
-      clearInterval(this.poll);
-      this.poll = 0;
-    }
+  private clearTransientTimers(): void {
     if (this.slowTimer !== -1) {
       clearTimeout(this.slowTimer);
       this.slowTimer = -1;
@@ -232,6 +248,14 @@ export struct SessionList {
       clearTimeout(this.pinStartTimer);
       this.pinStartTimer = -1;
     }
+  }
+
+  aboutToDisappear(): void {
+    if (this.poll !== 0) {
+      clearInterval(this.poll);
+      this.poll = 0;
+    }
+    this.clearTransientTimers();
     AppStorage.setOrCreate('sheetOpen', false);
   }
 
@@ -257,23 +281,105 @@ export struct SessionList {
     this.stack.pushPathByName('chat', p);
   }
 
-  private onListDirty(): void {
-    if (!this.loading) {
-      void this.load(true);
+  /**
+   * 切换配对电脑时严格隔离并重置会话、工作区筛选、引擎分类胶囊、半模态浮层与在途异步请求，
+   * 立即切换为新主机作用域缓存并重拉 /api/sessions 与 /api/backends，彻底消除多设备串机与分类残留。
+   */
+  private onMachineEpoch(): void {
+    this.lastMachineSwitchAt = Date.now();
+    this.loadGen++;
+    this.backendsGen++;
+    this.backendsSyncedAt = 0;
+    this.backendsLastAttemptAt = 0;
+    this.backendsUnsupported = false;
+    this.coldRevealInFlight = false;
+    this.revealFinishAt = 0;
+    this.clearTransientTimers();
+
+    this.backendFilter = 'all';
+    this.wsFilter = '';
+    this.wsFilterLabel = '';
+    this.wsOpts = [];
+    this.archivedView = false;
+    this.q = '';
+    this.searching = false;
+    this.selectOn = false;
+    this.selected = [];
+    this.wsSheetOn = false;
+    this.renameOn = false;
+    this.renameId = '';
+    this.renameText = '';
+    this.machineRenameOn = false;
+    this.pinAnimId = '';
+    this.listDiffAnim = false;
+    this.err = '';
+    this.timedOut = false;
+    this.loadSlow = false;
+    this.rowSig = '';
+    this.previewTextMap.clear();
+    this.previewCountMap.clear();
+
+    const scopeId: string = Machines.activeId();
+    readCachedPreviews(scopeId, this.previewTextMap, this.previewCountMap);
+    const memBackends: BackendInfo[] = Api.cachedBackends(scopeId);
+    this.backends = memBackends.length > 0 ? sanitizeBackendList(memBackends) : readCachedBackends(scopeId, []);
+
+    const diskRows: SessionRow[] = readCachedSessionRows(scopeId);
+    if (diskRows.length > 0) {
+      this.loadStart = Date.now();
+      this.applyFetchedRows(diskRows, false, scopeId);
+      this.loading = false;
+      this.listEntered = true;
+      this.revealDone = true;
+    } else {
+      this.allRows = [];
+      this.rows = [];
+      this.rowCount = 0;
+      this.dataSource.replaceAll([]);
+      this.loading = scopeId !== '';
+      this.listEntered = true;
+      this.revealDone = true;
+    }
+
+    if (scopeId !== '') {
+      void this.load(true, true);
+      void this.loadBackends(true);
     }
   }
 
+  private onForegroundProbe(): void {
+    if (Machines.activeId() === '') {
+      return;
+    }
+    void this.loadBackends(false);
+  }
+
+  private onListDirty(): void {
+    if (Date.now() - this.lastMachineSwitchAt < 180) {
+      return;
+    }
+    if (!this.loading) {
+      void this.load(true);
+    }
+    void this.loadBackends(false);
+  }
+
   private onSharedSessions(): void {
-    if (this.sharedSessionsTick <= 0 || this.renameOn || this.machineRenameOn || this.creating) {
+    if (this.sharedSessionsTick <= 0 || this.api.cachedSessionsUpdatedAt() <= 0 ||
+      this.renameOn || this.machineRenameOn || this.creating) {
       return;
     }
     this.timedOut = false;
     this.err = '';
+    const scopeId: string = Machines.activeId();
+    if (this.backendsSyncedAt === 0 && !this.backendsUnsupported) {
+      void this.loadBackends(false, BACKEND_RETRY_UNSYNCED_INTERVAL_MS);
+    }
     if (this.loading) {
-      void this.finishColdApply(this.api.cachedSessions(), false);
+      void this.finishColdApply(this.api.cachedSessions(), false, this.machineEpoch, scopeId);
       return;
     }
-    this.scheduleApplyFetchedAfterReveal(this.api.cachedSessions(), false);
+    this.scheduleApplyFetchedAfterReveal(this.api.cachedSessions(), false, this.machineEpoch, scopeId);
     this.triggerInitialReveal();
   }
 
@@ -369,7 +475,12 @@ export struct SessionList {
     return ids;
   }
 
-  private async prefetchInitialPreviews(fetched: SessionRow[], timeoutMs: number): Promise<void> {
+  private async prefetchInitialPreviews(
+    fetched: SessionRow[],
+    timeoutMs: number,
+    reqEpoch: number,
+    reqScope: string
+  ): Promise<void> {
     const ordered: string[] = this.orderedActiveIds(fetched, 24);
     if (ordered.length === 0) {
       return;
@@ -403,6 +514,9 @@ export struct SessionList {
     const fetchPromise: Promise<PreviewRow[]> = this.api.previews(ids).catch((): PreviewRow[] => []);
     try {
       const got: PreviewRow[] = await Promise.race([fetchPromise, timeoutPromise]);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       for (let i = 0; i < got.length; i++) {
         const clean: string = plainPreview(got[i].preview);
         const cnt: number = got[i].count === undefined ? 0 : got[i].count;
@@ -410,7 +524,7 @@ export struct SessionList {
         this.previewCountMap.set(got[i].id, cnt);
       }
       if (got.length > 0) {
-        writeCachedPreviews(this.previewTextMap, this.previewCountMap, this.orderedActiveIds(fetched, 80));
+        writeCachedPreviews(reqScope, this.previewTextMap, this.previewCountMap, this.orderedActiveIds(fetched, 80));
       }
     } catch (e) {
     } finally {
@@ -421,12 +535,20 @@ export struct SessionList {
     }
   }
 
-  private async finishColdApply(fetched: SessionRow[], clearSig: boolean): Promise<void> {
+  private async finishColdApply(
+    fetched: SessionRow[],
+    clearSig: boolean,
+    reqEpoch: number = this.machineEpoch,
+    reqScope: string = Machines.activeId()
+  ): Promise<void> {
     if (!this.loading || this.coldRevealInFlight) {
       return;
     }
     this.coldRevealInFlight = true;
     try {
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       for (let i = 0; i < fetched.length; i++) {
         const r: SessionRow = fetched[i];
         if (r.preview !== undefined && r.preview !== '' && !this.previewTextMap.has(r.id)) {
@@ -434,11 +556,14 @@ export struct SessionList {
         }
       }
       const timeoutMs: number = this.api.onWan() ? 1400 : 800;
-      await this.prefetchInitialPreviews(fetched, timeoutMs);
+      await this.prefetchInitialPreviews(fetched, timeoutMs, reqEpoch, reqScope);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (clearSig) {
         this.rowSig = '';
       }
-      this.applyFetchedRows(fetched);
+      this.applyFetchedRows(fetched, false, reqScope);
       this.loading = false;
       this.loadSlow = false;
       if (this.slowTimer !== -1) {
@@ -451,13 +576,21 @@ export struct SessionList {
     }
   }
 
-  private scheduleApplyFetchedAfterReveal(fetched: SessionRow[], clearSig: boolean): void {
+  private scheduleApplyFetchedAfterReveal(
+    fetched: SessionRow[],
+    clearSig: boolean,
+    reqEpoch: number = this.machineEpoch,
+    reqScope: string = Machines.activeId()
+  ): void {
     const remain: number = this.revealFinishAt - Date.now();
     if (remain <= 0) {
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (clearSig) {
         this.rowSig = '';
       }
-      this.applyFetchedRows(fetched);
+      this.applyFetchedRows(fetched, false, reqScope);
       return;
     }
     if (this.rowsFlushTimer !== -1) {
@@ -465,19 +598,32 @@ export struct SessionList {
     }
     this.rowsFlushTimer = setTimeout(() => {
       this.rowsFlushTimer = -1;
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (clearSig) {
         this.rowSig = '';
       }
-      this.applyFetchedRows(fetched);
+      this.applyFetchedRows(fetched, false, reqScope);
     }, remain + 28);
   }
 
-  private applyFetchedRows(fetchedRaw: SessionRow[], animatedDiff: boolean = false): void {
+  private applyFetchedRows(
+    fetchedRaw: SessionRow[],
+    animatedDiff: boolean = false,
+    scopeId: string = Machines.activeId()
+  ): void {
     const fetched: SessionRow[] = sanitizeSessionRows(fetchedRaw);
     const sig: string = sigOfSessionRows(fetched) + '|arch=' + (this.archivedView ? '1' : '0');
     this.allRows = fetched;
     if (!this.archivedView && fetched.length > 0) {
-      writeCachedSessionRows(Machines.activeId(), fetched);
+      writeCachedSessionRows(scopeId, fetched);
+    }
+    // 自愈校准：活跃列表出现未收录外部引擎会话时快速补拉；若本轮尚未成功拉通 /api/backends 则按退避间隔自愈
+    if (!this.archivedView && hasUnlistedExternalSession(fetched, this.backends)) {
+      void this.loadBackends(false, BACKEND_HEAL_MIN_INTERVAL_MS);
+    } else if (this.backendsSyncedAt === 0 && !this.backendsUnsupported) {
+      void this.loadBackends(false, BACKEND_RETRY_UNSYNCED_INTERVAL_MS);
     }
     if (sig === this.rowSig && !this.loading) {
       return;
@@ -510,22 +656,31 @@ export struct SessionList {
     if (this.renameOn || this.machineRenameOn || this.creating) {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqRebaseGen: number = this.api.currentRebaseGen();
+    const reqScope: string = Machines.activeId();
     try {
       const fetched: SessionRow[] = await this.api.sessions();
-      this.api.cacheSessions(fetched);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
+      this.api.cacheSessions(fetched, reqRebaseGen);
       this.timedOut = false;
-      this.applyFetchedRows(fetched);
+      this.applyFetchedRows(fetched, false, reqScope);
     } catch (e) {
     }
   }
 
   private async load(forceNetwork: boolean = true, clearSig: boolean = false): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
+    const reqRebaseGen: number = this.api.currentRebaseGen();
+    const reqScope: string = Machines.activeId();
     if (!forceNetwork) {
       const age: number = Date.now() - this.api.cachedSessionsUpdatedAt();
       if (this.api.cachedSessionsUpdatedAt() > 0 && age < 6000) {
         this.err = '';
         this.timedOut = false;
-        this.applyFetchedRows(this.api.cachedSessions());
+        this.applyFetchedRows(this.api.cachedSessions(), false, reqScope);
         this.loading = false;
         this.loadSlow = false;
         this.triggerInitialReveal();
@@ -540,7 +695,7 @@ export struct SessionList {
     }
     this.slowTimer = setTimeout(() => {
       this.slowTimer = -1;
-      if (gen === this.loadGen) {
+      if (gen === this.loadGen && reqEpoch === this.machineEpoch) {
         this.loadSlow = true;
       }
     }, 6000);
@@ -548,23 +703,23 @@ export struct SessionList {
     try {
       this.err = '';
       const fetched: SessionRow[] = await this.api.sessions();
-      if (gen !== this.loadGen) {
+      if (gen !== this.loadGen || reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
         return;
       }
-      this.api.cacheSessions(fetched);
+      this.api.cacheSessions(fetched, reqRebaseGen);
       this.timedOut = false;
       if (this.loading) {
-        await this.finishColdApply(fetched, clearSig);
+        await this.finishColdApply(fetched, clearSig, reqEpoch, reqScope);
       } else {
-        this.scheduleApplyFetchedAfterReveal(fetched, clearSig);
+        this.scheduleApplyFetchedAfterReveal(fetched, clearSig, reqEpoch, reqScope);
       }
     } catch (e) {
-      if (gen !== this.loadGen) {
+      if (gen !== this.loadGen || reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
         return;
       }
       this.err = (e as Error).message;
     } finally {
-      if (gen === this.loadGen && this.loading && !this.coldRevealInFlight) {
+      if (gen === this.loadGen && reqEpoch === this.machineEpoch && this.loading && !this.coldRevealInFlight) {
         this.loading = false;
         this.loadSlow = false;
         if (this.slowTimer !== -1) {
@@ -577,6 +732,8 @@ export struct SessionList {
   }
 
   private async loadPreviews(): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     try {
       const ids: string[] = [];
       const total: number = this.dataSource.totalCount();
@@ -590,6 +747,9 @@ export struct SessionList {
         return;
       }
       const got: PreviewRow[] = await this.api.previews(ids);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       let changed: boolean = false;
       for (let i = 0; i < got.length; i++) {
         const clean: string = plainPreview(got[i].preview);
@@ -601,7 +761,7 @@ export struct SessionList {
         }
       }
       if (changed) {
-        writeCachedPreviews(this.previewTextMap, this.previewCountMap, this.orderedActiveIds(this.allRows, 80));
+        writeCachedPreviews(reqScope, this.previewTextMap, this.previewCountMap, this.orderedActiveIds(this.allRows, 80));
         this.scheduleRebuildAfterReveal();
       }
     } catch (e) {
@@ -609,25 +769,49 @@ export struct SessionList {
   }
 
   private onBackendsDirty(): void {
-    void this.loadBackends();
+    void this.loadBackends(true);
     void this.load(true);
   }
 
   private applyBackendsList(list: BackendInfo[]): void {
-    this.backends = list;
-    writeCachedBackends(list);
-    if (this.backendFilter !== 'all') {
-      const stillOn: boolean = list.some((b: BackendInfo): boolean => b.id === this.backendFilter && b.enabled);
-      if (!stillOn) {
-        this.backendFilter = 'all';
-        this.rebuildModels();
-      }
+    const clean: BackendInfo[] = sanitizeBackendList(list);
+    this.backends = clean;
+    const nextFilter: string = reconcileBackendFilter(this.backendFilter, clean);
+    if (nextFilter !== this.backendFilter) {
+      this.backendFilter = nextFilter;
+      this.rebuildModels();
     }
   }
 
-  private async loadBackends(): Promise<void> {
+  private async loadBackends(
+    force: boolean = false,
+    minIntervalMs: number = BACKEND_SYNC_MIN_INTERVAL_MS
+  ): Promise<void> {
+    const now: number = Date.now();
+    if (!shouldAttemptBackendSync(
+      this.backendsSyncedAt,
+      this.backendsLastAttemptAt,
+      now,
+      minIntervalMs,
+      force,
+      this.backendsUnsupported
+    )) {
+      return;
+    }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
+    if (reqScope === '') {
+      return;
+    }
+    this.backendsLastAttemptAt = now;
+    const gen: number = ++this.backendsGen;
     try {
       const list: BackendInfo[] = await this.api.backends(false);
+      if (isStaleBackendResponse(reqEpoch, this.machineEpoch, gen, this.backendsGen, reqScope, Machines.activeId())) {
+        return;
+      }
+      this.backendsUnsupported = false;
+      this.backendsSyncedAt = Date.now();
       const remain: number = this.revealFinishAt - Date.now();
       if (this.backends.length === 0 && remain > 0) {
         if (this.backendsFlushTimer !== -1) {
@@ -635,18 +819,27 @@ export struct SessionList {
         }
         this.backendsFlushTimer = setTimeout(() => {
           this.backendsFlushTimer = -1;
+          if (isStaleBackendResponse(reqEpoch, this.machineEpoch, gen, this.backendsGen, reqScope, Machines.activeId())) {
+            return;
+          }
           this.applyBackendsList(list);
         }, remain + 24);
         return;
       }
       this.applyBackendsList(list);
     } catch (e) {
-      // 旧网关无 /api/backends 时静默保持仅 DSH 模式
+      if (isStaleBackendResponse(reqEpoch, this.machineEpoch, gen, this.backendsGen, reqScope, Machines.activeId())) {
+        return;
+      }
+      const msg: string = (e as Error).message ?? '';
+      if (msg.indexOf('HTTP 404') >= 0 || msg.indexOf('404') >= 0) {
+        this.backendsUnsupported = true;
+      }
     }
   }
 
   private enabledBackends(): BackendInfo[] {
-    return this.backends.filter((b: BackendInfo): boolean => b.enabled);
+    return selectEnabledBackends(this.backends);
   }
 
   private capsForRow(r: SessionRow): BackendCapabilities {
@@ -672,7 +865,12 @@ export struct SessionList {
       }
     }
     if (previewUpdated) {
-      writeCachedPreviews(this.previewTextMap, this.previewCountMap, this.orderedActiveIds(this.allRows, 80));
+      writeCachedPreviews(
+        Machines.activeId(),
+        this.previewTextMap,
+        this.previewCountMap,
+        this.orderedActiveIds(this.allRows, 80)
+      );
     }
     const filtered: SessionRow[] = this.backendFilter === 'all'
       ? this.rows
@@ -1168,7 +1366,11 @@ export struct SessionList {
         this.rebuildModels();
         void this.loadPreviews();
       },
-      onOpenNewWs: () => { this.wsSheetTab = 'browse'; this.wsSheetOn = true; },
+      onOpenNewWs: () => {
+        this.wsSheetTab = 'browse';
+        this.wsSheetOn = true;
+        void this.loadBackends(false, BACKEND_HEAL_MIN_INTERVAL_MS);
+      },
       onExitArchived: () => { this.setArchivedMode(false); },
       onPickMachine: (id: string) => { this.onPickMachine(id); },
       onRenameActiveMachine: () => { this.openActiveMachineRename(); },
@@ -1268,8 +1470,8 @@ export struct SessionList {
                 }
               }
 
-              // 多 Agent 引擎筛选胶囊条（仅当启用了 >= 2 个后端时出现，单 DSH 零变化）
-              if (this.enabledBackends().length >= 2 && !this.archivedView) {
+              // 多 Agent 引擎筛选胶囊条（仅当当前主机启用了 >= 2 个后端时出现，单 DSH 零变化）
+              if (shouldShowBackendFilterBar(this.backends, this.archivedView)) {
                 ListItem() {
                   Scroll() {
                     Row({ space: 6 }) {
@@ -1308,7 +1510,7 @@ export struct SessionList {
                             this.backendFilter = b.id;
                             this.rebuildModels();
                           })
-                      }, (b: BackendInfo) => b.id)
+                      }, (b: BackendInfo) => b.id + ':' + b.label)
                     }
                   }
                   .scrollable(ScrollDirection.Horizontal)
@@ -1466,6 +1668,7 @@ export struct SessionList {
           .onStateChange((st: RefreshStatus) => { this.pullState = st; })
           .onRefreshing(() => {
             this.refreshing = true;
+            void this.loadBackends(true);
             this.load(true, true).finally(() => {
               this.refreshing = false;
               this.pullState = RefreshStatus.Inactive;
@@ -1484,6 +1687,7 @@ export struct SessionList {
             onTap: () => {
               this.wsSheetTab = 'pick';
               this.wsSheetOn = true;
+              void this.loadBackends(false, BACKEND_HEAL_MIN_INTERVAL_MS);
             }
           })
         }

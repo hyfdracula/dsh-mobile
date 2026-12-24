@@ -1,6 +1,9 @@
 import { Api, BackendInfo } from '../common/Api';
+import { selectEnabledBackends } from '../common/BackendScopeLogic';
 import { CardIcon } from '../common/CardIcon';
 import { Haptics } from '../common/Haptics';
+import { HostCache } from '../common/HostCache';
+import { Machines } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { PickerOption, PopupPicker } from '../common/PopupPicker';
@@ -36,6 +39,7 @@ export struct AgentPanel {
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('backendsDirty') @Watch('onBackendsDirty') backendsDirty: number = 0;
+  @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
   private enterTimer: number = -1;
   private wave: BloomWaveTracker = new BloomWaveTracker();
 
@@ -50,9 +54,7 @@ export struct AgentPanel {
       this.entered = true;
     }
     this.syncCached();
-    if (this.cachedList.length === 0) {
-      void this.prefetchEngines();
-    }
+    void this.prefetchEngines();
   }
 
   aboutToDisappear(): void {
@@ -62,20 +64,32 @@ export struct AgentPanel {
     }
   }
 
+  private onMachineEpoch(): void {
+    this.syncCached();
+    void this.prefetchEngines();
+  }
+
   private onBackendsDirty(): void {
     this.syncCached();
   }
 
   private syncCached(): void {
-    const cached: BackendInfo[] = Api.cachedBackends();
-    if (cached.length > 0) {
-      this.cachedList = cached;
-    }
+    const scopeId: string = Machines.activeId();
+    const mem: BackendInfo[] = Api.cachedBackends(scopeId);
+    this.cachedList = mem.length > 0 ? mem : HostCache.readBackends(scopeId, []);
   }
 
   private async prefetchEngines(): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
+    if (reqScope === '') {
+      return;
+    }
     try {
       const rows: BackendInfo[] = await this.api.backends(false);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       this.cachedList = rows;
     } catch (_e) {
       // 未连接电脑时保持默认提示文案
@@ -86,12 +100,10 @@ export struct AgentPanel {
     if (this.cachedList.length === 0) {
       return '管理内置多引擎、增强插件与自定义 ACP 智能体';
     }
+    const enabledList: BackendInfo[] = selectEnabledBackends(this.cachedList);
     const enabledNames: string[] = [];
-    for (let i = 0; i < this.cachedList.length; i++) {
-      const b: BackendInfo = this.cachedList[i];
-      if (b.id === 'dsh' || (b.installed && b.enabled)) {
-        enabledNames.push(b.label);
-      }
+    for (let i = 0; i < enabledList.length; i++) {
+      enabledNames.push(enabledList[i].label);
     }
     if (enabledNames.length === 0) {
       return '共检测 ' + String(this.cachedList.length) + ' 个引擎';

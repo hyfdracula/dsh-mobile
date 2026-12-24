@@ -8,6 +8,8 @@ import {
 } from '../common/Api';
 import { CardIcon } from '../common/CardIcon';
 import { Haptics } from '../common/Haptics';
+import { HostCache } from '../common/HostCache';
+import { Machines } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Toast } from '../common/Toast';
@@ -436,20 +438,24 @@ export struct AgentEnginesPanel {
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
   private enterTimer: number = -1;
   private rowsEnterTimer: number = -1;
   private appearAt: number = 0;
   private rowsBloomed: boolean = false;
+  private loadGen: number = 0;
   private wave: BloomWaveTracker = new BloomWaveTracker();
   private rowsWave: BloomWaveTracker = new BloomWaveTracker();
 
   aboutToAppear(): void {
     this.appearAt = Date.now();
-    const cached: BackendInfo[] = Api.cachedBackends();
+    const scopeId: string = Machines.activeId();
+    const mem: BackendInfo[] = Api.cachedBackends(scopeId);
+    const cached: BackendInfo[] = mem.length > 0 ? mem : HostCache.readBackends(scopeId, []);
     if (cached.length > 0) {
       this.syncRows(cached);
     }
-    const cachedTpls: AcpAgentTemplate[] = Api.cachedTemplates();
+    const cachedTpls: AcpAgentTemplate[] = Api.cachedTemplates(scopeId);
     if (cachedTpls.length > 0) {
       this.templates = cachedTpls;
     }
@@ -559,13 +565,35 @@ export struct AgentEnginesPanel {
     this.rows = next;
   }
 
+  private onMachineEpoch(): void {
+    this.loadGen++;
+    this.actionBusyId = '';
+    this.backendsHint = '';
+    this.customSheetOn = false;
+    const scopeId: string = Machines.activeId();
+    const mem: BackendInfo[] = Api.cachedBackends(scopeId);
+    const cached: BackendInfo[] = mem.length > 0 ? mem : HostCache.readBackends(scopeId, []);
+    this.syncRows(cached);
+    const cachedTpls: AcpAgentTemplate[] = Api.cachedTemplates(scopeId);
+    this.templates = cachedTpls.length > 0 ? cachedTpls : DEFAULT_ACP_TEMPLATES;
+    if (scopeId !== '') {
+      void this.loadBackends(false);
+    }
+  }
+
   private async loadBackends(refresh: boolean): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
+    const gen: number = ++this.loadGen;
     if (refresh || this.rows.length === 0) {
       this.backendsLoading = true;
     }
     this.backendsHint = '';
     try {
       const bundle: BackendsBundle = await this.api.backendsBundle(refresh);
+      if (reqEpoch !== this.machineEpoch || gen !== this.loadGen || reqScope !== Machines.activeId()) {
+        return;
+      }
       this.syncRows(bundle.backends);
       if (bundle.templates.length > 0) {
         this.templates = bundle.templates;
@@ -574,6 +602,9 @@ export struct AgentEnginesPanel {
         Toast.ok('已刷新电脑端智能体引擎');
       }
     } catch (e) {
+      if (reqEpoch !== this.machineEpoch || gen !== this.loadGen || reqScope !== Machines.activeId()) {
+        return;
+      }
       const msg: string = (e as Error).message ?? '';
       if (this.rows.length === 0) {
         if (msg.indexOf('404') >= 0) {
@@ -585,8 +616,10 @@ export struct AgentEnginesPanel {
         Toast.err('刷新失败：' + msg);
       }
     } finally {
-      this.backendsLoading = false;
-      this.triggerRowsBloomIfNeeded();
+      if (reqEpoch === this.machineEpoch && gen === this.loadGen) {
+        this.backendsLoading = false;
+        this.triggerRowsBloomIfNeeded();
+      }
     }
   }
 
@@ -598,6 +631,8 @@ export struct AgentEnginesPanel {
     if (row === null || !row.installed) {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     const prevOn: boolean = row.isOn;
     Haptics.toggle(want);
     this.actionBusyId = id;
@@ -605,6 +640,9 @@ export struct AgentEnginesPanel {
     row.isOn = want;
     try {
       const updated: BackendInfo | null = await this.api.toggleBackend(id, want);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (updated !== null) {
         row.apply(updated, false);
         AppStorage.setOrCreate('backendsDirty', Date.now());
@@ -614,12 +652,17 @@ export struct AgentEnginesPanel {
         row.isOn = prevOn;
       }
     } catch (e) {
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       row.isOn = prevOn;
       Toast.err('切换失败：' + (e as Error).message);
       void this.loadBackends(false);
     } finally {
-      this.actionBusyId = '';
-      this.setAllBusy(false);
+      if (reqEpoch === this.machineEpoch) {
+        this.actionBusyId = '';
+        this.setAllBusy(false);
+      }
     }
   }
 
@@ -627,11 +670,16 @@ export struct AgentEnginesPanel {
     if (this.actionBusyId !== '') {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     Haptics.tap();
     this.actionBusyId = id;
     this.setAllBusy(true);
     try {
       const updated: BackendInfo | null = await this.api.installBackendPlugin(id);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (updated !== null) {
         const row: EngineRowVm | null = this.findRow(id);
         if (row !== null) {
@@ -641,10 +689,14 @@ export struct AgentEnginesPanel {
         Toast.ok('已安装并启用增强桥接插件');
       }
     } catch (e) {
-      Toast.err('安装失败：' + (e as Error).message);
+      if (reqEpoch === this.machineEpoch) {
+        Toast.err('安装失败：' + (e as Error).message);
+      }
     } finally {
-      this.actionBusyId = '';
-      this.setAllBusy(false);
+      if (reqEpoch === this.machineEpoch) {
+        this.actionBusyId = '';
+        this.setAllBusy(false);
+      }
     }
   }
 
@@ -652,11 +704,16 @@ export struct AgentEnginesPanel {
     if (this.actionBusyId !== '') {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     Haptics.soft();
     this.actionBusyId = id;
     this.setAllBusy(true);
     try {
       const updated: BackendInfo | null = await this.api.uninstallBackendPlugin(id);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (updated !== null) {
         const row: EngineRowVm | null = this.findRow(id);
         if (row !== null) {
@@ -666,10 +723,14 @@ export struct AgentEnginesPanel {
         Toast.ok('已卸载增强桥接插件');
       }
     } catch (e) {
-      Toast.err('卸载失败：' + (e as Error).message);
+      if (reqEpoch === this.machineEpoch) {
+        Toast.err('卸载失败：' + (e as Error).message);
+      }
     } finally {
-      this.actionBusyId = '';
-      this.setAllBusy(false);
+      if (reqEpoch === this.machineEpoch) {
+        this.actionBusyId = '';
+        this.setAllBusy(false);
+      }
     }
   }
 
@@ -677,6 +738,8 @@ export struct AgentEnginesPanel {
     if (this.actionBusyId !== '') {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     const row: EngineRowVm | null = this.findRow(id);
     const prev: boolean = row !== null ? row.pluginRemoteApproval : false;
     Haptics.toggle(want);
@@ -687,18 +750,25 @@ export struct AgentEnginesPanel {
     this.setAllBusy(true);
     try {
       const updated: BackendInfo | null = await this.api.configBackendPlugin(id, want);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (updated !== null && row !== null) {
         row.apply(updated, false);
         Toast.ok(want ? '已开启手机远程工具审批' : '已关闭手机远程工具审批');
       }
     } catch (e) {
-      if (row !== null) {
-        row.pluginRemoteApproval = prev;
+      if (reqEpoch === this.machineEpoch) {
+        if (row !== null) {
+          row.pluginRemoteApproval = prev;
+        }
+        Toast.err('保存失败：' + (e as Error).message);
       }
-      Toast.err('保存失败：' + (e as Error).message);
     } finally {
-      this.actionBusyId = '';
-      this.setAllBusy(false);
+      if (reqEpoch === this.machineEpoch) {
+        this.actionBusyId = '';
+        this.setAllBusy(false);
+      }
     }
   }
 
@@ -733,6 +803,8 @@ export struct AgentEnginesPanel {
       Toast.err('请填写完整的标识 ID、名称和启动命令');
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     this.savingCustom = true;
     try {
       const body: CustomBackendBody = {
@@ -744,6 +816,9 @@ export struct AgentEnginesPanel {
         templateId: this.draftTemplateId !== '' ? this.draftTemplateId : undefined
       };
       const saved: BackendInfo | null = await this.api.upsertCustomBackend(body);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (saved !== null) {
         this.customSheetOn = false;
         await this.loadBackends(false);
@@ -752,9 +827,13 @@ export struct AgentEnginesPanel {
         Toast.ok(saved.installed ? ('已添加并检测就绪：' + saved.label) : ('已保存配置：' + saved.label));
       }
     } catch (e) {
-      Toast.err('添加失败：' + (e as Error).message);
+      if (reqEpoch === this.machineEpoch) {
+        Toast.err('添加失败：' + (e as Error).message);
+      }
     } finally {
-      this.savingCustom = false;
+      if (reqEpoch === this.machineEpoch) {
+        this.savingCustom = false;
+      }
     }
   }
 
@@ -762,11 +841,16 @@ export struct AgentEnginesPanel {
     if (this.actionBusyId !== '') {
       return;
     }
+    const reqEpoch: number = this.machineEpoch;
+    const reqScope: string = Machines.activeId();
     Haptics.soft();
     this.actionBusyId = id;
     this.setAllBusy(true);
     try {
       const ok: boolean = await this.api.deleteCustomBackend(id);
+      if (reqEpoch !== this.machineEpoch || reqScope !== Machines.activeId()) {
+        return;
+      }
       if (ok) {
         await this.loadBackends(false);
         AppStorage.setOrCreate('backendsDirty', Date.now());
@@ -774,10 +858,14 @@ export struct AgentEnginesPanel {
         Toast.ok('已移除 ' + label);
       }
     } catch (e) {
-      Toast.err('移除失败：' + (e as Error).message);
+      if (reqEpoch === this.machineEpoch) {
+        Toast.err('移除失败：' + (e as Error).message);
+      }
     } finally {
-      this.actionBusyId = '';
-      this.setAllBusy(false);
+      if (reqEpoch === this.machineEpoch) {
+        this.actionBusyId = '';
+        this.setAllBusy(false);
+      }
     }
   }
 

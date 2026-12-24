@@ -22,9 +22,10 @@ interface InfoProbeResp {
 export class ApiTransport {
   /** 最近几次请求失败：反馈页「复制诊断信息」带上它，复现问题不用再让用户翻日志。 */
   protected static errRing: string[] = [];
-  /** 外壳巡检拉到的最新会话列表内存缓存，供 SessionList 直接复用。 */
+  /** 外壳巡检拉到的最新会话列表内存缓存及对应连接代数，供 SessionList 安全复用且严禁跨主机串用。 */
   protected static sharedRows: SessionRow[] = [];
   protected static sharedRowsAt: number = 0;
+  protected static sharedRowsGen: number = -1;
 
   static noteError(msg: string): void {
     const t: Date = new Date();
@@ -105,25 +106,40 @@ export class ApiTransport {
     }
   }
 
-  /** 更新共享会话缓存并通知订阅方（ShellPage 巡检成功后调用）。 */
-  cacheSessions(rows: SessionRow[]): void {
+  /** 更新共享会话缓存并通知订阅方（ShellPage 巡检成功后调用）；若连接代数已变则静默丢弃旧主机数据。 */
+  cacheSessions(rows: SessionRow[], expectedGen?: number): void {
+    if (expectedGen !== undefined && expectedGen !== this.rebaseGen) {
+      return;
+    }
     ApiTransport.sharedRows = rows.slice();
     ApiTransport.sharedRowsAt = Date.now();
+    ApiTransport.sharedRowsGen = this.rebaseGen;
     AppStorage.setOrCreate('sharedSessionsTick', ApiTransport.sharedRowsAt);
   }
 
-  /** 读取最近一次缓存的会话列表副本。 */
+  /** 读取最近一次缓存的会话列表副本（仅当归属当前连接代数时有效）。 */
   cachedSessions(): SessionRow[] {
+    if (ApiTransport.sharedRowsGen !== this.rebaseGen) {
+      return [];
+    }
     return ApiTransport.sharedRows.slice();
   }
 
   cachedSessionsUpdatedAt(): number {
+    if (ApiTransport.sharedRowsGen !== this.rebaseGen) {
+      return 0;
+    }
     return ApiTransport.sharedRowsAt;
   }
 
   /** 当前实际使用的入口，供界面展示。 */
   currentBase(): string {
     return this.chosen !== '' ? this.chosen : this.wanBase;
+  }
+
+  /** 当前连接代数（每次切换或重绑主机自增），用于防止旧主机在途响应回写污染新主机缓存。 */
+  currentRebaseGen(): number {
+    return this.rebaseGen;
   }
 
   /** 给 Saver 用的 bearer 值；只用于请求头，绝不拼入 URL。 */
@@ -313,6 +329,7 @@ export class ApiTransport {
     this.lbExp.clear();
     ApiTransport.sharedRows = [];
     ApiTransport.sharedRowsAt = 0;
+    ApiTransport.sharedRowsGen = -1;
     this.syncLinkStatus(this.wanBase === '');
     LinkLog.record('NET', 'rebase wan=' + (this.wanBase !== '' ? this.wanBase : '-') +
       ' lan=' + (this.lanBase !== '' ? this.lanBase : '-'));

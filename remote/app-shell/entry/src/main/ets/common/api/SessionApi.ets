@@ -42,7 +42,6 @@ import {
   QueueOrderBody,
   QueueOrderResp,
   QueueTextBody,
-  registerBackendLabels,
   RenameBody,
   SendBody,
   SessionRow,
@@ -62,12 +61,14 @@ import {
 export class SessionApi {
   /** 单飞去重：避免启动与前台恢复时 ShellPage 与 SessionList 同时发两条完全相同的 /api/sessions。 */
   private static inflightSessions: Map<string, Promise<SessionRow[]>> = new Map<string, Promise<SessionRow[]>>();
+  /** 单飞去重：避免冷启动或切电脑时 SessionList 与 SettingsPage 并发重复请求 /api/backends。 */
+  private static inflightBackends: Map<string, Promise<BackendsBundle>> = new Map<string, Promise<BackendsBundle>>();
 
   static async sessions(t: ApiTransport, backend: string = ''): Promise<SessionRow[]> {
     const q: string = backend !== '' && backend !== 'all'
       ? ('/api/sessions?backend=' + encodeURIComponent(backend))
       : '/api/sessions';
-    const key: string = t.currentBase() + '|' + q;
+    const key: string = String(t.currentRebaseGen()) + '|' + t.currentBase() + '|' + q;
     const existing: Promise<SessionRow[]> | undefined = SessionApi.inflightSessions.get(key);
     if (existing !== undefined) {
       return await existing;
@@ -118,12 +119,25 @@ export class SessionApi {
 
   static async backendsBundle(t: ApiTransport, refresh: boolean = false): Promise<BackendsBundle> {
     const q: string = refresh ? '/api/backends?refresh=1' : '/api/backends';
-    const r: BackendsResp = await t.call<BackendsResp>(q, 'GET');
-    const rows: BackendInfo[] = r.backends ?? [];
-    const templates: AcpAgentTemplate[] = r.templates ?? [];
-    registerBackendLabels(rows);
-    const out: BackendsBundle = { backends: rows, templates: templates };
-    return out;
+    const key: string = String(t.currentRebaseGen()) + '|' + t.currentBase() + '|' + q;
+    const existing: Promise<BackendsBundle> | undefined = SessionApi.inflightBackends.get(key);
+    if (existing !== undefined) {
+      return await existing;
+    }
+    const p: Promise<BackendsBundle> = t.call<BackendsResp>(q, 'GET').then((r: BackendsResp): BackendsBundle => {
+      const rows: BackendInfo[] = r.backends ?? [];
+      const templates: AcpAgentTemplate[] = r.templates ?? [];
+      const out: BackendsBundle = { backends: rows, templates: templates };
+      return out;
+    });
+    SessionApi.inflightBackends.set(key, p);
+    try {
+      return await p;
+    } finally {
+      if (SessionApi.inflightBackends.get(key) === p) {
+        SessionApi.inflightBackends.delete(key);
+      }
+    }
   }
 
   static async backends(t: ApiTransport, refresh: boolean = false): Promise<BackendInfo[]> {
@@ -138,11 +152,7 @@ export class SessionApi {
       'POST',
       JSON.stringify(body)
     );
-    if (r.backend !== undefined) {
-      registerBackendLabels([r.backend]);
-      return r.backend;
-    }
-    return null;
+    return r.backend !== undefined ? r.backend : null;
   }
 
   static async upsertCustomBackend(t: ApiTransport, body: CustomBackendBody): Promise<BackendInfo | null> {
@@ -151,11 +161,7 @@ export class SessionApi {
       'POST',
       JSON.stringify(body)
     );
-    if (r.backend !== undefined) {
-      registerBackendLabels([r.backend]);
-      return r.backend;
-    }
-    return null;
+    return r.backend !== undefined ? r.backend : null;
   }
 
   static async deleteCustomBackend(t: ApiTransport, id: string): Promise<boolean> {

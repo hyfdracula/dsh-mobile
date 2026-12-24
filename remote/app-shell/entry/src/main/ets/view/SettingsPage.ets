@@ -9,6 +9,7 @@ import { PageHeader, buildTransparentHdsTitle } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
 import { LegalDocKind } from '../common/LegalDocs';
 import { LinkLog } from '../common/LinkLog';
+import { Machines } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { Pairing } from '../common/Pairing';
@@ -180,7 +181,13 @@ export struct SettingsPage {
     this.editToken = this.token0;
     this.saved = '';
     this.saveErr = '';
-    Api.clearBackendsCache();
+    this.info = null;
+    this.base = '';
+    this.err = '';
+    this.devCount = -1;
+    SettingsPage.cachedInfo = null;
+    SettingsPage.cachedBase = '';
+    SettingsPage.cachedLan = false;
     void this.load();
     void this.loadDeviceCount();
     if (this.token0 !== '' && this.wanBase !== '') {
@@ -315,7 +322,7 @@ export struct SettingsPage {
       this.rootEntered = false;
     }
     void this.load();
-    if (this.token0 !== '' && this.wanBase !== '' && Api.cachedBackends().length === 0) {
+    if (this.token0 !== '' && this.wanBase !== '' && Api.cachedBackends(Machines.activeId()).length === 0) {
       void this.api.backends(false).catch(() => {});
     }
     this.linkTimer = setInterval(() => {
@@ -395,11 +402,16 @@ export struct SettingsPage {
   }
 
   private async load(): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
     if (this.info === null) {
       this.loading = true;
     }
     try {
-      this.info = await this.api.info();
+      const nextInfo: ApiInfo = await this.api.info();
+      if (reqEpoch !== this.machineEpoch) {
+        return;
+      }
+      this.info = nextInfo;
       this.base = this.api.currentBase();
       this.lan = this.api.isLan();
       SettingsPage.cachedInfo = this.info;
@@ -407,9 +419,14 @@ export struct SettingsPage {
       SettingsPage.cachedLan = this.lan;
       this.err = '';
     } catch (e) {
+      if (reqEpoch !== this.machineEpoch) {
+        return;
+      }
       this.err = (e as Error).message;
     } finally {
-      this.loading = false;
+      if (reqEpoch === this.machineEpoch) {
+        this.loading = false;
+      }
     }
   }
 
@@ -504,11 +521,17 @@ export struct SettingsPage {
   }
 
   private async loadDeviceCount(): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
     try {
       const rows: SessionRow[] = await this.api.sessions();
+      if (reqEpoch !== this.machineEpoch) {
+        return;
+      }
       this.devCount = rows.length;
     } catch (e) {
-      this.devCount = -1;
+      if (reqEpoch === this.machineEpoch) {
+        this.devCount = -1;
+      }
     }
   }
 
@@ -963,7 +986,7 @@ export struct SettingsPage {
           this.onSaveLan(b, t, lan, hostId, e2eePub, host, isCustomName, rawHost);
           this.editBase = b;
           this.editToken = t;
-          Api.clearBackendsCache();
+          Api.clearBackendsCache(Machines.activeId());
           void this.load();
           void this.loadDeviceCount();
         }

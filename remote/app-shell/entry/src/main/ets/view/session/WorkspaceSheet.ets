@@ -18,7 +18,7 @@ export struct WorkspaceSheet {
   @Prop wsChoices: string[] = [];
   @Prop defaultDir: string = '';
   @Prop creating: boolean = false;
-  @Prop enabledBackends: BackendInfo[] = [];
+  @Prop @Watch('onEnabledBackendsChange') enabledBackends: BackendInfo[] = [];
 
   onClose: () => void = () => {};
   onCreateInDir: (cwd: string, backend: string) => void = () => {};
@@ -26,6 +26,7 @@ export struct WorkspaceSheet {
   @StorageLink('bottomInset') bottomInset: number = 20;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
+  @StorageLink('machineEpoch') @Watch('onMachineEpoch') machineEpoch: number = 0;
 
   @State private tab: string = 'pick';
   @State private selectedBackend: string = 'dsh';
@@ -44,12 +45,35 @@ export struct WorkspaceSheet {
   aboutToAppear(): void {
     this.tab = this.initialTab !== '' ? this.initialTab : 'pick';
     this.manualDir = tidyCwd(this.defaultDir);
-    if (this.enabledBackends.length > 0 &&
-      !this.enabledBackends.some((b: BackendInfo): boolean => b.id === this.selectedBackend)) {
-      this.selectedBackend = this.enabledBackends[0].id;
-    }
+    this.reconcileSelectedBackend();
     if (this.tab === 'browse') {
       void this.loadHostDirs(this.manualDir);
+    }
+  }
+
+  private onMachineEpoch(): void {
+    this.curPath = '';
+    this.parentPath = '';
+    this.roots = [];
+    this.dirs = [];
+    this.recentDirs = [];
+    this.dirErr = '';
+    this.dir404 = false;
+    this.dirBusy = false;
+    this.reconcileSelectedBackend();
+  }
+
+  private onEnabledBackendsChange(): void {
+    this.reconcileSelectedBackend();
+  }
+
+  private reconcileSelectedBackend(): void {
+    if (this.enabledBackends.length === 0) {
+      this.selectedBackend = 'dsh';
+      return;
+    }
+    if (!this.enabledBackends.some((b: BackendInfo): boolean => b.id === this.selectedBackend)) {
+      this.selectedBackend = this.enabledBackends[0].id;
     }
   }
 
@@ -65,10 +89,14 @@ export struct WorkspaceSheet {
   }
 
   private async loadHostDirs(target: string): Promise<void> {
+    const reqEpoch: number = this.machineEpoch;
     this.dirBusy = true;
     this.dirErr = '';
     try {
       const r: HostDirsResp = await this.api.hostDirs(target);
+      if (reqEpoch !== this.machineEpoch) {
+        return;
+      }
       this.curPath = r.path;
       this.parentPath = r.parent;
       this.roots = r.roots !== undefined ? r.roots : [];
@@ -76,6 +104,9 @@ export struct WorkspaceSheet {
       this.recentDirs = r.recent;
       this.dir404 = false;
     } catch (e) {
+      if (reqEpoch !== this.machineEpoch) {
+        return;
+      }
       const msg: string = (e as Error).message ?? '';
       if (msg.indexOf('HTTP 404') >= 0) {
         this.dir404 = true;
@@ -84,7 +115,9 @@ export struct WorkspaceSheet {
         this.dirErr = msg !== '' ? msg : '读取电脑目录失败';
       }
     } finally {
-      this.dirBusy = false;
+      if (reqEpoch === this.machineEpoch) {
+        this.dirBusy = false;
+      }
     }
   }
 
@@ -600,7 +633,7 @@ export struct WorkspaceSheet {
                     Haptics.tap();
                     this.selectedBackend = b.id;
                   })
-              }, (b: BackendInfo) => b.id)
+              }, (b: BackendInfo) => b.id + ':' + b.label)
             }
           }
           .scrollable(ScrollDirection.Horizontal)
