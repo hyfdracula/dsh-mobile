@@ -18,8 +18,7 @@ import {
   reconcileBackendFilter,
   sanitizeBackendList,
   selectEnabledBackends,
-  shouldAttemptBackendSync,
-  shouldShowBackendFilterBar
+  shouldAttemptBackendSync
 } from '../common/BackendScopeLogic';
 import { Mat } from '../common/Mat';
 import { Tokens } from '../common/Tokens';
@@ -31,6 +30,7 @@ import { Haptics } from '../common/Haptics';
 import { Machine, Machines } from '../common/Machines';
 import { Toast } from '../common/Toast';
 import { Unread } from '../common/Unread';
+import { Marks } from '../common/Marks';
 import { ChatParam } from '../common/Types';
 import { MachineRenameSheet, machineRenameSheetOpts } from './MachineRenameSheet';
 import {
@@ -83,6 +83,7 @@ export struct SessionList {
 
   @State private backends: BackendInfo[] = [];
   @State private backendFilter: string = 'all';
+  @State private rdCapable: boolean = false;
   @State private allRows: SessionRow[] = [];
   @State private rows: SessionRow[] = [];
   @State private wsOpts: WsOpt[] = [];
@@ -198,6 +199,7 @@ export struct SessionList {
       }
     }
     void this.loadBackends(true);
+    void this.loadRdCapability();
 
     this.poll = setInterval(() => {
       if (AppStorage.get<boolean>('appFg') === false) {
@@ -285,6 +287,26 @@ export struct SessionList {
    * 切换配对电脑时严格隔离并重置会话、工作区筛选、引擎分类胶囊、半模态浮层与在途异步请求，
    * 立即切换为新主机作用域缓存并重拉 /api/sessions 与 /api/backends，彻底消除多设备串机与分类残留。
    */
+  private async loadRdCapability(): Promise<void> {
+    const epoch: number = this.machineEpoch;
+    const scope: string = Machines.activeId();
+    if (scope === '') {
+      this.rdCapable = false;
+      return;
+    }
+    try {
+      const info = await this.api.info();
+      if (epoch !== this.machineEpoch || scope !== Machines.activeId()) {
+        return;
+      }
+      this.rdCapable = info.remoteDesktop === true;
+    } catch (_e) {
+      if (epoch === this.machineEpoch && scope === Machines.activeId()) {
+        this.rdCapable = false;
+      }
+    }
+  }
+
   private onMachineEpoch(): void {
     this.lastMachineSwitchAt = Date.now();
     this.loadGen++;
@@ -341,9 +363,11 @@ export struct SessionList {
       this.revealDone = true;
     }
 
+    this.rdCapable = false;
     if (scopeId !== '') {
       void this.load(true, true);
       void this.loadBackends(true);
+      void this.loadRdCapability();
     }
   }
 
@@ -352,6 +376,7 @@ export struct SessionList {
       return;
     }
     void this.loadBackends(false);
+    void this.loadRdCapability();
   }
 
   private onListDirty(): void {
@@ -1357,6 +1382,9 @@ export struct SessionList {
       listState: this.listState,
       searching: this.searching,
       q: this.q,
+      rdCapable: this.rdCapable,
+      backends: this.backends,
+      backendFilter: this.backendFilter,
       onSearchingChange: (v: boolean) => { this.searching = v; },
       onQueryChange: (v: string) => { this.q = v; this.rebuildModels(); },
       onSheetActiveChange: (active: boolean) => { this.headerSheetOn = active; },
@@ -1388,7 +1416,17 @@ export struct SessionList {
         Haptics.tap(); this.listState = st;
         writeListViewPrefs(this.groupBy, this.listState, this.sortBy); this.applyListState();
       },
-      onEnterSelect: () => { this.enterSelect(); }
+      onEnterSelect: () => { this.enterSelect(); },
+      onPickBackend: (id: string) => {
+        Haptics.tap();
+        this.backendFilter = id;
+        this.rebuildModels();
+      },
+      onMarkAllRead: () => {
+        Unread.clearAll();
+        Marks.clearAll();
+        Toast.ok('已全部标为已读');
+      }
     })
   }
 
@@ -1467,55 +1505,6 @@ export struct SessionList {
                   }
                   .width('100%').padding({ left: 14, right: 14, top: 9, bottom: 9 })
                   .backgroundColor(Tokens.accentSoft).borderRadius(Tokens.rMd)
-                }
-              }
-
-              // 多 Agent 引擎筛选胶囊条（仅当当前主机启用了 >= 2 个后端时出现，单 DSH 零变化）
-              if (shouldShowBackendFilterBar(this.backends, this.archivedView)) {
-                ListItem() {
-                  Scroll() {
-                    Row({ space: 6 }) {
-                      Text('全部')
-                        .fontSize(Tokens.fsFoot)
-                        .fontWeight(this.backendFilter === 'all' ? FontWeight.Medium : FontWeight.Normal)
-                        .fontColor(this.backendFilter === 'all' ? Tokens.accentInk : Tokens.dim)
-                        .backgroundColor(this.backendFilter === 'all' ? Tokens.accent : Mat.cardBg(this.hdsOn))
-                        .border({
-                          width: 1,
-                          color: this.backendFilter === 'all' ? Tokens.accent : Mat.cardBorderColor(this.hdsOn)
-                        })
-                        .borderRadius(Tokens.rPill)
-                        .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                        .onClick(() => {
-                          Haptics.tap();
-                          this.backendFilter = 'all';
-                          this.rebuildModels();
-                        })
-                      ForEach(this.enabledBackends(), (b: BackendInfo) => {
-                        Text(b.label)
-                          .fontSize(Tokens.fsFoot)
-                          .fontWeight(this.backendFilter === b.id ? FontWeight.Medium : FontWeight.Normal)
-                          .fontColor(this.backendFilter === b.id ? Tokens.accentInk : Tokens.dim)
-                          .backgroundColor(this.backendFilter === b.id ? Tokens.accent : Mat.cardBg(this.hdsOn))
-                          .border({
-                            width: 1,
-                            color: this.backendFilter === b.id ? Tokens.accent : Mat.cardBorderColor(this.hdsOn)
-                          })
-                          .borderRadius(Tokens.rPill)
-                          .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                          .onClick(() => {
-                            Haptics.tap();
-                            this.backendFilter = b.id;
-                            this.rebuildModels();
-                          })
-                      }, (b: BackendInfo) => b.id + ':' + b.label)
-                    }
-                  }
-                  .scrollable(ScrollDirection.Horizontal)
-                  .scrollBar(BarState.Off)
-                  .width('100%')
                 }
               }
 
