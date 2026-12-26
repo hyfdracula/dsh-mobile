@@ -41,8 +41,16 @@ export struct SessionControlPanel {
     return !this.archivedView && this.enabledBackends().length >= 2;
   }
 
+  private effectiveTab(): string {
+    if (this.tab === 'engine' && !this.showEngineTab()) {
+      return 'ws';
+    }
+    return this.tab;
+  }
+
   private sections(): PopupSection[] {
-    if (this.tab === 'engine') {
+    const cur: string = this.effectiveTab();
+    if (cur === 'engine') {
       const items: PopupItem[] = [
         { id: 'engine:all', label: '全部引擎', checked: this.backendFilter === 'all' }
       ];
@@ -53,7 +61,7 @@ export struct SessionControlPanel {
       }
       return [{ title: '智能体引擎', items: items }];
     }
-    if (this.tab === 'ws') {
+    if (cur === 'ws') {
       if (this.archivedView) {
         const archItems: PopupItem[] = [
           { id: '__exit_archived__', label: '返回正常会话列表', sub: '退出已归档视图' }
@@ -174,9 +182,9 @@ export struct SessionControlPanel {
   private tabItem(id: string, label: string) {
     Text(label)
       .fontSize(Tokens.fsFoot)
-      .fontWeight(this.tab === id ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.tab === id ? Tokens.accentInk : Tokens.dim)
-      .backgroundColor(this.tab === id ? Tokens.accent : Color.Transparent)
+      .fontWeight(this.effectiveTab() === id ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.effectiveTab() === id ? Tokens.accentInk : Tokens.dim)
+      .backgroundColor(this.effectiveTab() === id ? Tokens.accent : Color.Transparent)
       .borderRadius(Tokens.rPill)
       .padding({ left: 10, right: 10, top: 5, bottom: 5 })
       .maxLines(1)
@@ -190,7 +198,9 @@ export struct SessionControlPanel {
   build() {
     Column() {
       Row({ space: 4 }) {
-        this.tabItem('engine', '智能体引擎')
+        if (this.showEngineTab()) {
+          this.tabItem('engine', '智能体引擎')
+        }
         this.tabItem('ws', '选择工作区')
         this.tabItem('view', '分组排序')
       }
