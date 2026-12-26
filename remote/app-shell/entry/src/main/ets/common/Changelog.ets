@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.8',
+    date: '2026-12-26',
+    channel: 'release',
+    summary: 'v3.5.7 -> v3.5.8 正式版汇总：unify session home header and tabbed control panel (PR #2)',
+    items: [
+      'unify session home header and tabbed control panel (PR #2)',
+    ],
+  },
+  {
     version: 'v3.5.7',
     date: '2026-12-24',
     channel: 'release',

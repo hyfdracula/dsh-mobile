@@ -476,3 +476,9 @@ $hap = "D:\project\agent-mobile\app-shell\entry\build\dev\outputs\default\entry-
 2. 更新 `HANDOFF.md`：记录最新版本号、提交 SHA、安装包体积与 SHA-256 及改动摘要；
 3. 如本次任务变更了全项目工程红线、构建命令或发版流程，同步更新根目录 `AGENTS.md` 与 `CLAUDE.md`；
 4. 所有同步至公开开发仓的文档同样严守零 Emoji、零密钥、零本机用户路径铁律。
+
+### 6.5 会话首页统一控制面板与顶栏精简（SessionControlPanel，合入社区 PR #2 并精修）
+- 原列表顶部引擎筛选胶囊条、左上角工作区胶囊与原顶栏分组视图弹层（已移除旧 `SessionViewMenu.ets`）统一整合为 `view/session/SessionControlPanel.ets`，由顶栏 `ic_group` 圆钮（`session_header_panel_btn`，搜索按钮左侧）点击打开；面板与 `UnifiedPopupCard` 保持完全一致的原生液态玻璃透明底色（`hdsOn ? Color.Transparent : Tokens.surface`，宽 `268vp`），顶部包含三个居中页签：智能体引擎（非归档且已启用引擎 >= 2 时显示）、选择工作区、分组排序。
+- 筛选态可见性保护：当存在工作区或智能体引擎激活筛选时，顶栏 `ic_group` 图标自动着品牌色 `Tokens.accent`，同时列表顶部显示一行与归档提示条风格一致的轻量「当前筛选：... / 清除筛选」横幅（无筛选时零占位）。
+- 顶栏「切换电脑」入口移至最左侧并扩展为胶囊（`session_header_dev_btn`）：保留 `ic_pc` 图标并用其颜色直接表达链路状态（局域网绿 / 公网蓝 / 离线红，移除状态小圆点），主标题显示当前电脑名（`15vp` Medium，窄屏文本限宽 `108vp` / 胶囊限宽 `182vp` 并设 `.clip(true)` 确保右侧下拉箭头永不溢出），副标题为 `9vp` 连接状态文字，点击从左侧展开选择电脑菜单并互斥关闭控制面板。
+- 顶栏远程桌面按钮（`session_header_rd_btn`）按 `/api/info` 的 `remoteDesktop` 能力字段显隐，并在进首页、切电脑、回前台、离线重连恢复在线（`onOnlineChange` / `onSharedSessions`）时自动刷新，严格以 `machineEpoch` + `scope` 隔离防串机。

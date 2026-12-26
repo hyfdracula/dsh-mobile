@@ -1,30 +1,31 @@
 import { Tokens } from '../../common/Tokens';
 import { Motion, MOTION_VIVID } from '../../common/Motion';
 import { Machine, Machines } from '../../common/Machines';
-import { Marks } from '../../common/Marks';
-import { Unread } from '../../common/Unread';
-import { Toast } from '../../common/Toast';
 import { Haptics } from '../../common/Haptics';
 import { Mat } from '../../common/Mat';
 import { PopupItem, PopupSection, UnifiedPopupCard } from '../../common/UnifiedPopup';
+import { BackendInfo } from '../../common/Api';
 import { WsOpt } from './SessionModels';
-import { SessionViewMenu } from './SessionViewMenu';
+import { SessionControlPanel } from './SessionControlPanel';
 
 /**
  * 会话列表浮动玻璃顶栏（F01 / F02 / F05 / L3 / L4）：
- * 包含工作区筛选胶囊（内置极简链路状态徽标）、多电脑切换、统一弹出视图菜单与流式搜索框。
+ * 包含最左侧切换电脑胶囊（内置状态着色图标与连接状态）、按能力显隐的远程桌面入口、
+ * 统一三页签控制面板（智能体引擎 / 选择工作区 / 分组排序）与流式搜索框。
  */
 @Component
 export struct SessionHeaderBar {
   @Prop wsOpts: WsOpt[] = [];
   @Prop wsFilter: string = '';
-  @Prop wsFilterLabel: string = '';
   @Prop archivedView: boolean = false;
   @Prop groupBy: string = 'time';
   @Prop sortBy: string = 'recent';
   @Prop listState: string = 'all';
   @Prop searching: boolean = false;
   @Prop q: string = '';
+  @Prop rdCapable: boolean = false;
+  @Prop backends: BackendInfo[] = [];
+  @Prop backendFilter: string = 'all';
 
   onSearchingChange: (v: boolean) => void = () => {};
   onQueryChange: (v: string) => void = () => {};
@@ -40,6 +41,8 @@ export struct SessionHeaderBar {
   onSetArchived: (want: boolean) => void = () => {};
   onSelectListState: (st: string) => void = () => {};
   onEnterSelect: () => void = () => {};
+  onPickBackend: (id: string) => void = () => {};
+  onMarkAllRead: () => void = () => {};
 
   @StorageLink('topInset') topInset: number = 40;
   @StorageLink('machinesVer') machinesVer: number = 0;
@@ -55,9 +58,8 @@ export struct SessionHeaderBar {
   @State private hdrEntered: boolean = true;
   @State private searchGrow: number = 1;
   @State private searchGlyphTrigger: number = -1;
-  @State private wsMenuOn: boolean = false;
-  @State private viewOn: boolean = false;
   @State private devOn: boolean = false;
+  @State private viewOn: boolean = false;
   private hdrTimer: number = -1;
   private lastTab: number = 0;
   private static coldMountDone: boolean = false;
@@ -199,77 +201,28 @@ export struct SessionHeaderBar {
     return Tokens.accent;
   }
 
+  private curMachineLabel(): string {
+    const _v: number = this.machinesVer;
+    if (_v < 0) {
+      return '选择电脑';
+    }
+    const m: Machine | null = Machines.active();
+    if (m === null) {
+      return '选择电脑';
+    }
+    return m.name !== '' ? m.name : m.id;
+  }
+
+  private hasActivePanelFilter(): boolean {
+    return this.archivedView || this.wsFilter !== '' || this.backendFilter !== 'all';
+  }
+
   private linkStatusText(): string {
     if (!this.online || this.linkMode === 'offline') {
       return '离线';
     }
     const base: string = this.linkMode === 'lan' ? '局域网' : '公网';
     return this.linkEncrypted ? (base + ' · 加密') : base;
-  }
-
-  private buildWsSections(): PopupSection[] {
-    if (this.archivedView) {
-      const archItems: PopupItem[] = [
-        { id: '__exit_archived__', label: '返回正常会话列表', sub: '退出已归档视图' }
-      ];
-      const archSections: PopupSection[] = [
-        { title: '归档视图', items: archItems }
-      ];
-      return archSections;
-    }
-
-    const wsItems: PopupItem[] = [];
-    for (let i = 0; i < this.wsOpts.length; i++) {
-      const o: WsOpt = this.wsOpts[i];
-      const item: PopupItem = {
-        id: 'ws:' + o.id,
-        label: o.name,
-        sub: String(o.count) + ' 个会话',
-        checked: this.wsFilter === o.id
-      };
-      wsItems.push(item);
-    }
-    const actItems: PopupItem[] = [
-      { id: '__new_ws__', label: '浏览 / 新建工作区...', sub: '选择电脑目录并开始新对话' }
-    ];
-    const sections: PopupSection[] = [
-      { title: '工作区', items: wsItems },
-      { title: '操作', items: actItems }
-    ];
-    return sections;
-  }
-
-  private handleWsSelect(id: string): void {
-    this.wsMenuOn = false;
-    if (id === '__exit_archived__') {
-      this.onExitArchived();
-      return;
-    }
-    if (id === '__new_ws__') {
-      this.onOpenNewWs();
-      return;
-    }
-    if (id.startsWith('ws:')) {
-      const targetId: string = id.substring(3);
-      for (let i = 0; i < this.wsOpts.length; i++) {
-        if (this.wsOpts[i].id === targetId) {
-          this.onPickWs(this.wsOpts[i]);
-          return;
-        }
-      }
-    }
-  }
-
-  @Builder
-  private wsPopup() {
-    UnifiedPopupCard({
-      sections: this.buildWsSections(),
-      cardWidth: 248,
-      maxCardHeight: 420,
-      onSelect: (id: string) => {
-        this.handleWsSelect(id);
-      }
-    })
   }
 
   private buildDevSections(): PopupSection[] {
@@ -339,39 +292,27 @@ export struct SessionHeaderBar {
   }
 
   @Builder
-  private viewPopupBody() {
-    SessionViewMenu({
+  private controlPanel() {
+    SessionControlPanel({
+      wsOpts: this.wsOpts,
+      wsFilter: this.wsFilter,
+      archivedView: this.archivedView,
       groupBy: this.groupBy,
       sortBy: this.sortBy,
-      archivedView: this.archivedView,
       listState: this.listState,
-      onSelectGroupBy: (g: string) => {
-        this.viewOn = false;
-        this.onSelectGroupBy(g);
-      },
-      onSelectSortBy: (sb: string) => {
-        this.viewOn = false;
-        this.onSelectSortBy(sb);
-      },
-      onSetArchived: (want: boolean) => {
-        this.viewOn = false;
-        this.onSetArchived(want);
-      },
-      onSelectListState: (st: string) => {
-        this.viewOn = false;
-        this.onSelectListState(st);
-      },
-      onEnterSelect: () => {
-        this.viewOn = false;
-        this.onEnterSelect();
-      },
-      onMarkAllRead: () => {
-        Haptics.tap();
-        this.viewOn = false;
-        Unread.clearAll();
-        Marks.clearAll();
-        Toast.ok('已全部标为已读');
-      }
+      backends: this.backends,
+      backendFilter: this.backendFilter,
+      onPickWs: (o: WsOpt) => { this.onPickWs(o); },
+      onOpenNewWs: () => { this.onOpenNewWs(); },
+      onExitArchived: () => { this.onExitArchived(); },
+      onPickBackend: (id: string) => { this.onPickBackend(id); },
+      onSelectGroupBy: (g: string) => { this.onSelectGroupBy(g); },
+      onSelectSortBy: (sb: string) => { this.onSelectSortBy(sb); },
+      onSetArchived: (want: boolean) => { this.onSetArchived(want); },
+      onSelectListState: (st: string) => { this.onSelectListState(st); },
+      onEnterSelect: () => { this.onEnterSelect(); },
+      onMarkAllRead: () => { this.onMarkAllRead(); },
+      onClose: () => { this.viewOn = false; }
     })
   }
 
@@ -422,69 +363,75 @@ export struct SessionHeaderBar {
             : TransitionEffect.IDENTITY)
         } else {
           Row() {
-            // 工作区筛选胶囊 + 极简链路状态徽标（F05 / L3）
+            // 切换电脑胶囊（最左侧，主标题为当前电脑，副标题为连接状态，图标颜色表达链路状态）
             Row() {
+              Image($r('app.media.ic_pc'))
+                .width(20).height(20)
+                .fillColor(this.linkDotColor())
+                .objectFit(ImageFit.Contain)
+                .flexShrink(0)
               Column() {
                 Row() {
-                  Text(this.archivedView ? '已归档对话' : (this.wsFilter === '' ? '全部工作区' : this.wsFilterLabel))
-                    .fontSize(Tokens.fsBody)
+                  Text(this.curMachineLabel())
+                    .fontSize(Tokens.fsBodyLg)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Tokens.fg)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: this.wideScreen ? 220 : 122 })
+                    .constraintSize({ maxWidth: this.wideScreen ? 176 : 108 })
+                    .flexShrink(1)
                   Image($r('app.media.ic_down'))
-                    .width(13)
-                    .height(13)
-                    .margin({ left: 4 })
-                    .fillColor(Tokens.dim2)
-                    .objectFit(ImageFit.Contain)
+                    .width(13).height(13).margin({ left: 4 })
+                    .fillColor(Tokens.dim2).objectFit(ImageFit.Contain)
+                    .flexShrink(0)
                 }
                 .alignItems(VerticalAlign.Center)
 
-                Row({ space: 4 }) {
-                  Row()
-                    .width(6)
-                    .height(6)
-                    .borderRadius(Tokens.rPill)
-                    .backgroundColor(this.linkDotColor())
+                Row() {
                   Text(this.linkStatusText())
-                    .fontSize(10)
-                    .fontColor(Tokens.dim2)
-                    .maxLines(1)
+                    .fontSize(9).fontColor(Tokens.dim2).maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: this.wideScreen ? 192 : 124 })
                 }
                 .alignItems(VerticalAlign.Center)
                 .margin({ top: 1 })
               }
               .alignItems(HorizontalAlign.Start)
+              .justifyContent(FlexAlign.Center)
+              .height('100%')
+              .margin({ left: 8 })
             }
-            .padding({ left: 16, right: 14, top: 4, bottom: 4 })
+            .id('session_header_dev_btn')
+            .constraintSize({ maxWidth: this.wideScreen ? 250 : 182 })
             .height(46)
+            .padding({ left: 12, right: 12, top: 4, bottom: 4 })
             .backgroundColor(this.pillBg())
             .backdropBlur(this.pillBlur())
             .border({ width: 1, color: this.pillBorderColor() })
             .borderRadius(Tokens.rPill)
+            .clip(true)
             .shadow(this.pillShadow())
             .systemMaterial(this.pillMat())
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .accessibilityText('切换工作区')
+            .accessibilityText('切换电脑')
             .onClick(() => {
               Haptics.tap();
-              this.wsMenuOn = !this.wsMenuOn;
+              this.devOn = !this.devOn;
+              this.viewOn = false;
             })
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
             .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(170, this.motionMode, 200) : null)
             .translate({ x: this.hdrEntered ? 0 : -96 })
             .animation(this.hdrEntered ? Motion.headerPopScaleAnim(170, this.motionMode) : null)
-            .bindPopup(this.wsMenuOn, Mat.popupOpts(
+            .bindPopup(this.devOn, Mat.popupOpts(
               this.hdsOn,
-              (): void => { this.wsPopup(); },
+              (): void => { this.devPopup(); },
               Placement.BottomLeft,
               { x: 0, y: 6 },
               (vis: boolean): void => {
                 if (!vis) {
-                  this.wsMenuOn = false;
+                  this.devOn = false;
                 }
               },
               20,
@@ -493,77 +440,42 @@ export struct SessionHeaderBar {
 
             Blank()
 
-            // 远程桌面直达圆钮（首页顶栏设备级入口，尺寸对齐 46x46 顶栏圆钮）
-            Stack() {
-              Image($r('app.media.ic_remote_desktop'))
-                .width(20).height(20)
-                .fillColor(Tokens.fg)
-                .objectFit(ImageFit.Contain)
+            if (this.rdCapable) {
+              // 远程桌面直达圆钮（首页顶栏设备级入口，按 /api/info.remoteDesktop 能力显隐）
+              Stack() {
+                Image($r('app.media.ic_remote_desktop'))
+                  .width(20).height(20)
+                  .fillColor(Tokens.fg)
+                  .objectFit(ImageFit.Contain)
+              }
+              .id('session_header_rd_btn')
+              .width(46).height(46).borderRadius(Tokens.rPill)
+              .backgroundColor(this.pillBg())
+              .backdropBlur(this.pillBlur())
+              .border({ width: 1, color: this.pillBorderColor() })
+              .shadow(this.pillShadow())
+              .systemMaterial(this.pillMat())
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+              .accessibilityText('远程桌面')
+              .onClick(() => {
+                Haptics.tap();
+                this.onOpenRemoteDesktop();
+              })
+              .animation(null)
+              .opacity(this.hdrEntered ? 1 : 0)
+              .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(145, this.motionMode, 205) : null)
+              .translate({ x: this.hdrEntered ? 0 : -148 })
+              .animation(this.hdrEntered ? Motion.headerPopScaleAnim(145, this.motionMode) : null)
             }
-            .width(46).height(46).borderRadius(Tokens.rPill)
-            .backgroundColor(this.pillBg())
-            .backdropBlur(this.pillBlur())
-            .border({ width: 1, color: this.pillBorderColor() })
-            .shadow(this.pillShadow())
-            .systemMaterial(this.pillMat())
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-            .accessibilityText('远程桌面')
-            .onClick(() => {
-              Haptics.tap();
-              this.onOpenRemoteDesktop();
-            })
-            .animation(null)
-            .opacity(this.hdrEntered ? 1 : 0)
-            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(145, this.motionMode, 205) : null)
-            .translate({ x: this.hdrEntered ? 0 : -148 })
-            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(145, this.motionMode) : null)
 
-            // 切换电脑圆钮（F05 统一弹出卡片，尺寸对齐聊天页 46x46 顶部控件）
-            Stack() {
-              Image($r('app.media.ic_pc'))
-                .width(20).height(20)
-                .fillColor((this.machinesVer >= 0 && Machines.list().length > 1) ? Tokens.accent : Tokens.fg)
-                .objectFit(ImageFit.Contain)
-            }
-            .id('session_header_dev_btn')
-            .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 7 })
-            .backgroundColor(this.pillBg())
-            .backdropBlur(this.pillBlur())
-            .border({ width: 1, color: this.pillBorderColor() })
-            .shadow(this.pillShadow())
-            .systemMaterial(this.pillMat())
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-            .accessibilityText('切换电脑')
-            .onClick(() => {
-              Haptics.tap();
-              this.devOn = !this.devOn;
-            })
-            .animation(null)
-            .opacity(this.hdrEntered ? 1 : 0)
-            .animation(this.hdrEntered ? Motion.headerPopOpacityAnim(115, this.motionMode, 210) : null)
-            .translate({ x: this.hdrEntered ? 0 : -180 })
-            .animation(this.hdrEntered ? Motion.headerPopScaleAnim(115, this.motionMode) : null)
-            .bindPopup(this.devOn, Mat.popupOpts(
-              this.hdsOn,
-              (): void => { this.devPopup(); },
-              Placement.BottomRight,
-              { x: 0, y: 6 },
-              (vis: boolean): void => {
-                if (!vis) {
-                  this.devOn = false;
-                }
-              },
-              20,
-              Motion.popupMenuTransition(this.motionMode, true)
-            ))
-
-            // 分组视图设置圆钮（F05 统一弹出卡片）
+            // 统一三页签控制面板圆钮（智能体引擎 / 选择工作区 / 分组排序，有激活筛选时高亮提示）
             Stack() {
               Image($r('app.media.ic_group'))
                 .width(20).height(20)
-                .fillColor(this.archivedView ? Tokens.accent : Tokens.fg)
+                .fillColor(this.hasActivePanelFilter() ? Tokens.accent : Tokens.fg)
                 .objectFit(ImageFit.Contain)
             }
+            .id('session_header_panel_btn')
             .width(46).height(46).borderRadius(Tokens.rPill).margin({ left: 7 })
             .backgroundColor(this.pillBg())
             .backdropBlur(this.pillBlur())
@@ -571,10 +483,11 @@ export struct SessionHeaderBar {
             .shadow(this.pillShadow())
             .systemMaterial(this.pillMat())
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
-            .accessibilityText('视图与分组')
+            .accessibilityText('智能体引擎、工作区与分组排序')
             .onClick(() => {
               Haptics.tap();
               this.viewOn = !this.viewOn;
+              this.devOn = false;
             })
             .animation(null)
             .opacity(this.hdrEntered ? 1 : 0)
@@ -583,7 +496,7 @@ export struct SessionHeaderBar {
             .animation(this.hdrEntered ? Motion.headerPopScaleAnim(Motion.HEADER_DELAY_RIGHT_INNER, this.motionMode) : null)
             .bindPopup(this.viewOn, Mat.popupOpts(
               this.hdsOn,
-              (): void => { this.viewPopupBody(); },
+              (): void => { this.controlPanel(); },
               Placement.BottomRight,
               { x: 0, y: 6 },
               (vis: boolean): void => {
