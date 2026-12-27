@@ -12,9 +12,10 @@ import { readZCodeDiskTranscript } from '../backends/zcode-store.ts'
 import { buildExportMetaJson, buildZipBuffer, renderSessionMarkdown } from '../export-zip.ts'
 import { readJson, send } from '../http-util.ts'
 import {
-  buildEditedQueueContent,
   createIdempotencyStore,
   dispatchSessionMessage,
+  extractQueuedImagePayload,
+  hostEditQueueItem,
   hostEnqueue,
   hostMutate,
   hostQueued,
@@ -22,6 +23,7 @@ import {
   IMAGE_TYPES,
   MAX_UPLOAD_BYTES,
   parseImageParts,
+  rehydrateQueueContentForPrompt,
   saveMobileFiles,
   withSessionLock,
 } from '../outbox.ts'
@@ -776,6 +778,25 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       }
       const resolved = deps.askBridge.answer(sessionId, callId, { answers })
       if (!resolved.ok) {
+        const uq = deps.service('userQuestions')
+        if (uq !== null && typeof uq.answer === 'function') {
+          const agent = await resolveLiveAgent(sessionId)
+          if (agent !== null && agent !== undefined) {
+            try {
+              const accepted = await Promise.resolve(uq.answer(agent, callId, { answers }))
+              if (accepted === true) {
+                await record(deps.logFile, `200 POST questions/answer continued session=${sessionId} call=${callId}`)
+                send(res, 200, { ok: true, callId, synthetic: false, continued: true, answered: answers.length })
+                return true
+              }
+            } catch (err) {
+              const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : ''
+              const message = err instanceof Error ? err.message : String(err)
+              send(res, code === 'BAD_ANSWER' ? 400 : 409, { error: message, callId })
+              return true
+            }
+          }
+        }
         send(res, 409, { error: 'this question is no longer waiting', callId })
         return true
       }
@@ -1224,8 +1245,22 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         send(res, 404, { error: 'queued image not found' })
         return true
       }
-      const mediaType = String(pick.mediaType ?? 'image/png').toLowerCase()
-      const buf = Buffer.from(String(pick.data ?? ''), 'base64')
+      const extracted = extractQueuedImagePayload(pick)
+      let base64 = extracted?.base64 ?? ''
+      if (base64 === '' && pick.attachment !== null && typeof pick.attachment === 'object' && ctl && typeof ctl.attachment === 'function') {
+        try {
+          const fetched = await Promise.resolve(ctl.attachment({ attachment: pick.attachment })) as { data?: unknown } | null
+          if (typeof fetched?.data === 'string') base64 = fetched.data
+        } catch {
+          // ignore attachment RPC fallback failure
+        }
+      }
+      if (base64 === '') {
+        send(res, 404, { error: 'queued image not found' })
+        return true
+      }
+      const mediaType = (extracted?.mediaType ?? 'image/png').toLowerCase()
+      const buf = Buffer.from(base64, 'base64')
       res.writeHead(200, {
         'Content-Type': IMAGE_TYPES.has(mediaType) ? mediaType : 'image/png',
         'Content-Length': String(buf.length),
@@ -1354,9 +1389,10 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         let moved = 0
         for (const id of wanted) {
           const it = byId.get(id)
-          const content = it && Array.isArray(it.content) ? it.content : []
-          if (content.length === 0) continue
-          await hostEnqueue(ctl, sessionId, content as Record<string, unknown>[])
+          const rawContent = it && Array.isArray(it.content) ? (it.content as unknown[]) : []
+          if (rawContent.length === 0) continue
+          const content = await rehydrateQueueContentForPrompt(ctl, rawContent)
+          await hostEnqueue(ctl, sessionId, content)
           moved++
         }
         await record(deps.logFile, `200 QUEUE reorder session=${sessionId} n=${String(moved)}`)
@@ -1388,17 +1424,17 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         }
       }
       await withSessionLock(sessionId, async () => {
-        let mutation: Record<string, unknown>
+        let mutated = false
+        let finalItemId = itemId
         if (action === 'edit') {
-          const content = await buildEditedQueueContent(ctl, sessionId, itemId, editText)
-          mutation = { kind: 'edit', content }
-        } else if (action === 'drop') {
-          mutation = { kind: 'remove' }
+          const edited = await hostEditQueueItem(ctl, sessionId, itemId, editText)
+          mutated = edited.ok
+          finalItemId = edited.itemId
         } else {
-          mutation = { kind: 'steer' }
+          const mutation: Record<string, unknown> = action === 'drop' ? { kind: 'remove' } : { kind: 'steer' }
+          mutated = await hostMutate(ctl, sessionId, itemId, mutation)
         }
-        const mutated = await hostMutate(ctl, sessionId, itemId, mutation)
-        await record(deps.logFile, `QUEUE ${action} session=${sessionId} id=${itemId} ok=${String(mutated)}`)
+        await record(deps.logFile, `QUEUE ${action} session=${sessionId} id=${finalItemId} ok=${String(mutated)}`)
         if (!mutated) {
           send(res, 409, {
             error: 'queue item is no longer pending',
@@ -1409,7 +1445,7 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
         send(res, 200, {
           ok: true,
           sessionId,
-          item: itemId,
+          item: finalItemId,
           dropped: action === 'drop',
           fired: action === 'fire',
           queue: await hostQueueView(ctl, sessionId),

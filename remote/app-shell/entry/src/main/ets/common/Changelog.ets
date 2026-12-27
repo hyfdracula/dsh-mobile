@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.5.9',
+    date: '2026-12-28',
+    channel: 'release',
+    summary: 'v3.5.8 -> v3.5.9 正式版汇总：插件与最新版 DSH 不兼容，功能无法正常使用（#745）',
+    items: [
+      '插件与最新版 DSH 不兼容，功能无法正常使用（#745）',
+    ],
+  },
+  {
     version: 'v3.5.8',
     date: '2026-12-26',
     channel: 'release',

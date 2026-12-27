@@ -2,6 +2,7 @@
  * 统一发消息核心、per-session 异步互斥锁、宿主待发队列读写（含编辑保图）与幂等重放缓存。
  */
 import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -88,21 +89,95 @@ function hostText(it: any): string {
     .trim()
 }
 
+export interface QueuedImagePayload {
+  mediaType: string
+  name: string
+  base64: string
+}
+
+/** 从排队消息的图片块（内联 base64 或 DSH 0.3/0.4 持久化 attachment 引用）提取元数据与 Base64 载荷。 */
+export function extractQueuedImagePayload(part: unknown): QueuedImagePayload | null {
+  if (part === null || typeof part !== 'object') return null
+  const p = part as Record<string, unknown>
+  if (p.type !== 'image') return null
+  const source = (p.source !== null && typeof p.source === 'object' ? p.source : {}) as Record<string, unknown>
+  const att = (p.attachment !== null && typeof p.attachment === 'object' ? p.attachment : {}) as Record<string, unknown>
+  const mediaType = String(p.mediaType ?? source.media_type ?? att.mediaType ?? 'image/png')
+  const name = String(p.name ?? att.name ?? '')
+  let rawData = typeof p.data === 'string'
+    ? p.data
+    : (typeof source.data === 'string' ? source.data : '')
+  if (rawData.startsWith('data:')) {
+    const comma = rawData.indexOf(',')
+    rawData = comma >= 0 ? rawData.slice(comma + 1) : ''
+  }
+  if (rawData === '') {
+    const rawId = String(att.attachmentId ?? '')
+    const digest = (rawId.startsWith('sha256:') ? rawId.slice('sha256:'.length) : rawId).toLowerCase()
+    if (/^[0-9a-f]{8,128}$/.test(digest)) {
+      try {
+        const file = join(dshHome(), 'attachments', 'v1', 'objects', digest.slice(0, 2), digest)
+        rawData = readFileSync(file).toString('base64')
+      } catch {
+        rawData = ''
+      }
+    }
+  }
+  return { mediaType, name, base64: rawData }
+}
+
+/**
+ * 将宿主队列项中的 `content`（可能包含 DSH 0.3/0.4 持久化 `attachment` 图片引用）
+ * 还原为 `sessionController.prompt` 可接受的 `PromptContentPart[]`。
+ */
+export async function rehydrateQueueContentForPrompt(
+  ctl: any,
+  parts: readonly unknown[],
+): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = []
+  for (const part of parts) {
+    if (part === null || typeof part !== 'object') continue
+    const p = part as Record<string, unknown>
+    if (p.type === 'text') {
+      out.push({ type: 'text', text: String(p.text ?? '') })
+      continue
+    }
+    if (p.type === 'image') {
+      const extracted = extractQueuedImagePayload(p)
+      let base64 = extracted?.base64 ?? ''
+      const mediaType = extracted?.mediaType ?? 'image/png'
+      const name = extracted?.name ?? ''
+      if (base64 === '' && p.attachment !== null && typeof p.attachment === 'object' && ctl && typeof ctl.attachment === 'function') {
+        try {
+          const fetched = await Promise.resolve(ctl.attachment({ attachment: p.attachment })) as { data?: unknown } | null
+          if (typeof fetched?.data === 'string') base64 = fetched.data
+        } catch {
+          // ignore attachment RPC fallback failure
+        }
+      }
+      if (base64 !== '') {
+        const nextImg: Record<string, unknown> = { type: 'image', mediaType, data: base64 }
+        if (name !== '') nextImg.name = name
+        out.push(nextImg)
+        continue
+      }
+    }
+    out.push(p)
+  }
+  return out
+}
+
 function hostImages(it: any): Record<string, unknown>[] {
   const parts = it && Array.isArray(it.content) ? it.content : []
   const out: Record<string, unknown>[] = []
   for (const p of parts) {
-    if (p === null || typeof p !== 'object' || p.type !== 'image') continue
-    const mediaType = String(p.mediaType ?? p.source?.media_type ?? 'image/png')
-    const name = String(p.name ?? '')
-    const rawData = typeof p.data === 'string'
-      ? p.data
-      : (typeof p.source?.data === 'string' ? p.source.data : '')
-    const thumb = out.length < 4 && rawData !== '' && rawData.length <= 220_000
-      ? (rawData.startsWith('data:') ? rawData : `data:${mediaType};base64,${rawData}`)
+    const img = extractQueuedImagePayload(p)
+    if (img === null) continue
+    const thumb = out.length < 4 && img.base64 !== '' && img.base64.length <= 220_000
+      ? `data:${img.mediaType};base64,${img.base64}`
       : ''
-    const rec: Record<string, unknown> = { mediaType }
-    if (name !== '') rec.name = name
+    const rec: Record<string, unknown> = { mediaType: img.mediaType }
+    if (img.name !== '') rec.name = img.name
     if (thumb !== '') rec.thumb = thumb
     out.push(rec)
   }
@@ -171,8 +246,9 @@ export async function buildEditedQueueContent(
   sessionId: string,
   itemId: string,
   newText: string,
+  prelisted?: any[],
 ): Promise<Record<string, unknown>[]> {
-  const listed = await hostQueued(ctl, sessionId)
+  const listed = prelisted ?? await hostQueued(ctl, sessionId)
   const existing = listed.find((x: any) => String(x.id) === itemId)
   const oldParts = existing && Array.isArray(existing.content) ? existing.content : []
   const nextContent: Record<string, unknown>[] = []
@@ -193,6 +269,54 @@ export async function buildEditedQueueContent(
     nextContent.unshift({ type: 'text', text: newText })
   }
   return nextContent
+}
+
+/**
+ * 编辑一条待发送排队项（保留附带的图片块与原队列顺序）：
+ * - 纯文本或旧版宿主优先走单步 `updateQueue({ kind: 'edit', content })`；
+ * - DSH 0.4.0+ 对含图片的 `updateQueue(edit)` 抛 `QUEUE_EDIT_NON_TEXT` 时，
+ *   先完整预检还原全部排队项附件字节，再按原顺序移除并重入队，确保零丢项、保图且顺序不变。
+ */
+export async function hostEditQueueItem(
+  ctl: any,
+  sessionId: string,
+  itemId: string,
+  newText: string,
+): Promise<{ ok: boolean; itemId: string }> {
+  const listed = await hostQueued(ctl, sessionId)
+  const targetIdx = listed.findIndex((x: any) => String(x.id) === itemId)
+  if (targetIdx < 0) return { ok: false, itemId }
+  const content = await buildEditedQueueContent(ctl, sessionId, itemId, newText, listed)
+  const direct = await hostMutate(ctl, sessionId, itemId, { kind: 'edit', content })
+  if (direct) return { ok: true, itemId }
+  const hasNonText = content.some((b) => b.type !== 'text')
+  if (!hasNonText || !ctl || typeof ctl.prompt !== 'function') {
+    return { ok: false, itemId }
+  }
+  const prepared: Array<{ isTarget: boolean; parts: Record<string, unknown>[] }> = []
+  for (let i = 0; i < listed.length; i += 1) {
+    const it = listed[i]
+    const rawParts = i === targetIdx
+      ? content
+      : (it && Array.isArray(it.content) ? (it.content as unknown[]) : [])
+    const parts = await rehydrateQueueContentForPrompt(ctl, rawParts)
+    if (parts.length === 0) return { ok: false, itemId }
+    const unresolvableImage = parts.some(
+      (part) => part.type === 'image' && (typeof part.data !== 'string' || part.data.length === 0),
+    )
+    if (unresolvableImage) return { ok: false, itemId }
+    prepared.push({ isTarget: i === targetIdx, parts })
+  }
+  for (const it of listed) {
+    const removed = await hostMutate(ctl, sessionId, String(it.id), { kind: 'remove' })
+    if (!removed) return { ok: false, itemId }
+  }
+  let nextTargetId = itemId
+  for (const row of prepared) {
+    const newId = await hostEnqueue(ctl, sessionId, row.parts)
+    if (row.isTarget && newId !== '') nextTargetId = newId
+  }
+  return { ok: true, itemId: nextTargetId }
 }
 
 /** 校验并构造图片消息块列表。 */

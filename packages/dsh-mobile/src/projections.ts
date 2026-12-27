@@ -491,21 +491,24 @@ export function normalizeScheduleTask(raw: unknown): Record<string, unknown> {
 }
 
 /**
- * 兼容读取会话实时投影快照：优先调用 DSH 0.3.0+ 的 `getProjections(live)`，
- * 自动回退至 DSH 0.2.x 的 `snapshot(live)`。
+ * 兼容读取会话实时投影快照：优先调用 DSH 0.3.0+ / 0.4.0+ 的 `getProjections(live)`
+ * （当投影单元故障返回 `{ error }` 联合体时安全降级为 `undefined`），自动回退至 DSH 0.2.x 的 `snapshot(live)`。
  */
 export function readSessionProjections(
   registry: any,
   live: unknown,
 ): { values?: Record<string, unknown> } | undefined {
   if (registry === null || registry === undefined || live === undefined || live === null) return undefined
+  let raw: unknown
   if (typeof registry.getProjections === 'function') {
-    return registry.getProjections(live) as { values?: Record<string, unknown> } | undefined
+    raw = registry.getProjections(live)
+  } else if (typeof registry.snapshot === 'function') {
+    raw = registry.snapshot(live)
   }
-  if (typeof registry.snapshot === 'function') {
-    return registry.snapshot(live) as { values?: Record<string, unknown> } | undefined
-  }
-  return undefined
+  if (raw === null || raw === undefined || typeof raw !== 'object') return undefined
+  const recordObj = raw as Record<string, unknown>
+  if ('error' in recordObj && !('values' in recordObj)) return undefined
+  return raw as { values?: Record<string, unknown> }
 }
 
 const DEEP_CACHE_CAP = 128
