@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.6.0',
+    date: '2026-12-29',
+    channel: 'release',
+    summary: 'v3.5.9 -> v3.6.0 正式版汇总：add official free text-only cloud relay across server, gatew',
+    items: [
+      'add official free text-only cloud relay across server, gateway, and HarmonyOS client',
+    ],
+  },
+  {
     version: 'v3.5.9',
     date: '2026-12-28',
     channel: 'release',

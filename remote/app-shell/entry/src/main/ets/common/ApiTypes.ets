@@ -592,6 +592,35 @@ export interface AgentSummary {
   subagents: AgentRef[];
 }
 
+export interface CloudRelayQuota {
+  textOnly?: boolean;
+  maxRequestBytes?: number;
+  maxResponseBytes?: number;
+  dayKey?: string;
+  monthKey?: string;
+  dailyUsedBytes?: number;
+  dailyLimitBytes?: number;
+  monthlyUsedBytes?: number;
+  monthlyLimitBytes?: number;
+  dailyRequests?: number;
+  dailyRequestLimit?: number;
+  resetDailyAt?: number;
+  resetMonthlyAt?: number;
+}
+
+export interface CloudRelayStatus {
+  enabled?: boolean;
+  active?: boolean;
+  standbyReason?: string;
+  connected?: boolean;
+  connecting?: boolean;
+  relayOrigin?: string;
+  publicUrl?: string;
+  textOnly?: boolean;
+  lastError?: string;
+  quota?: CloudRelayQuota | null;
+}
+
 export interface ApiInfo {
   ok: boolean;
   version: string;
@@ -606,6 +635,9 @@ export interface ApiInfo {
   commands?: boolean;
   webConsole?: boolean;
   remoteDesktop?: boolean;
+  images?: boolean;
+  files?: boolean;
+  cloudRelay?: CloudRelayStatus;
 }
 
 export interface SessionsResp {
@@ -748,6 +780,9 @@ export interface InfoResp {
   commands?: boolean;
   webConsole?: boolean;
   remoteDesktop?: boolean;
+  images?: boolean;
+  files?: boolean;
+  cloudRelay?: CloudRelayStatus;
 }
 
 export interface RawResult {
@@ -766,6 +801,7 @@ export interface QueueOrderResp {
 
 export interface ErrBody {
   error?: string;
+  code?: string;
 }
 
 export interface FsWriteBody {

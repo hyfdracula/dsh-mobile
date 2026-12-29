@@ -13,6 +13,7 @@ export interface PanelPrefs {
   allowLan: boolean
   allowRemote: boolean
   publicUrl: string
+  cloudRelayEnabled: boolean
   answerMode: AnswerMode
   allowTerminal: boolean
   allowRemoteDesktop: boolean
@@ -180,6 +181,9 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
       allowLan: typeof body.allowLan === 'boolean' ? body.allowLan : Boolean(current.allowLan),
       allowRemote: typeof body.allowRemote === 'boolean' ? body.allowRemote : Boolean(current.allowRemote),
       publicUrl,
+      cloudRelayEnabled: typeof body.cloudRelayEnabled === 'boolean'
+        ? body.cloudRelayEnabled
+        : current.cloudRelayEnabled !== false,
       answerMode: nextAnswerMode,
       allowTerminal: nextAllowTerminal,
       allowRemoteDesktop: nextAllowRemoteDesktop,
@@ -188,7 +192,7 @@ export const createPanel = (ctx: PanelCtx): PanelBundle => {
 
     ctx.writePrefs(next)
     await ctx.record(
-      `200 PANEL config lan=${String(next.allowLan)} remote=${String(next.allowRemote)} answer=${next.answerMode} term=${String(next.allowTerminal)} rd=${String(next.allowRemoteDesktop)} ports=${next.previewPorts.join(',')}`,
+      `200 PANEL config lan=${String(next.allowLan)} remote=${String(next.allowRemote)} relay=${String(next.cloudRelayEnabled)} answer=${next.answerMode} term=${String(next.allowTerminal)} rd=${String(next.allowRemoteDesktop)} ports=${next.previewPorts.join(',')}`,
     )
     return panelJson(200, panelSnapshot())
   }

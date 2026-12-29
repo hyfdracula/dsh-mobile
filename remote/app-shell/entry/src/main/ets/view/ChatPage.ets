@@ -1166,7 +1166,9 @@ export struct ChatPage {
     }
     const g: number = this.gen;
     const lastSeq: number = this.msgs.length > 0 ? this.msgs[this.msgs.length - 1].seq : 0;
-    const sinceSeq: number = lastSeq > 0 ? lastSeq - 1 : 0;
+    // 免费云通道下空闲态仅拉取新消息（since = lastSeq），避免每轮重复下载最后一条长回复白耗流量；运行中保持 lastSeq - 1 跟踪流式尾气泡
+    const isFreeRelayNow: boolean = this.api.isFreeRelay();
+    const sinceSeq: number = lastSeq > 0 ? ((isFreeRelayNow && !this.running) ? lastSeq : lastSeq - 1) : 0;
     const prevTailKey: string = this.msgs.length > 0 ? buildMsgForEachKey(this.msgs[this.msgs.length - 1]) : '';
     try {
       const r: MessagesResult = await this.api.messagesSince(this.param.id, sinceSeq, this.compactHistory);
@@ -1217,7 +1219,10 @@ export struct ChatPage {
       }
     } catch (e) {
     }
-    this.schedulePoll(this.running ? 1000 : 3000);
+    const pollGapMs: number = this.api.isFreeRelay()
+      ? (this.running ? 1600 : 8000)
+      : (this.running ? 1000 : 3000);
+    this.schedulePoll(pollGapMs);
   }
 
   // ---------- 消息加载与分页 ----------
@@ -1250,7 +1255,8 @@ export struct ChatPage {
     const beforeTail: string = this.msgs.length === 0 ? '' :
       String(this.msgs[this.msgs.length - 1].seq) + ':' + String(this.msgs[this.msgs.length - 1].text.length);
     try {
-      const r: MessagesResult = await this.api.messages(this.param.id, 60, this.compactHistory);
+      const pageLimit: number = this.api.isFreeRelay() ? 30 : 60;
+      const r: MessagesResult = await this.api.messages(this.param.id, pageLimit, this.compactHistory);
       if (!this.alive || g !== this.gen) return;
       await this.api.signAttachments(collectImageIds(r.messages));
       if (!this.alive || g !== this.gen) return;
@@ -1337,7 +1343,8 @@ export struct ChatPage {
     Haptics.tap();
     this.statsRefreshing = true;
     try {
-      const r: MessagesResult = await this.api.messages(this.param.id, 60, this.compactHistory);
+      const pageLimit: number = this.api.isFreeRelay() ? 30 : 60;
+      const r: MessagesResult = await this.api.messages(this.param.id, pageLimit, this.compactHistory);
       if (!this.alive || g !== this.gen) return;
       if (this.msgs.length > 0 && r.messages.length > 0) {
         const localLast: number = this.msgs[this.msgs.length - 1].seq;
@@ -2001,6 +2008,11 @@ export struct ChatPage {
 
   private async fireLocal(kind: string, idx: number): Promise<void> {
     if (this.pendBusy) return;
+    if (this.api.isFreeRelay()) {
+      Haptics.warn();
+      Toast.err('免费云通道仅支持纯文本，请移除图片/文件或切回局域网后发送');
+      return;
+    }
     const imgs: ImagePart[] = kind === 'img' && idx < this.pendImgs.length ? [this.pendImgs[idx]] : [];
     const files: FilePart[] = kind === 'file' && idx < this.pendFiles.length ? [this.pendFiles[idx]] : [];
     const text: string = this.draft.trim();
@@ -2181,6 +2193,14 @@ export struct ChatPage {
       this.pendH = 0;
       return;
     }
+    if (this.api.isFreeRelay() && (this.pendImgs.length > 0 || this.pendFiles.length > 0)) {
+      Haptics.warn();
+      const tip: string = '当前使用免费云通道（仅支持纯文本），暂不支持发送图片或文件；请移除附件或切回同一 Wi-Fi / 自建外网后再发';
+      this.err = tip;
+      this.showErrCard('', tip, Date.now());
+      Toast.err('免费云通道仅支持纯文本，不支持发送图片/文件');
+      return;
+    }
     Haptics.soft();
     this.sending = true;
     const imgs: ImagePart[] = this.pendImgs.slice();
@@ -2241,8 +2261,8 @@ export struct ChatPage {
       const errMsg: string = (e as Error).message ?? '';
       // 回包丢包/超时二次对账：若服务端消息流或队列已真实收到本条消息，则静默按发送成功落盘，杜绝“已发出却误报失败”
       const isHardReject: boolean = errMsg.indexOf('HTTP 400') >= 0 || errMsg.indexOf('HTTP 401') >= 0 ||
-        errMsg.indexOf('HTTP 403') >= 0 || errMsg.indexOf('HTTP 413') >= 0 ||
-        errMsg.startsWith('这台电脑拒绝') || errMsg.startsWith('还没连上');
+        errMsg.indexOf('HTTP 403') >= 0 || errMsg.indexOf('HTTP 413') >= 0 || errMsg.indexOf('HTTP 429') >= 0 ||
+        errMsg.startsWith('请求受限') || errMsg.startsWith('这台电脑拒绝') || errMsg.startsWith('还没连上');
       let confirmedDelivered: boolean = false;
       if (!isHardReject && Net.isOnline() && this.alive) {
         try {
@@ -2317,6 +2337,11 @@ export struct ChatPage {
 
   private async pickAttach(): Promise<void> {
     if (this.sending) return;
+    if (this.api.isFreeRelay()) {
+      Haptics.warn();
+      Toast.ok('免费云通道仅支持纯文本，连同一 Wi-Fi 或自配外网可发图');
+      return;
+    }
     try {
       const room: number = 9 - this.pendImgs.length - this.pendFiles.length;
       if (room <= 0) { Toast.ok('一次最多 9 个附件'); return; }
@@ -2341,6 +2366,11 @@ export struct ChatPage {
 
   private async pickAttachFile(): Promise<void> {
     if (this.sending) return;
+    if (this.api.isFreeRelay()) {
+      Haptics.warn();
+      Toast.ok('免费云通道仅支持纯文本，连同一 Wi-Fi 或自配外网可传文件');
+      return;
+    }
     try {
       const room: number = 9 - this.pendImgs.length - this.pendFiles.length;
       if (room <= 0) { Toast.ok('一次最多 9 个附件'); return; }
@@ -2365,6 +2395,11 @@ export struct ChatPage {
 
   private async pickCamera(): Promise<void> {
     if (this.sending) return;
+    if (this.api.isFreeRelay()) {
+      Haptics.warn();
+      Toast.ok('免费云通道仅支持纯文本，连同一 Wi-Fi 或自配外网可拍照发送');
+      return;
+    }
     try {
       const room: number = 9 - this.pendImgs.length - this.pendFiles.length;
       if (room <= 0) { Toast.ok('一次最多 9 个附件'); return; }

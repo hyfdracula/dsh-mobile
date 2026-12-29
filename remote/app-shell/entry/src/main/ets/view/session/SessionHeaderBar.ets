@@ -221,7 +221,9 @@ export struct SessionHeaderBar {
     if (!this.online || this.linkMode === 'offline') {
       return '离线';
     }
-    const base: string = this.linkMode === 'lan' ? '局域网' : '公网';
+    const base: string = this.linkMode === 'lan'
+      ? '局域网'
+      : (this.linkMode === 'relay' ? '免费云' : '公网');
     return this.linkEncrypted ? (base + ' · 加密') : base;
   }
 

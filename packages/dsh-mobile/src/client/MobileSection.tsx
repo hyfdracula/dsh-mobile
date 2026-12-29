@@ -110,6 +110,34 @@ interface SelfUpdatePayload {
   error?: string
 }
 
+interface PanelCloudRelayQuota {
+  textOnly: true
+  maxRequestBytes: number
+  maxResponseBytes: number
+  dayKey: string
+  monthKey: string
+  dailyUsedBytes: number
+  dailyLimitBytes: number
+  monthlyUsedBytes: number
+  monthlyLimitBytes: number
+  dailyRequests: number
+  dailyRequestLimit: number
+  resetDailyAt: number
+  resetMonthlyAt: number
+}
+
+interface PanelCloudRelayState {
+  enabled: boolean
+  standbyReason: '' | 'disabled' | 'remote_off' | 'custom_public_url' | 'unsupported_runtime'
+  connected: boolean
+  connecting: boolean
+  relayOrigin: string
+  publicUrl: string
+  textOnly: true
+  lastError: string
+  quota: PanelCloudRelayQuota | null
+}
+
 interface PanelState {
   ok: boolean
   host: string
@@ -127,6 +155,9 @@ interface PanelState {
   allowLan: boolean
   allowRemote: boolean
   publicUrl: string
+  effectivePublicUrl?: string
+  cloudRelayEnabled?: boolean
+  cloudRelay?: PanelCloudRelayState | null
   answerMode: AnswerMode
   allowTerminal: boolean
   allowRemoteDesktop?: boolean
@@ -197,6 +228,12 @@ async function postJson(path: string, body: unknown): Promise<PanelState> {
   })
   if (!res.ok) throw await extractHttpError(res)
   return (await res.json()) as PanelState
+}
+
+function formatMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB'
+  const mb = bytes / (1024 * 1024)
+  return mb >= 10 ? `${mb.toFixed(1)} MB` : `${mb.toFixed(2)} MB`
 }
 
 function validatePublicUrlInput(raw: string): { ok: true; url: string } | { ok: false; error: string } {
@@ -849,7 +886,10 @@ export function MobileSection(): ReactNode {
     ? state.remotePayload
     : (state?.payload ?? '')
   const hasLanReady = state !== null && state.allowLan && state.lan.length > 0
-  const hasWanReady = state !== null && state.allowRemote && state.publicUrl.trim().length > 0
+  const hasCustomWan = state !== null && state.allowRemote && state.publicUrl.trim().length > 0
+  const cloudRelay = state?.cloudRelay ?? null
+  const hasFreeRelayActive = state !== null && state.allowRemote && !hasCustomWan && cloudRelay?.enabled === true
+  const hasWanReady = hasCustomWan || (hasFreeRelayActive && cloudRelay?.connected === true)
   const devices = Array.isArray(state?.devices) ? state.devices : []
   const activeDeviceCount = devices.filter((d) => d.revoked !== true).length
   const sortedLan = state !== null && Array.isArray(state.lan) ? sortLanAddresses(state.lan) : []
@@ -1087,8 +1127,18 @@ export function MobileSection(): ReactNode {
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
               {hasLanReady ? <QuietDot text="局域网已就绪" color={C.ok} /> : null}
-              {hasWanReady ? <QuietDot text="外网已就绪" color={C.accent} /> : null}
-              {!hasLanReady && !hasWanReady ? <QuietDot text="未开启连接通道" color={C.bad} /> : null}
+              {hasCustomWan ? <QuietDot text="自建外网已就绪" color={C.accent} /> : null}
+              {hasFreeRelayActive
+                ? (
+                  <QuietDot
+                    text={cloudRelay?.connected ? '免费云通道已就绪（纯文本）' : '免费云通道连接中'}
+                    color={cloudRelay?.connected ? C.accent : C.fgFaint}
+                  />
+                )
+                : null}
+              {!hasLanReady && !hasWanReady && !hasFreeRelayActive
+                ? <QuietDot text="未开启连接通道" color={C.bad} />
+                : null}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 2 }}>
@@ -1149,11 +1199,65 @@ export function MobileSection(): ReactNode {
 
         {state !== null && state.allowRemote
           ? (
-            <div style={{ marginTop: 12, minWidth: 0 }}>
+            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+              <div style={{
+                padding: '10px 12px',
+                borderRadius: 12,
+                background: C.cardSoft,
+                border: `1px solid ${hasFreeRelayActive && cloudRelay?.connected ? C.accentBorder : C.divider}`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+              >
+                <SettingRow
+                  title="官方免费云通道（免配置 · 纯文本）"
+                  desc={hasCustomWan
+                    ? '已配置下方自建外网地址（支持发图与无限流量），免费云通道已自动暂停'
+                    : '无需域名或自建隧道，出门即可端到端加密纯文本对话；默认 15 MB/天、150 MB/月，不支持发图'}
+                  right={(
+                    <Toggle
+                      on={state.cloudRelayEnabled !== false}
+                      disabled={busy === 'cloud-relay' || hasCustomWan}
+                      onChange={(next) => { void patch('cloud-relay', { cloudRelayEnabled: next }) }}
+                    />
+                  )}
+                />
+                {hasFreeRelayActive
+                  ? (
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      fontSize: 12,
+                      color: C.fgDim,
+                    }}
+                    >
+                      <QuietDot
+                        text={cloudRelay?.connected
+                          ? '已连通官方中继 · 端到端加密盲转发'
+                          : (cloudRelay?.lastError || '正在连接官方中继...')}
+                        color={cloudRelay?.connected ? C.ok : (cloudRelay?.lastError ? C.bad : C.fgFaint)}
+                      />
+                      {cloudRelay?.quota
+                        ? (
+                          <span style={{ fontFamily: C.mono, fontSize: 11.5, color: C.fgFaint }}>
+                            今日 {formatMb(cloudRelay.quota.dailyUsedBytes)} / {formatMb(cloudRelay.quota.dailyLimitBytes)}
+                            {' · '}本月 {formatMb(cloudRelay.quota.monthlyUsedBytes)} / {formatMb(cloudRelay.quota.monthlyLimitBytes)}
+                          </span>
+                        )
+                        : null}
+                    </div>
+                  )
+                  : null}
+              </div>
+
               <div style={{ display: 'flex', gap: 8, minWidth: 0 }}>
                 <input
                   value={draftUrl}
-                  placeholder="填写外网地址，例如 https://your-domain.com"
+                  placeholder="可选：填写自建外网地址（支持发图与无限流量，如 https://your-domain.com）"
                   onChange={(event) => {
                     urlDirtyRef.current = true
                     setUrlDirty(true)

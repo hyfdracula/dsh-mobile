@@ -1,7 +1,7 @@
 import http from '@ohos.net.http';
 import { util } from '@kit.ArkTS';
-import { classifyError, friendlyError, httpMethodOf, isLanUrl, newIdemKey, sleep } from './ApiUtil';
-import { RawResult, SessionRow, StageCallback } from './ApiTypes';
+import { classifyError, formatRelayMb, friendlyError, httpMethodOf, isFreeRelayUrl, isLanUrl, newIdemKey, sleep } from './ApiUtil';
+import { CloudRelayQuota, CloudRelayStatus, RawResult, SessionRow, StageCallback } from './ApiTypes';
 import { LinkLog } from './LinkLog';
 import { Net } from './Net';
 import { E2eeClient, E2eeHttpCaller, E2eeRawHttpResp, E2eeRpcResult } from './crypto/E2ee';
@@ -12,6 +12,17 @@ const SSE_IDLE_TIMEOUT_MS: number = 42000;
 interface InfoProbeResp {
   ok?: boolean;
   hostId?: string;
+}
+
+interface CompactRelayQuotaHeader {
+  du?: number;
+  dl?: number;
+  mu?: number;
+  ml?: number;
+  dr?: number;
+  drl?: number;
+  rd?: number;
+  rm?: number;
 }
 
 /**
@@ -83,6 +94,9 @@ export class ApiTransport {
   protected rebaseGen: number = 0;
   protected pinnedHostId: string = '';
   protected e2ee: E2eeClient = new E2eeClient();
+  protected freeRelayPublicUrl: string = '';
+  protected freeRelayHeaderSeen: boolean = false;
+  protected freeRelayQuota: CloudRelayQuota | null = null;
 
   /** 图片附件短签名缓存：id -> "e=...&sig=..." 与过期秒。 */
   readonly attSig: Map<string, string> = new Map<string, string>();
@@ -207,6 +221,117 @@ export class ApiTransport {
     return !this.isLan();
   }
 
+  /** 判断当前活跃通道是否正通过官方免费纯文本云通道通信（切回局域网或自建外网时立即返回 false）。 */
+  isFreeRelay(): boolean {
+    if (this.isLan()) {
+      return false;
+    }
+    const cur: string = this.currentBase().replace(/\/+$/, '');
+    if (cur === '') {
+      return false;
+    }
+    if (isFreeRelayUrl(cur)) {
+      return true;
+    }
+    if (this.freeRelayPublicUrl !== '' && cur === this.freeRelayPublicUrl) {
+      return true;
+    }
+    return this.freeRelayHeaderSeen && cur === this.wanBase;
+  }
+
+  /** 根据 /api/info 返回的 cloudRelay 状态同步免费云通道元数据与实时额度。 */
+  updateCloudRelayInfo(info: CloudRelayStatus | undefined): void {
+    if (info === undefined) {
+      return;
+    }
+    const pub: string = info.publicUrl !== undefined ? info.publicUrl.trim().replace(/\/+$/, '') : '';
+    if (pub !== '') {
+      this.freeRelayPublicUrl = pub;
+    } else if (info.enabled === false || info.standbyReason === 'custom_public_url') {
+      this.freeRelayPublicUrl = '';
+      this.freeRelayHeaderSeen = false;
+    }
+    if (info.active === true) {
+      this.freeRelayHeaderSeen = true;
+    } else if (this.isLan()) {
+      this.freeRelayHeaderSeen = false;
+    }
+    AppStorage.setOrCreate('freeRelayEnabled', info.enabled === true);
+    AppStorage.setOrCreate('freeRelayConnected', info.connected === true);
+    if (info.quota !== undefined && info.quota !== null) {
+      this.publishRelayQuota(info.quota);
+    }
+    this.syncLinkStatus(this.wanBase === '');
+  }
+
+  /** 从云通道响应头提取紧凑额度信息并实时刷新到 AppStorage。 */
+  protected inspectRelayResponseHeaders(hdrObj: Object | undefined, reqBase: string): void {
+    if (hdrObj === undefined || hdrObj === null) {
+      return;
+    }
+    try {
+      const hdr = hdrObj as Record<string, Object>;
+      const keys: string[] = Object.keys(hdr);
+      let sawRelay: boolean = false;
+      let quotaRaw: string = '';
+      for (let i = 0; i < keys.length; i++) {
+        const lk: string = keys[i].toLowerCase();
+        if (lk === 'x-agentmobile-relay') {
+          const v: string = String(hdr[keys[i]]).trim().toLowerCase();
+          if (v === 'free-text-only') {
+            sawRelay = true;
+          }
+        } else if (lk === 'x-agentmobile-relay-quota') {
+          quotaRaw = String(hdr[keys[i]]).trim();
+        }
+      }
+      if (sawRelay && !this.isLanBase(reqBase)) {
+        this.freeRelayHeaderSeen = true;
+        const cleanBase: string = reqBase.replace(/\/+$/, '');
+        if (this.freeRelayPublicUrl === '' && cleanBase !== '') {
+          this.freeRelayPublicUrl = cleanBase;
+        }
+      }
+      if (quotaRaw !== '' && quotaRaw.startsWith('{')) {
+        const parsed: CompactRelayQuotaHeader = JSON.parse(quotaRaw) as CompactRelayQuotaHeader;
+        const q: CloudRelayQuota = {
+          textOnly: true,
+          dailyUsedBytes: typeof parsed.du === 'number' ? parsed.du : 0,
+          dailyLimitBytes: typeof parsed.dl === 'number' ? parsed.dl : 0,
+          monthlyUsedBytes: typeof parsed.mu === 'number' ? parsed.mu : 0,
+          monthlyLimitBytes: typeof parsed.ml === 'number' ? parsed.ml : 0,
+          dailyRequests: typeof parsed.dr === 'number' ? parsed.dr : 0,
+          dailyRequestLimit: typeof parsed.drl === 'number' ? parsed.drl : 0,
+          resetDailyAt: typeof parsed.rd === 'number' ? parsed.rd : 0,
+          resetMonthlyAt: typeof parsed.rm === 'number' ? parsed.rm : 0
+        };
+        this.publishRelayQuota(q);
+      }
+    } catch (_e) {
+    }
+  }
+
+  private publishRelayQuota(q: CloudRelayQuota): void {
+    this.freeRelayQuota = q;
+    const du: number = q.dailyUsedBytes !== undefined ? q.dailyUsedBytes : 0;
+    const dl: number = q.dailyLimitBytes !== undefined ? q.dailyLimitBytes : 0;
+    const mu: number = q.monthlyUsedBytes !== undefined ? q.monthlyUsedBytes : 0;
+    const ml: number = q.monthlyLimitBytes !== undefined ? q.monthlyLimitBytes : 0;
+    const dr: number = q.dailyRequests !== undefined ? q.dailyRequests : 0;
+    const drl: number = q.dailyRequestLimit !== undefined ? q.dailyRequestLimit : 0;
+    AppStorage.setOrCreate('freeRelayDailyUsed', du);
+    AppStorage.setOrCreate('freeRelayDailyLimit', dl);
+    AppStorage.setOrCreate('freeRelayMonthlyUsed', mu);
+    AppStorage.setOrCreate('freeRelayMonthlyLimit', ml);
+    AppStorage.setOrCreate('freeRelayDailyReqs', dr);
+    AppStorage.setOrCreate('freeRelayDailyReqLimit', drl);
+    if (dl > 0 && ml > 0) {
+      const summary: string = '今日 ' + formatRelayMb(du) + ' / ' + formatRelayMb(dl) +
+        ' · 本月 ' + formatRelayMb(mu) + ' / ' + formatRelayMb(ml);
+      AppStorage.setOrCreate('freeRelayQuotaSummary', summary);
+    }
+  }
+
   /** 检查新接收的主机公钥是否与当前已钉扎的身份一致，防止静默换钥。 */
   canAcceptE2eeMeta(hostId: string, hostPubB64: string): boolean {
     const cleanHid: string = hostId.trim();
@@ -256,14 +381,16 @@ export class ApiTransport {
     return this.e2eeEnabled && this.e2ee.isActive();
   }
 
-  /** 将当前链路形态与加密状态同步到 AppStorage，供顶栏状态徽标实时渲染（L3）。 */
+  /** 将当前链路形态与加密状态同步到 AppStorage，供顶栏状态徽标与纯文本云通道提示实时渲染（L3）。 */
   syncLinkStatus(offline: boolean = false): void {
     let mode: string = 'offline';
+    const freeRelayNow: boolean = !offline && this.wanBase !== '' && this.isFreeRelay();
     if (!offline && this.wanBase !== '') {
-      mode = this.isLan() ? 'lan' : 'wan';
+      mode = this.isLan() ? 'lan' : (freeRelayNow ? 'relay' : 'wan');
     }
     AppStorage.setOrCreate('linkMode', mode);
     AppStorage.setOrCreate('linkEncrypted', !offline && this.isEncrypted());
+    AppStorage.setOrCreate('freeRelayActive', freeRelayNow);
   }
 
   /** 原地更新公网隧道入口（不中断当前局域网连接与 E2EE 会话）；供 /api/info 自动自愈公网地址使用。 */
@@ -317,6 +444,13 @@ export class ApiTransport {
     this.nextLanProbe = 0;
     this.inflightProbe = null;
     this.inflightBase = null;
+    this.freeRelayPublicUrl = isFreeRelayUrl(this.wanBase) ? this.wanBase : '';
+    this.freeRelayHeaderSeen = false;
+    this.freeRelayQuota = null;
+    AppStorage.setOrCreate('freeRelayQuotaSummary', '');
+    AppStorage.setOrCreate('freeRelayDailyLimit', 0);
+    AppStorage.setOrCreate('freeRelayEnabled', false);
+    AppStorage.setOrCreate('freeRelayConnected', false);
     this.e2ee.reset(true);
     if (hostId !== '' && e2eePub !== '') {
       this.e2ee.configure(hostId, e2eePub);
@@ -732,6 +866,7 @@ export class ApiTransport {
         extraData: payload
       };
       const res = await req.request(base + path, opts);
+      this.inspectRelayResponseHeaders(res.header, base);
       const code: number = res.responseCode as number;
       const text: string = (res.result as string) ?? '';
       return { code: code, text: text };
@@ -829,6 +964,7 @@ export class ApiTransport {
         extraData: payload
       };
       const res = await req.request(base + path, opts);
+      this.inspectRelayResponseHeaders(res.header, base);
       if (this.rebaseGen !== myGen) {
         throw new Error('连接已切换');
       }

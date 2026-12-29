@@ -42,6 +42,7 @@ import {
   type PlanState,
   type SessionRow,
 } from '../projections.ts'
+import { freeRelayMediaBlockedPayload, isFreeCloudRelayRequest } from '../cloud-relay.ts'
 import { hashText, record } from '../state.ts'
 import { buildContextUsage, type ContextRawBuckets } from '../context-usage.ts'
 import { normalizeTaskStatus, settleTasksOnTurnEnd, taskStepsFingerprint, type TaskStep } from '../task-steps.ts'
@@ -1480,6 +1481,10 @@ export function createSessionRoutes(deps: SessionRouteDeps): SessionRoutesBundle
       }
       const rawImgs = Array.isArray(body.images) ? body.images : []
       const rawFiles = Array.isArray(body.files) ? body.files : []
+      if (isFreeCloudRelayRequest(req) && (rawImgs.length > 0 || rawFiles.length > 0)) {
+        send(res, 403, freeRelayMediaBlockedPayload())
+        return true
+      }
       const { parts: imgParts } = parseImageParts(rawImgs, false)
       const savedFiles = await saveMobileFiles(rawFiles, false)
       const text = String(body.text ?? '').trim()

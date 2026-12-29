@@ -59,6 +59,7 @@
 | `app-shell/` | HarmonyOS 6 / API 26 ArkTS | 手机/折叠屏客户端：会话流、聊天页、多引擎面板、工作区文件/Git/终端查看器、配对与诊断、Push 接收 |
 | `gateway/` | TypeScript / Node.js (ESM) | 电脑端 DSH 插件（npm 包名 `dsh-mobile-connect`）：REST + SSE 网关、Noise_IK 加密层、5+N 多引擎驱动、桌面端 React 设置面板（`src/client/`）、本地 Bridge 总线与配套 Hook 安装器 |
 | `feedback-worker/` | Cloudflare Worker + D1 + R2 | 多应用共享（`agent-mobile` / `balabala`）的在线用户反馈收集与附件存储（由独立统一工单系统管理，DSH 桌面端不再内嵌反馈页）、HMS Push Kit 服务端签名鉴权中继 |
+| `cloud-relay/` | TypeScript / Node.js 22+（零运行时依赖 + `node:sqlite`） | 官方免费纯文本云通道盲中继服务（默认域名 `relay.agentmobile.top`）：桌面端出站 WSS 长连接聚合、TOFU 主机密钥哈希绑定、仅透传配对与 `Noise_IK` 密文信封、单请求 96 KiB / 响应 512 KiB 禁图硬限、东八区日/月单机与全站 80 GiB 月度流量熔断及华为云一键部署脚本 |
 | `scripts/` | PowerShell | 本地网关热重启（`restart-now.ps1`）、开发子仓自动双推与脱敏扫描（`push-dev.ps1`） |
 
 ### 2.2 多引擎适配机制一览
@@ -486,3 +487,15 @@ $hap = "D:\project\agent-mobile\app-shell\entry\build\dev\outputs\default\entry-
 - 筛选态可见性保护：当存在工作区或智能体引擎激活筛选时，顶栏 `ic_group` 图标自动着品牌色 `Tokens.accent`，同时列表顶部显示一行与归档提示条风格一致的轻量「当前筛选：... / 清除筛选」横幅（无筛选时零占位）。
 - 顶栏「切换电脑」入口移至最左侧并扩展为胶囊（`session_header_dev_btn`）：保留 `ic_pc` 图标并用其颜色直接表达链路状态（局域网绿 / 公网蓝 / 离线红，移除状态小圆点），主标题显示当前电脑名（`15vp` Medium，窄屏文本限宽 `108vp` / 胶囊限宽 `182vp` 并设 `.clip(true)` 确保右侧下拉箭头永不溢出），副标题为 `9vp` 连接状态文字，点击从左侧展开选择电脑菜单并互斥关闭控制面板。
 - 顶栏远程桌面按钮（`session_header_rd_btn`）按 `/api/info` 的 `remoteDesktop` 能力字段显隐，并在进首页、切电脑、回前台、离线重连恢复在线（`onOnlineChange` / `onSharedSessions`）时自动刷新，严格以 `machineEpoch` + `scope` 隔离防串机。
+
+### 6.6 官方免费纯文本云通道（`cloud-relay/` + `gateway/src/cloud-relay.ts` + 客户端适配）
+- **定位与隐私红线**：让未自建域名/隧道的免费用户实现「开箱即用、零配置远程连回电脑」，同时通过严格禁图与额度硬上限保护 2C2G2M 轻量云主机（默认域名 `relay.agentmobile.top`）不超频、不超额扣费。
+- **零明文盲转发架构**：
+  1. `cloud-relay/` 仅放行配对接口（`/api/pair/*`）、`/api/info` 与 `Noise_IK` 端到端加密信封（`/api/e2ee/handshake`、`/api/e2ee/rpc`），显式拒绝明文业务路由、明文 SSE 流（`/api/sessions/*/stream`）及一切媒体/二进制路径（`/api/attachments/*`、`/api/rd/*`、`/api/sessions/*/outbox`、`/api/sessions/*/fs/raw`、`/api/sessions/*/fs/upload`、`/api/sessions/*/export`、`/api/web-console/*`、`/api/loopback/*`、`/api/bridge/*`）；云端不保存密钥、不接触明文消息。
+  2. 桌面网关首次启动自动生成 32 字节 `cloudRelaySecret` 落盘 `dsh-mobile.json`，通过 Node 22+/24+ 原生 `WebSocket` 主动出站连至 `wss://relay.agentmobile.top/tunnel`，云端 SQLite WAL 仅存 `SHA-256(secret)` 做 TOFU 绑定防抢注 `hostId`。
+  3. **自建外网自动让位**：仅在 `allowRemote === true && customPublicUrl === '' && cloudRelayEnabled === true` 时建立出站连接；用户一旦填写自己的公网地址（Cloudflare Tunnel / 自建 frp）或关闭开关，网关立即断开免费云通道，零干扰、零占用公共额度。
+- **三层禁图与额度边界**（面向 2C2G2M / 100 GiB 月套餐）：
+  - **边缘层（Caddy + `cloud-relay`）**：单请求上限 `96 KiB`（超限直返 `413 FREE_RELAY_MEDIA_BLOCKED`）、单响应上限 `512 KiB`；东八区单台电脑默认 **`15 MiB/天`**、**`150 MiB/月`**、**`2,400 次请求/天`**、`45 次/分钟`（单 IP `60 次/分钟`），全站并发上限 `500 台`、全站月度总流量硬熔断 **`80 GiB`**（留足 20 GiB 安全余量，达标返回 `503 RELAY_GLOBAL_BUDGET_REACHED`）。
+  - **网关层（`gateway/src/cloud-relay.ts`、`index.ts`、`routes/sessions.ts`、`routes/backends.ts`）**：出站隧道注入内部标记头 `x-agentmobile-relay: free-text-only` 并穿透 `dispatchInternal` 进入 E2EE 内部路由，对免费云通道请求自动拦截携带图片/文件的发送（`403 FREE_RELAY_MEDIA_BLOCKED`）、拦截远程桌面/文件上传/日志导出/附件下载，并在 `/api/info` 声明 `images: false`、`files: false`、`remoteDesktop: false` 与实时 `cloudRelay` 额度快照；`/api/attachments/sign` 静默返回空列表。
+  - **客户端层（`ApiTransport.ets`、`ApiUtil.ets`、`SessionHeaderBar.ets`、`ComposerPlusMenu.ets`、`ChatPage.ets`、`MessageImages.ets`、`ConnectPanel.ets`）**：从 URL 与 `x-agentmobile-relay` / `x-agentmobile-relay-quota` 响应头实时感知免费云通道与剩余额度；顶栏展示「免费云 · 加密」，`+` 菜单图片/拍照/文件按钮自动置灰提示，发消息前置拦截已带附件草稿，原图占位区改为「免费云通道不加载图片 · 局域网可查看」，聊天轮询空闲态仅拉新消息（`since = lastSeq`、`8s` 间隔，运行中 `1.6s`、首屏分页 `30` 条）大幅延长免费额度；「连接与设备」新增单条圆角卡片展示实时日/月用量。
+  - **防踩坑提示**：严禁在 `cloud-relay` 中开放未加密的 SSE 流或将 `Tokens.okBg`（不存在，应使用 `Tokens.doneBg` / `Tokens.doneInk`）引入 ArkTS UI；在免费云通道下 `ChatPage.ets` 必须把 `HTTP 429` 和 `请求受限` 归入 `isHardReject`，避免额度耗尽或禁图拦截时重复触发回包对账请求。

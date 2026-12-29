@@ -17,6 +17,12 @@ import { BackendRegistry } from './backends/registry.ts'
 import { BridgeBus } from './bridge/bridge-bus.ts'
 import { CompanionPluginManager } from './bridge/plugin-manager.ts'
 import {
+  checkFreeRelayInnerGuard,
+  CloudRelayClient,
+  FREE_RELAY_HEADER,
+  isFreeCloudRelayRequest,
+} from './cloud-relay.ts'
+import {
   generateX25519Keypair,
   NoiseCipherState,
   NoiseInitiator,
@@ -68,6 +74,7 @@ import {
   removeCustomBackendState,
   removePushTarget,
   resolveBridgeSecret,
+  resolveCloudRelaySecret,
   resolveE2eeKeypair,
   resolveHostId,
   resolveToken,
@@ -106,6 +113,8 @@ export const internals = {
   NoiseInitiator,
   NoiseResponder,
   BackendRegistry,
+  CloudRelayClient,
+  checkFreeRelayInnerGuard,
 }
 
 const SIG_TTL_SEC = 300
@@ -129,8 +138,9 @@ export function apply(ctx: any, rawConfig?: Config): void {
 
   if (!enabled) return
 
-  // 确保首次启动即持久化主机唯一 hostId 与 X25519 静态密钥对。
+  // 确保首次启动即持久化主机唯一 hostId、云通道密钥与 X25519 静态密钥对。
   const hostId = resolveHostId()
+  const cloudRelaySecret = resolveCloudRelaySecret()
   const { pub: e2eePub } = resolveE2eeKeypair()
 
   const sigOf = (kind: string, value: string, exp: string): string =>
@@ -163,8 +173,27 @@ export function apply(ctx: any, rawConfig?: Config): void {
   }
 
   let notifyMonitor: NotifyMonitor | null = null
+  let handleRef!: (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
-  const pairing = new PairingRuntime(port, logFile)
+  const cloudRelay = new CloudRelayClient({
+    hostId,
+    secret: cloudRelaySecret,
+    gatewayVersion: VERSION,
+    dispatchHttp: (req, res) => handleRef(req, res),
+    log: (line) => record(logFile, line),
+  })
+
+  const effectivePublicUrl = (): string => {
+    const prefs = pairPrefs()
+    if (!prefs.allowRemote) return ''
+    const custom = prefs.publicUrl.trim()
+    return custom !== '' ? custom : cloudRelay.activePublicUrl()
+  }
+
+  const pairing = new PairingRuntime(port, logFile, {
+    effectivePublicUrl,
+    cloudRelaySnapshot: () => cloudRelay.snapshot() as unknown as Record<string, unknown>,
+  })
   const askBridge = createAskBridge(ctx, logFile, (sid, callId) => {
     notifyMonitor?.onDshAsk(sid, callId)
   })
@@ -262,8 +291,6 @@ export function apply(ctx: any, rawConfig?: Config): void {
   })
   const webConsoleRoutes = createWebConsoleRoutes({ ctx, logFile })
 
-  let handleRef!: (req: IncomingMessage, res: ServerResponse) => Promise<void>
-
   /** 轻量内存分发器：供 `/api/e2ee/rpc` 复用同一套 HTTP 路由处理逻辑，无需回环 TCP 连接。 */
   const dispatchInternal = async (inner: InternalDispatchRequest): Promise<InternalDispatchResult> => {
     const bodyBuf = inner.body !== undefined
@@ -277,7 +304,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
       host: String(inner.outerReq.headers.host ?? `127.0.0.1:${String(port)}`),
       authorization: `Bearer ${token}`,
     }
-    for (const fwdKey of ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto'] as const) {
+    for (const fwdKey of ['cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', FREE_RELAY_HEADER] as const) {
       const fwdVal = inner.outerReq.headers[fwdKey]
       if (typeof fwdVal === 'string' && fwdVal.trim().length > 0) {
         headers[fwdKey] = fwdVal
@@ -445,7 +472,7 @@ export function apply(ctx: any, rawConfig?: Config): void {
         e2ee: true,
         port,
         lan: prefs.allowLan ? lanBases(port) : [],
-        publicUrl: prefs.publicUrl,
+        publicUrl: effectivePublicUrl(),
         needCode: true,
       })
       return
@@ -500,9 +527,10 @@ export function apply(ctx: any, rawConfig?: Config): void {
       const scheme = typeof forwarded === 'string' && forwarded.toLowerCase() === 'https' ? 'https' : 'http'
       const lan = lanBases(port)
       const lanV4 = lan.filter((u) => !u.includes('['))
-      const tunnelUrl = prefs.allowRemote ? prefs.publicUrl.trim() : ''
-      const base =
-        typeof headerHost === 'string' && headerHost.length > 0
+      const tunnelUrl = effectivePublicUrl()
+      const base = isFreeCloudRelayRequest(req) && tunnelUrl !== ''
+        ? tunnelUrl
+        : typeof headerHost === 'string' && headerHost.length > 0
           ? `${scheme}://${headerHost}`
           : (lan[0] ?? `http://127.0.0.1:${String(port)}`)
       const claimLan: string[] = []
@@ -607,9 +635,10 @@ export function apply(ctx: any, rawConfig?: Config): void {
       const scheme = typeof forwarded === 'string' && forwarded.toLowerCase() === 'https' ? 'https' : 'http'
       const lan = lanBases(port)
       const lanV4 = lan.filter((u) => !u.includes('['))
-      const tunnelUrl = prefs.allowRemote ? prefs.publicUrl.trim() : ''
-      const base =
-        typeof headerHost === 'string' && headerHost.length > 0
+      const tunnelUrl = effectivePublicUrl()
+      const base = isFreeCloudRelayRequest(req) && tunnelUrl !== ''
+        ? tunnelUrl
+        : typeof headerHost === 'string' && headerHost.length > 0
           ? `${scheme}://${headerHost}`
           : (tunnelUrl || lan[0] || `http://127.0.0.1:${String(port)}`)
       const pollLan: string[] = []
@@ -683,6 +712,13 @@ export function apply(ctx: any, rawConfig?: Config): void {
         send(res, 403, { error: 'remote access is off', hint: 'turn 公网访问 on in the DSH panel' })
         return
       }
+      if (isFreeCloudRelayRequest(req)) {
+        const guard = checkFreeRelayInnerGuard(method, path)
+        if (guard.blocked) {
+          send(res, guard.status, { ok: false, code: guard.code, error: guard.error, textOnly: true })
+          return
+        }
+      }
     }
 
     try {
@@ -698,6 +734,8 @@ export function apply(ctx: any, rawConfig?: Config): void {
 
       if (path === '/api/info') {
         const infoPrefs = pairPrefs()
+        const viaFreeRelay = isFreeCloudRelayRequest(req)
+        const relaySnap = cloudRelay.snapshot()
         send(res, 200, {
           ok: true,
           version: VERSION,
@@ -707,8 +745,12 @@ export function apply(ctx: any, rawConfig?: Config): void {
           e2ee: true,
           addresses: lanAddresses(),
           port,
-          publicUrl: infoPrefs.allowRemote ? infoPrefs.publicUrl.trim() : '',
+          publicUrl: effectivePublicUrl(),
           allowRemote: infoPrefs.allowRemote,
+          cloudRelay: {
+            ...relaySnap,
+            active: viaFreeRelay,
+          },
           sessions: true,
           messages: zstdDecompressSync !== undefined,
           send: true,
@@ -716,17 +758,17 @@ export function apply(ctx: any, rawConfig?: Config): void {
           create: true,
           rename: true,
           pin: true,
-          images: true,
-          files: true,
-          attachments: true,
-          stream: true,
+          images: !viaFreeRelay,
+          files: !viaFreeRelay,
+          attachments: !viaFreeRelay,
+          stream: !viaFreeRelay,
           git: true,
           terminal: allowTerminal(),
-          remoteDesktop: allowRemoteDesktop(),
+          remoteDesktop: !viaFreeRelay && allowRemoteDesktop(),
           plan: true,
           commands: true,
-          webConsole: webConsoleRoutes.isReady(),
-          loopback: previewPorts().length > 0,
+          webConsole: !viaFreeRelay && webConsoleRoutes.isReady(),
+          loopback: !viaFreeRelay && previewPorts().length > 0,
           push: true,
         })
         return
@@ -922,6 +964,9 @@ export function apply(ctx: any, rawConfig?: Config): void {
           allowLan: typeof body.allowLan === 'boolean' ? body.allowLan : current.allowLan,
           allowRemote: typeof body.allowRemote === 'boolean' ? body.allowRemote : current.allowRemote,
           publicUrl,
+          cloudRelayEnabled: typeof body.cloudRelayEnabled === 'boolean'
+            ? body.cloudRelayEnabled
+            : current.cloudRelayEnabled,
         }
         const patch: Partial<MobileState> = { pair: nextPair }
 
@@ -959,15 +1004,24 @@ export function apply(ctx: any, rawConfig?: Config): void {
         }
 
         writeState(patch)
+        cloudRelay.syncPolicy({
+          allowRemote: nextPair.allowRemote,
+          customPublicUrl: nextPair.publicUrl,
+          cloudRelayEnabled: nextPair.cloudRelayEnabled,
+        })
         if (patch.answerMode === 'desktop') {
           askBridge.delegateAll('pair-config-desktop')
         }
-        await record(logFile, `200 PAIR config lan=${String(nextPair.allowLan)} remote=${String(nextPair.allowRemote)}`)
+        await record(logFile, `200 PAIR config lan=${String(nextPair.allowLan)} remote=${String(nextPair.allowRemote)} relay=${String(nextPair.cloudRelayEnabled)}`)
         send(res, 200, pairing.snapshot())
         return
       }
 
       if (path === '/api/attachments/sign' && method === 'POST') {
+        if (isFreeCloudRelayRequest(req)) {
+          send(res, 200, { ok: true, items: [], blockedByFreeRelay: true })
+          return
+        }
         const body = await readJson(req)
         const ids = Array.isArray(body.ids) ? body.ids : []
         if (ids.length > 64) {
@@ -1074,11 +1128,17 @@ export function apply(ctx: any, rawConfig?: Config): void {
           allowLan: next.allowLan,
           allowRemote: next.allowRemote,
           publicUrl: next.publicUrl,
+          cloudRelayEnabled: next.cloudRelayEnabled,
         },
         answerMode: next.answerMode,
         allowTerminal: next.allowTerminal,
         allowRemoteDesktop: next.allowRemoteDesktop,
         previewPorts: next.previewPorts,
+      })
+      cloudRelay.syncPolicy({
+        allowRemote: next.allowRemote,
+        customPublicUrl: next.publicUrl,
+        cloudRelayEnabled: next.cloudRelayEnabled,
       })
       if (!next.allowRemoteDesktop) {
         remoteDesktopRoutes.stopWorker()
@@ -1156,10 +1216,17 @@ export function apply(ctx: any, rawConfig?: Config): void {
       const urls = lanAddresses().map((a) => `http://${hostPort(a, port)}/?t=<token>`)
       void record(logFile, `listening on ${host}:${String(port)}; urls ${urls.join(' ')}`)
       process.stdout.write(`[dsh-mobile] listening on ${host}:${String(port)} token file ${statePath()}\n`)
+      const initPrefs = pairPrefs()
+      cloudRelay.syncPolicy({
+        allowRemote: initPrefs.allowRemote,
+        customPublicUrl: initPrefs.publicUrl,
+        cloudRelayEnabled: initPrefs.cloudRelayEnabled,
+      })
     })
     yield () => {
-      void record(logFile, 'disposing; releasing live asks, streams, terminals, e2ee, web-console and listener')
+      void record(logFile, 'disposing; releasing live asks, streams, terminals, e2ee, web-console, cloud-relay and listener')
       askBridge.delegateAll('plugin-dispose')
+      cloudRelay.dispose()
       notifyMonitor?.dispose()
       bridgeBus.dispose()
       backendRoutes.disposeStreams()

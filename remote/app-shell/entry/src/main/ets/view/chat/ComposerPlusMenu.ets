@@ -2,6 +2,7 @@ import { BackendCapabilities, SlashCommandRow, defaultBackendCapabilities } from
 import { Haptics } from '../../common/Haptics';
 import { Mat } from '../../common/Mat';
 import { Motion, MOTION_VIVID } from '../../common/Motion';
+import { Toast } from '../../common/Toast';
 import { Tokens } from '../../common/Tokens';
 
 interface MergedCmdItem {
@@ -51,6 +52,7 @@ export struct ComposerPlusMenu {
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
+  @StorageLink('freeRelayActive') freeRelayActive: boolean = false;
 
   private mergedCommands(): MergedCmdItem[] {
     const out: MergedCmdItem[] = [];
@@ -131,17 +133,17 @@ export struct ComposerPlusMenu {
   }
 
   @Builder
-  private addTile(title: string, sub: string, active: boolean, act: () => void) {
+  private addTile(title: string, sub: string, active: boolean, act: () => void, disabled: boolean = false) {
     Column({ space: 2 }) {
       Text(title)
         .fontSize(Tokens.fsBody)
         .fontWeight(FontWeight.Medium)
-        .fontColor(active ? Tokens.accent : Tokens.fg)
+        .fontColor(disabled ? Tokens.dim2 : (active ? Tokens.accent : Tokens.fg))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(sub)
         .fontSize(10.5)
-        .fontColor(active ? Tokens.accent : Tokens.dim2)
+        .fontColor(disabled ? Tokens.dim2 : (active ? Tokens.accent : Tokens.dim2))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
@@ -151,10 +153,16 @@ export struct ComposerPlusMenu {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .borderRadius(Tokens.rMd)
+    .opacity(disabled ? 0.52 : 1)
     .backgroundColor(active ? Tokens.accentSoft : Mat.subCardBg(this.hdsOn))
     .border({ width: 0.5, color: active ? Tokens.accentGlass : Mat.subCardBorderColor(this.hdsOn) })
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: disabled ? 0.99 : 0.95 })
     .onClick(() => {
+      if (disabled) {
+        Haptics.warn();
+        Toast.ok('免费云通道仅支持纯文本，连同一 Wi-Fi 或自配外网可发图/文件');
+        return;
+      }
       Haptics.tap();
       act();
     })
@@ -192,11 +200,11 @@ export struct ComposerPlusMenu {
           if (this.caps.images || this.caps.files) {
             Row({ space: 6 }) {
               if (this.caps.images) {
-                this.addTile('相册图片', '选择照片', false, (): void => { this.onPhotos(); })
-                this.addTile('拍照', '即时拍摄', false, (): void => { this.onCamera(); })
+                this.addTile('相册图片', this.freeRelayActive ? '云通道禁图' : '选择照片', false, (): void => { this.onPhotos(); }, this.freeRelayActive)
+                this.addTile('拍照', this.freeRelayActive ? '云通道禁图' : '即时拍摄', false, (): void => { this.onCamera(); }, this.freeRelayActive)
               }
               if (this.caps.files) {
-                this.addTile('本地文件', '/file', false, (): void => { this.onFiles(); })
+                this.addTile('本地文件', this.freeRelayActive ? '云通道不可用' : '/file', false, (): void => { this.onFiles(); }, this.freeRelayActive)
               }
             }
             .width('100%')

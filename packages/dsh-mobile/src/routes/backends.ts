@@ -17,6 +17,7 @@ import type {
 } from '../backends/types.ts'
 import type { CompanionPluginManager } from '../bridge/plugin-manager.ts'
 import { readJson, send } from '../http-util.ts'
+import { freeRelayMediaBlockedPayload, isFreeCloudRelayRequest } from '../cloud-relay.ts'
 import { MAX_UPLOAD_BYTES, saveMobileFiles, withSessionLock } from '../outbox.ts'
 import type { ContextUsage, SessionStats } from '../projections.ts'
 import { contextUsageFingerprint } from '../context-usage.ts'
@@ -841,6 +842,10 @@ export function createBackendRoutes(deps: BackendRoutesDeps): BackendRoutesBundl
       const rawText = typeof body.text === 'string' ? body.text : typeof body.content === 'string' ? body.content : ''
       const images = parseImagesFromBody(body)
       const rawFiles = Array.isArray(body.files) ? body.files : []
+      if (isFreeCloudRelayRequest(req) && (images.length > 0 || rawFiles.length > 0)) {
+        send(res, 403, freeRelayMediaBlockedPayload())
+        return true
+      }
       const savedFiles = rawFiles.length > 0 ? await saveMobileFiles(rawFiles, false) : { saved: [], bytes: 0, text: '' }
       const text = savedFiles.text !== ''
         ? (rawText.trim() !== '' ? `${rawText.trim()}\n\n${savedFiles.text}` : savedFiles.text)

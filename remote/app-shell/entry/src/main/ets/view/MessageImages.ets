@@ -20,6 +20,7 @@ export struct MessageImages {
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('bigImg') bigImg: string = '';
   @StorageLink('bigImgGeoId') bigImgGeoId: string = '';
+  @StorageLink('freeRelayActive') freeRelayActive: boolean = false;
 
   private geoKey(img: ImageRef): string {
     return 'chat_img_' + img.id;
@@ -40,7 +41,7 @@ export struct MessageImages {
   build() {
     Column({ space: 8 }) {
       ForEach(this.images, (img: ImageRef) => {
-        if (this.api.attachmentUrl(img) !== '') {
+        if (!this.freeRelayActive && this.api.attachmentUrl(img) !== '') {
           Image(this.api.attachmentUrl(img))
             .width(this.widthOf(img))
             .height(this.heightOf(img))
@@ -56,9 +57,11 @@ export struct MessageImages {
             })
         } else {
           Row() {
-            Text('图片待加载')
+            Text(this.freeRelayActive ? '免费云通道不加载图片 · 局域网可查看' : '图片待加载')
               .fontSize(Tokens.fsCaption)
               .fontColor(Tokens.dim)
+              .textAlign(TextAlign.Center)
+              .padding({ left: 12, right: 12 })
           }
           .width(this.widthOf(img))
           .height(72)
@@ -66,7 +69,7 @@ export struct MessageImages {
           .borderRadius(Tokens.rMd)
           .backgroundColor(Tokens.surface2)
         }
-      }, (img: ImageRef) => img.id + '_' + (this.attSigRev >= 0 && this.api.attachmentUrl(img) !== '' ? '1' : '0'))
+      }, (img: ImageRef) => img.id + '_' + (this.freeRelayActive ? 'relay' : (this.attSigRev >= 0 && this.api.attachmentUrl(img) !== '' ? '1' : '0')))
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')

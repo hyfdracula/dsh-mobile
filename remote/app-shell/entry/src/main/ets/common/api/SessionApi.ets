@@ -401,6 +401,9 @@ export class SessionApi {
   }
 
   static async signAttachments(t: ApiTransport, ids: string[]): Promise<void> {
+    if (t.isFreeRelay()) {
+      return;
+    }
     const need: string[] = [];
     const nowSec: number = Math.floor(Date.now() / 1000);
     for (let i = 0; i < ids.length && need.length < 64; i++) {

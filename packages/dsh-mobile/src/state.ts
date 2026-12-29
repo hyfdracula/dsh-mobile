@@ -19,7 +19,7 @@ import { decodeBase64Flexible, generateX25519Keypair, x25519PublicFromPrivate } 
 import { isValidCustomBackendId, type CustomAcpBackendSpec } from './backends/types.ts'
 import { hostPort, isLocalHostHeader, lanAddresses, lanRank, tokenMatches } from './http-util.ts'
 
-export const VERSION = '3.5.9'
+export const VERSION = '3.6.0'
 export const DEFAULT_PORT = 8901
 export const PAIR_TTL_MS = 15 * 60 * 1000
 export const PAIR_FAIL_LIMIT = 8
@@ -41,6 +41,8 @@ export interface PairPrefs {
   allowLan: boolean
   allowRemote: boolean
   publicUrl: string
+  /** 未自建外网地址时是否自动启用官方免费纯文本云通道（默认 true）。 */
+  cloudRelayEnabled: boolean
 }
 
 /** 已配对且建立过端到端加密身份的设备记录。 */
@@ -78,6 +80,7 @@ export interface ExternalSessionMeta {
 export interface MobileState {
   token: string
   hostId?: string
+  cloudRelaySecret?: string
   e2eePriv?: string
   e2eePub?: string
   devices?: PairedDeviceRecord[]
@@ -206,10 +209,12 @@ export function writeState(patch: Partial<MobileState>, onError?: (error: unknow
   }
 }
 
-/** 当前配对偏好（默认开启局域网与公网开关，兼容已有升级用户）。 */
+/** 当前配对偏好（默认开启局域网、公网与免费云通道开关，兼容已有升级用户）。 */
 export function pairPrefs(): PairPrefs {
   const raw = readState().pair
   const envPublic = process.env.DSH_MOBILE_PUBLIC_URL
+  const envCloudRelay = process.env.DSH_MOBILE_CLOUD_RELAY_ENABLED
+  const cloudRelayDefault = envCloudRelay === '0' || envCloudRelay === 'false' ? false : true
   return {
     allowLan: raw?.allowLan !== false,
     allowRemote: raw?.allowRemote !== false,
@@ -219,6 +224,10 @@ export function pairPrefs(): PairPrefs {
         : typeof envPublic === 'string'
           ? envPublic
           : '',
+    cloudRelayEnabled:
+      typeof raw?.cloudRelayEnabled === 'boolean'
+        ? raw.cloudRelayEnabled
+        : cloudRelayDefault,
   }
 }
 
@@ -462,6 +471,17 @@ export function resolveHostId(): string {
   const hostId = randomUUID()
   writeState({ hostId })
   return hostId
+}
+
+/** 读取或首次生成本机连接官方免费云通道的 TOFU 鉴权密钥（绝不对外暴露）。 */
+export function resolveCloudRelaySecret(): string {
+  const existing = readState().cloudRelaySecret
+  if (typeof existing === 'string' && existing.trim().length >= 24) {
+    return existing.trim()
+  }
+  const secret = randomBytes(32).toString('base64url')
+  writeState({ cloudRelaySecret: secret })
+  return secret
 }
 
 /** 读取或首次生成 32 字节 X25519 静态密钥对（标准 Base64 落盘）。 */
@@ -721,10 +741,24 @@ export class PairingRuntime {
 
   private readonly port: number
   private readonly logFile: string
+  private readonly resolveEffectivePublicUrl: () => string
+  private readonly getCloudRelaySnapshot: () => Record<string, unknown> | null
 
-  constructor(port: number, logFile: string) {
+  constructor(
+    port: number,
+    logFile: string,
+    opts?: {
+      effectivePublicUrl?: () => string
+      cloudRelaySnapshot?: () => Record<string, unknown> | null
+    },
+  ) {
     this.port = port
     this.logFile = logFile
+    this.resolveEffectivePublicUrl = opts?.effectivePublicUrl ?? (() => {
+      const p = pairPrefs()
+      return p.allowRemote ? p.publicUrl.trim() : ''
+    })
+    this.getCloudRelaySnapshot = opts?.cloudRelaySnapshot ?? (() => null)
   }
 
   private pruneFails(now: number): void {
@@ -960,7 +994,7 @@ export class PairingRuntime {
     const prefs = pairPrefs()
     const pending = rotate ? this.rotatePair(false) : this.ensurePair()
     const lan = prefs.allowLan ? lanBases(this.port) : []
-    const tunnelUrl = prefs.allowRemote ? prefs.publicUrl : ''
+    const tunnelUrl = prefs.allowRemote ? this.resolveEffectivePublicUrl().trim() : ''
     const base = tunnelUrl.length > 0 ? tunnelUrl : (lan[0] ?? '')
     const alts = [...lan, tunnelUrl].filter((one) => one.length > 0 && one !== base)
     const payload = base.length > 0 ? pairPayload(base, pending.code, alts) : ''
@@ -973,7 +1007,7 @@ export class PairingRuntime {
       alts,
       host: hostname(),
       allowRemote: prefs.allowRemote,
-      publicUrl: prefs.publicUrl,
+      publicUrl: tunnelUrl,
     }
   }
 
@@ -982,13 +1016,14 @@ export class PairingRuntime {
     const prefs = pairPrefs()
     const pending = this.ensurePair()
     const lan = lanBases(this.port)
-    const primary = prefs.allowLan && lan.length > 0 ? (lan[0] as string) : prefs.publicUrl
-    const tunnelUrl = prefs.allowRemote ? prefs.publicUrl : ''
+    const tunnelUrl = prefs.allowRemote ? this.resolveEffectivePublicUrl().trim() : ''
+    const primary = prefs.allowLan && lan.length > 0 ? (lan[0] as string) : tunnelUrl
     const restLan = lan.slice(1).filter((one) => one !== primary)
     const v4rest = restLan.filter((one) => !one.includes('['))
     const v6rest = restLan.filter((one) => one.includes('['))
     const alts = [tunnelUrl, ...v4rest, ...v6rest].filter((one) => one.length > 0 && one !== primary)
     const remoteInvite = this.buildRemoteInvitePayload(false)
+    const cloudRelay = this.getCloudRelaySnapshot()
     return {
       ok: true,
       host: hostname(),
@@ -1005,6 +1040,9 @@ export class PairingRuntime {
       allowLan: prefs.allowLan,
       allowRemote: prefs.allowRemote,
       publicUrl: prefs.publicUrl,
+      effectivePublicUrl: tunnelUrl,
+      cloudRelayEnabled: prefs.cloudRelayEnabled,
+      cloudRelay,
       answerMode: answerMode(),
       allowTerminal: allowTerminal(),
       allowRemoteDesktop: allowRemoteDesktop(),

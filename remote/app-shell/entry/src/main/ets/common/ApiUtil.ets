@@ -30,6 +30,30 @@ export function httpMethodOf(method: string): http.RequestMethod {
   return http.RequestMethod.GET;
 }
 
+export const DEFAULT_FREE_RELAY_HOST: string = 'relay.agentmobile.top';
+
+/** 判断地址是否指向官方免费纯文本云通道入口（例如 https://relay.agentmobile.top/r/<hostId>）。 */
+export function isFreeRelayUrl(u: string): boolean {
+  const s: string = u.trim().toLowerCase();
+  if (s === '') {
+    return false;
+  }
+  return s.startsWith('https://' + DEFAULT_FREE_RELAY_HOST + '/r/') ||
+    s.startsWith('http://' + DEFAULT_FREE_RELAY_HOST + '/r/');
+}
+
+/** 将字节数格式化为紧凑的 MB 字符串（例如 14.2 MB / 0.50 MB）。 */
+export function formatRelayMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 MB';
+  }
+  const mb: number = bytes / (1024 * 1024);
+  if (mb >= 10) {
+    return mb.toFixed(1) + ' MB';
+  }
+  return mb.toFixed(2) + ' MB';
+}
+
 export function friendlyError(code: number, text: string, path: string): string {
   const body: string = (text ?? '').trim();
   const lower: string = body.toLowerCase();
@@ -41,13 +65,35 @@ export function friendlyError(code: number, text: string, path: string): string 
   if (body.startsWith('{')) {
     try {
       const obj: ErrBody = JSON.parse(body) as ErrBody;
+      const errCode: string = obj.code !== undefined ? obj.code : '';
       const msg: string = obj.error !== undefined ? obj.error : '';
+      if (errCode === 'FREE_RELAY_MEDIA_BLOCKED') {
+        return msg !== '' ? ('请求受限：' + msg) : '请求受限：免费云通道仅支持纯文本通信，不支持发送或加载图片/文件；连接同一 Wi-Fi 或自配外网后可用';
+      }
+      if (errCode === 'FREE_RELAY_QUOTA_EXCEEDED') {
+        return msg !== '' ? ('请求受限：' + msg) : '请求受限：免费云通道今日或本月额度已用完，请切回局域网或配置自建外网';
+      }
+      if (errCode === 'FREE_RELAY_RESPONSE_TOO_LARGE') {
+        return msg !== '' ? ('请求受限：' + msg) : '请求受限：响应体积超过免费云通道限制，请切回局域网或自建外网查看';
+      }
+      if (errCode === 'RELAY_GLOBAL_BUDGET_REACHED') {
+        return msg !== '' ? ('请求受限：' + msg) : '请求受限：免费云通道公共流量池已达本月上限，请使用局域网或自建外网';
+      }
+      if (errCode === 'RELAY_HOST_OFFLINE') {
+        return '连不上电脑：电脑端暂未在线连接到免费云通道，请确认电脑端网关运行中';
+      }
       if (msg !== '') {
         return (code >= 500 ? '电脑端出错（HTTP ' + String(code) + '）：' : '请求被拒（HTTP ' + String(code) + '）：') + msg;
       }
     } catch (e) {
       // 不是合法 JSON，退回通用说法
     }
+  }
+  if (code === 413) {
+    return '请求受限（HTTP 413）：内容体积超过当前通道上限，免费云通道不支持发送图片或文件';
+  }
+  if (code === 429) {
+    return '请求受限（HTTP 429）：请求过于频繁或免费云通道额度已用尽，请稍后重试';
   }
   if (code >= 500) {
     if (html || code === 502 || code === 503 || code === 504 || code === 520 || code === 522 || code === 524 || code === 530) {

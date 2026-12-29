@@ -28,6 +28,7 @@ export class DeviceApi {
   static async info(t: ApiTransport, stageCb?: StageCallback): Promise<ApiInfo> {
     const r: InfoResp = await t.call<InfoResp>('/api/info', 'GET', undefined, undefined, stageCb);
     t.seedLan(r.addresses, r.port);
+    t.updateCloudRelayInfo(r.cloudRelay);
     const hostId: string = r.hostId !== undefined ? r.hostId : '';
     const e2eePub: string = r.e2eePub !== undefined ? r.e2eePub : '';
     if (r.e2ee !== false && hostId !== '' && e2eePub !== '') {
@@ -50,7 +51,10 @@ export class DeviceApi {
       plan: r.plan,
       commands: r.commands,
       webConsole: r.webConsole,
-      remoteDesktop: r.remoteDesktop
+      remoteDesktop: r.remoteDesktop,
+      images: r.images,
+      files: r.files,
+      cloudRelay: r.cloudRelay
     };
   }
 

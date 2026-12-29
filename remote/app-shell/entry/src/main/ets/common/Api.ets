@@ -25,6 +25,8 @@ import {
   Catalog,
   CatalogGroup,
   CatalogModel,
+  CloudRelayQuota,
+  CloudRelayStatus,
   CommandExecResp,
   CompanionPluginInfo,
   ContextBreakdownItem,

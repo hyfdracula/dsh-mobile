@@ -61,6 +61,11 @@ export struct ConnectPanel {
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('machineName') liveMachineName: string = '';
+  @StorageLink('freeRelayActive') freeRelayActive: boolean = false;
+  @StorageLink('freeRelayEnabled') freeRelayEnabled: boolean = false;
+  @StorageLink('freeRelayConnected') freeRelayConnected: boolean = false;
+  @StorageLink('freeRelayQuotaSummary') freeRelayQuotaSummary: string = '';
+  @StorageLink('freeRelayDailyLimit') freeRelayDailyLimit: number = 0;
 
   @State private addOn: boolean = false;
   @State private addBase: string = '';
@@ -684,9 +689,70 @@ export struct ConnectPanel {
       // 4. 外网访问配置（逐条独立卡片）
       this.sectionTitle('外网访问配置', 16, 'hdr:guide', 416)
       Column({ space: 9 }) {
-        this.guideEntryCard('让 AI 帮你配', '复制完整指令给 Codex / Claude 等 AI 自动完成', '自动方案', 'ai', 'guide:ai', 466,
+        if (this.freeRelayActive || this.freeRelayEnabled || this.freeRelayDailyLimit > 0) {
+          Row() {
+            CardIcon({
+              symbol: $r('sys.symbol.cloud_fill'),
+              tone: 'blue',
+              entered: this.entered,
+              distanceVp: this.wave.distanceOf('guide:relay', 442)
+            })
+            .margin({ right: 12 })
+
+            Column() {
+              Text('官方免费云通道（纯文本）')
+                .fontSize(Tokens.fsBodyLg)
+                .fontColor(Tokens.fg)
+              Text(this.freeRelayQuotaSummary !== ''
+                ? (this.freeRelayQuotaSummary + ' · 不支持发图')
+                : '免配置直连 · 默认 15 MB/天、150 MB/月，不支持发图')
+                .fontSize(Tokens.fsFoot)
+                .fontColor(Tokens.dim2)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ top: 2 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            .margin({ right: 8 })
+
+            Text(this.freeRelayActive ? '使用中' : (this.freeRelayConnected ? '已就绪' : '免配置'))
+              .fontSize(Tokens.fsCaption)
+              .fontColor(this.freeRelayActive ? Tokens.doneInk : Tokens.accent)
+              .backgroundColor(this.freeRelayActive ? Tokens.doneBg : Tokens.accentSoft)
+              .borderRadius(Tokens.rPill)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(Mat.cardBg(this.hdsOn))
+          .border(Mat.cardBorder(this.hdsOn))
+          .shadow(Mat.rowShadow(this.hdsOn))
+          .borderRadius(Tokens.rRow)
+          .clip(true)
+          .onAreaChange((_old: Area, area: Area) => {
+            this.wave.record('guide:relay', area);
+          })
+          .animation(null)
+          .opacity(this.entered ? 1 : 0)
+          .animation(this.entered
+            ? Motion.bloomOpacityAnimByDist(this.wave.distanceOf('guide:relay', 442), this.motionMode)
+            : null)
+          .scale({
+            x: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+            y: this.entered ? 1 : Motion.BLOOM_SCALE_START,
+            centerX: '50%',
+            centerY: '50%'
+          })
+          .animation(this.entered
+            ? Motion.bloomScaleAnimByDist(this.wave.distanceOf('guide:relay', 442), this.motionMode)
+            : null)
+        }
+
+        this.guideEntryCard('让 AI 帮你配', '配置自己的不限流外网通道（支持发图与远程桌面）', '自动方案', 'ai', 'guide:ai', 496,
           $r('sys.symbol.wand_and_stars'), 'violet')
-        this.guideEntryCard('外网访问配置向导', '按 7 步手动命令配置 Cloudflare 安全隧道', '手动向导', 'tunnel', 'guide:tunnel', 538,
+        this.guideEntryCard('外网访问配置向导', '按 7 步手动命令配置 Cloudflare 安全隧道', '手动向导', 'tunnel', 'guide:tunnel', 568,
           $r('sys.symbol.cloud_fill'), 'blue')
       }
       .width('100%')
