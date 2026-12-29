@@ -3,7 +3,7 @@ import http from '@ohos.net.http';
 import { Api } from '../common/Api';
 import { isLanUrl, isRawIpv6Url } from '../common/ApiUtil';
 import { AppCtx } from '../common/AppCtx';
-import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { AppIcon, ICON_LIGHT } from '../common/AppIcon';
 import { CardIcon } from '../common/CardIcon';
 import { PageHeader } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
@@ -96,7 +96,7 @@ export struct PairPage {
   @StorageLink('themeBg') themeBg: string = Tokens.bg;
   @StorageLink('hdsOn') hdsOn: boolean = true;
   @StorageLink('themeDark') themeDark: boolean = true;
-  @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
+  @StorageLink('appIconStyle') appIconStyle: string = ICON_LIGHT;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
 
   @State private entered: boolean = true;

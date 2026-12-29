@@ -5,7 +5,7 @@ import { image } from '@kit.ImageKit';
 import { HdsNavDestination } from '@kit.UIDesignKit';
 import { Api } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
-import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { AppIcon, ICON_LIGHT } from '../common/AppIcon';
 import { isLanUrl } from '../common/ApiUtil';
 import { Tokens } from '../common/Tokens';
 import { ChatParam, DeskDetailParam } from '../common/Types';
@@ -74,7 +74,7 @@ struct Index {
   @StorageLink('machineName') machineName: string = '';
   @State private haptics: boolean = true;
   @State private hdsOn: boolean = true;
-  @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
+  @StorageLink('appIconStyle') appIconStyle: string = ICON_LIGHT;
   @State private cfgLoaded: boolean = false;
   @State private privacyAccepted: boolean = true;
   @State private legalKind: LegalDocKind = 'privacy';
@@ -626,7 +626,7 @@ struct Index {
       const al: string = p.getSync('autoLan', '') as string;
       const hp: string = p.getSync('haptics', '1') as string;
       const hd: string = p.getSync('hdsOn', '1') as string;
-      const ic: string = p.getSync('appIconStyle', ICON_DARK) as string;
+      const ic: string = p.getSync('appIconStyle', ICON_LIGHT) as string;
       const nd: string = p.getSync('notifyDone', '1') as string;
       const nb: string = p.getSync('notifyBgOnly', '1') as string;
       const nst: string = p.getSync('notifyShowTitle', '1') as string;
@@ -672,7 +672,7 @@ struct Index {
       const al = await p.get('autoLan', '') as string;
       const hp = await p.get('haptics', '1') as string;
       const hd = await p.get('hdsOn', '1') as string;
-      const ic = await p.get('appIconStyle', ICON_DARK) as string;
+      const ic = await p.get('appIconStyle', ICON_LIGHT) as string;
       const nd = await p.get('notifyDone', '1') as string;
       const nb = await p.get('notifyBgOnly', '1') as string;
       const nst = await p.get('notifyShowTitle', '1') as string;

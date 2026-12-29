@@ -1,5 +1,5 @@
 import { ImageRef, Api } from '../common/Api';
-import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { AppIcon, ICON_LIGHT } from '../common/AppIcon';
 import { Motion, MOTION_VIVID } from '../common/Motion';
 import { Tokens } from '../common/Tokens';
 import { Haptics } from '../common/Haptics';
@@ -16,7 +16,7 @@ export struct MessageImages {
   onTap: (url: string, geoId: string) => void = () => {};
   @StorageLink('themeDark') themeDark: boolean = true;
   @StorageLink('attSigRev') attSigRev: number = 0;
-  @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
+  @StorageLink('appIconStyle') appIconStyle: string = ICON_LIGHT;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('bigImg') bigImg: string = '';
   @StorageLink('bigImgGeoId') bigImgGeoId: string = '';

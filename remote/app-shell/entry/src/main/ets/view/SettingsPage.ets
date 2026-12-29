@@ -3,7 +3,7 @@ import { bundleManager } from '@kit.AbilityKit';
 import { HdsNavDestination, HdsNavigationTitleBarOptions } from '@kit.UIDesignKit';
 import { Api, ApiInfo, SessionRow } from '../common/Api';
 import { AppCtx } from '../common/AppCtx';
-import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { AppIcon, ICON_LIGHT } from '../common/AppIcon';
 import { CardIcon } from '../common/CardIcon';
 import { PageHeader, buildTransparentHdsTitle } from '../common/Chrome';
 import { Haptics } from '../common/Haptics';
@@ -113,7 +113,7 @@ export struct SettingsPage {
   @StorageLink('linkEncrypted') linkEncrypted: boolean = false;
   @StorageLink('wideScreen') wideScreen: boolean = false;
   @StorageLink('unreadCount') unreadCount: number = 0;
-  @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
+  @StorageLink('appIconStyle') appIconStyle: string = ICON_LIGHT;
   @StorageLink('motionMode') motionMode: string = MOTION_VIVID;
   @StorageLink('sheetOpen') sheetOpen: boolean = false;
   @StorageLink('shellTab') @Watch('onShellTabChange') shellTab: number = 0;

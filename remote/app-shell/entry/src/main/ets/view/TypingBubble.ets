@@ -1,4 +1,4 @@
-import { AppIcon, ICON_DARK } from '../common/AppIcon';
+import { AppIcon, ICON_LIGHT } from '../common/AppIcon';
 import { Tokens } from '../common/Tokens';
 
 /**
@@ -14,7 +14,7 @@ export struct TypingBubble {
   /** 可选实时状态文案（如「正在思考…」「正在执行 read_file」）。 */
   @Prop statusText: string = '';
   @StorageLink('themeDark') themeDark: boolean = true;
-  @StorageLink('appIconStyle') appIconStyle: string = ICON_DARK;
+  @StorageLink('appIconStyle') appIconStyle: string = ICON_LIGHT;
 
   private dotOpacity(i: number): number {
     if (this.active === i) {

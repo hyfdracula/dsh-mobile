@@ -41,6 +41,15 @@ export function filterChangelogEntries(includeDev: boolean): ChangelogEntry[] {
 
 export const CHANGELOG_ENTRIES: ChangelogEntry[] = [
   {
+    version: 'v3.6.1',
+    date: '2026-12-29',
+    channel: 'release',
+    summary: 'v3.6.0 -> v3.6.1 正式版汇总：switch default app icon to light white ceramic layered icon',
+    items: [
+      'switch default app icon to light white ceramic layered icon',
+    ],
+  },
+  {
     version: 'v3.6.0',
     date: '2026-12-29',
     channel: 'release',
