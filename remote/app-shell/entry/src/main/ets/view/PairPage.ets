@@ -1,3 +1,4 @@
+import { bundleManager, OpenLinkOptions } from '@kit.AbilityKit';
 import { scanBarcode } from '@kit.ScanKit';
 import http from '@ohos.net.http';
 import { Api } from '../common/Api';
@@ -8,12 +9,15 @@ import { CardIcon } from '../common/CardIcon';
 import { PageHeader } from '../common/Chrome';
 import { copyText } from '../common/Clipboard';
 import { Haptics } from '../common/Haptics';
+import { LinkLog } from '../common/LinkLog';
 import { MAX_MACHINE_NAME_LEN, sanitizeMachineName } from '../common/Machines';
 import { Mat } from '../common/Mat';
 import { BloomWaveTracker, Motion, MOTION_VIVID } from '../common/Motion';
 import { PairClaim, PairError, Pairing, PairLink } from '../common/Pairing';
+import { Toast } from '../common/Toast';
 import { Tokens } from '../common/Tokens';
 import { ConnectionStageCard, SheetHeader } from '../common/Widgets';
+import { QQ_GROUP } from './feedback/FeedbackTypes';
 
 const PAIR_CMD: string = 'dsh plugin --profile desktop add dsh-mobile-connect@latest';
 const PAIR_CMD_MIRROR: string = 'dsh plugin --profile desktop add dsh-mobile-connect@latest --registry=https://registry.npmmirror.com';
@@ -900,6 +904,87 @@ export struct PairPage {
     }
   }
 
+  private async tryOpenExternalLink(url: string): Promise<boolean> {
+    try {
+      const canOpen: boolean = bundleManager.canOpenLink(url);
+      if (!canOpen) {
+        return false;
+      }
+      const ctx = AppCtx.abilityOrNull();
+      if (ctx === null) {
+        return false;
+      }
+      const opts: OpenLinkOptions = { appLinkingOnly: false };
+      await ctx.openLink(url, opts);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  private async openQqGroup(): Promise<void> {
+    Haptics.tap();
+    await copyText(QQ_GROUP, '');
+    const groupCardUrl: string =
+      'mqqapi://card/show_pslcard?src_type=internal&version=1&card_type=group&uin=' +
+      encodeURIComponent(QQ_GROUP) + '&source=external';
+    const groupChatUrl: string =
+      'mqqwpa://im/chat?chat_type=group&uin=' + encodeURIComponent(QQ_GROUP);
+    const qqRootUrl: string = 'mqq://';
+
+    if (await this.tryOpenExternalLink(groupCardUrl)) {
+      LinkLog.record('NAV', 'pair open qq group via mqqapi');
+      Toast.ok('群号 ' + QQ_GROUP + ' 已复制，正在跳转 QQ 群');
+      return;
+    }
+    if (await this.tryOpenExternalLink(groupChatUrl)) {
+      LinkLog.record('NAV', 'pair open qq group via mqqwpa');
+      Toast.ok('群号 ' + QQ_GROUP + ' 已复制，正在跳转 QQ 群');
+      return;
+    }
+    if (await this.tryOpenExternalLink(qqRootUrl)) {
+      LinkLog.record('NAV', 'pair open qq root via mqq');
+      Toast.ok('群号 ' + QQ_GROUP + ' 已复制，正在打开 QQ');
+      return;
+    }
+    LinkLog.record('NAV', 'pair qq scheme unavailable, clipboard fallback');
+    Toast.info('未检测到 QQ，群号 ' + QQ_GROUP + ' 已复制');
+  }
+
+  @Builder
+  qqGroupCard() {
+    Row({ space: 10 }) {
+      Column({ space: 2 }) {
+        Text('遇到问题？加入 QQ 交流群')
+          .fontSize(Tokens.fsBody)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Tokens.fg)
+        Text('群号 ' + QQ_GROUP + ' · 遇到问题可进群提问')
+          .fontSize(Tokens.fsCaption)
+          .fontColor(Tokens.dim2)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('复制并进群')
+        .fontSize(Tokens.fsCaption)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Tokens.accent)
+        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .backgroundColor(Tokens.accentSoft)
+        .borderRadius(Tokens.rPill)
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .backgroundColor(Tokens.surface2)
+    .borderRadius(Tokens.rCard)
+    .alignItems(VerticalAlign.Center)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+    .onClick(() => {
+      void this.openQqGroup();
+    })
+  }
+
   @Builder
   helpSheetContent() {
     Column({ space: 12 }) {
@@ -920,7 +1005,7 @@ export struct PairPage {
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
           .lineHeight(21)
-        Text('3. 不在同一 Wi-Fi（如用手机流量）时，请确认电脑端已配置并连通公网入口，随后直接扫码或粘贴新的连接令牌即可自动连通。')
+        Text('3. 不在同一 Wi-Fi（如用手机流量）时，电脑端默认已自带官方免费云通道（免配置、纯文本加密），直接扫码或粘贴连接令牌即可；如需发图、传文件或用远程桌面，再配置自建公网入口。')
           .fontSize(Tokens.fsBody)
           .fontColor(Tokens.fg)
           .lineHeight(21)
@@ -930,6 +1015,8 @@ export struct PairPage {
       .backgroundColor(Tokens.surface2)
       .borderRadius(Tokens.rCard)
       .alignItems(HorizontalAlign.Start)
+
+      this.qqGroupCard()
     }
     .width('100%')
     .padding({ left: 18, right: 18, top: 16, bottom: this.bottomInset + 22 })
@@ -1115,6 +1202,8 @@ export struct PairPage {
             .padding({ left: 12, right: 12, top: 10, bottom: 10 })
             .backgroundColor(Tokens.surface2)
             .borderRadius(Tokens.rMd)
+
+          this.qqGroupCard()
         }
         .width('100%')
         .padding({ bottom: 8 })
@@ -1504,6 +1593,23 @@ export struct PairPage {
       .onClick(() => {
         Haptics.confirm();
         this.onGoOtherStep();
+      })
+
+      Row({ space: 6 }) {
+        Text('遇到问题？')
+          .fontSize(Tokens.fsFoot)
+          .fontColor(Tokens.dim2)
+        Text('加 QQ 交流群 ' + QQ_GROUP)
+          .fontSize(Tokens.fsFoot)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Tokens.accent)
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 4, bottom: 2 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+      .onClick(() => {
+        void this.openQqGroup();
       })
       // 独立 0x0 锚点挂载安装排错半模态（避免与 helpSheet 共用同一宿主节点）
       Row()
